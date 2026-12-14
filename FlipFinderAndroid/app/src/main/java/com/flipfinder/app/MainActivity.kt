@@ -24,10 +24,13 @@ data class Deal(
     val ebayPrice: Double,
     val amazonPrice: Double,
     val shipping: Double,
-    val fees: Double,
-    val otherCosts: Double,
+    val feePercent: Double,
+    val otherCosts: Double
+) {
     val profit: Double
-)
+        get() = amazonPrice - ebayPrice - shipping -
+            (amazonPrice * feePercent / 100.0) - otherCosts
+}
 
 fun loadDeals(context: Context): List<Deal> {
     val preferences = context.getSharedPreferences(
@@ -46,9 +49,9 @@ fun loadDeals(context: Context): List<Deal> {
                     item.optDouble("ebayPrice"),
                     item.optDouble("amazonPrice"),
                     item.optDouble("shipping"),
-                    item.optDouble("fees"),
-                    item.optDouble("otherCosts"),
-                    item.optDouble("profit")
+                    item.optDouble("feePercent",
+                        if (item.has("fees")) 15.0 else 15.0),
+                    item.optDouble("otherCosts")
                 )
             )
         }
@@ -67,9 +70,8 @@ fun saveDeals(context: Context, deals: List<Deal>) {
         item.put("ebayPrice", deal.ebayPrice)
         item.put("amazonPrice", deal.amazonPrice)
         item.put("shipping", deal.shipping)
-        item.put("fees", deal.fees)
+        item.put("feePercent", deal.feePercent)
         item.put("otherCosts", deal.otherCosts)
-        item.put("profit", deal.profit)
         array.put(item)
     }
 
@@ -110,9 +112,12 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
+            var automaticMode by remember { mutableStateOf(true) }
             var productSearch by remember { mutableStateOf("") }
             var minimumProfit by remember { mutableStateOf("10") }
             var searchMessage by remember { mutableStateOf("") }
+            var scanning by remember { mutableStateOf(false) }
+            var sortDescending by remember { mutableStateOf(true) }
 
             var ebayCost by remember { mutableStateOf("") }
             var amazonPrice by remember { mutableStateOf("") }
@@ -121,6 +126,14 @@ class MainActivity : ComponentActivity() {
             var otherCosts by remember { mutableStateOf("") }
             var saveMessage by remember { mutableStateOf("") }
 
+            var editingIndex by remember { mutableStateOf<Int?>(null) }
+            var editName by remember { mutableStateOf("") }
+            var editEbay by remember { mutableStateOf("") }
+            var editAmazon by remember { mutableStateOf("") }
+            var editShipping by remember { mutableStateOf("") }
+            var editFee by remember { mutableStateOf("15") }
+            var editOther by remember { mutableStateOf("") }
+
             val cost = ebayCost.toDoubleOrNull() ?: 0.0
             val sale = amazonPrice.toDoubleOrNull() ?: 0.0
             val shippingCost = shipping.toDoubleOrNull() ?: 0.0
@@ -128,7 +141,14 @@ class MainActivity : ComponentActivity() {
             val extra = otherCosts.toDoubleOrNull() ?: 0.0
 
             val estimatedFees = sale * fee / 100.0
-            val profit = sale - cost - shippingCost - estimatedFees - extra
+            val profit = sale - cost - shippingCost -
+                estimatedFees - extra
+
+            val displayedDeals = if (sortDescending) {
+                savedDeals.sortedByDescending { it.profit }
+            } else {
+                savedDeals.sortedBy { it.profit }
+            }
 
             MaterialTheme {
                 Scaffold { padding ->
@@ -143,7 +163,6 @@ class MainActivity : ComponentActivity() {
                             "FlipFinder",
                             style = MaterialTheme.typography.headlineLarge
                         )
-
                         Text("eBay to Amazon Deal Finder")
 
                         HorizontalDivider(
@@ -155,16 +174,51 @@ class MainActivity : ComponentActivity() {
                             style = MaterialTheme.typography.titleLarge
                         )
 
-                        OutlinedTextField(
-                            value = productSearch,
-                            onValueChange = {
-                                productSearch = it
-                                searchMessage = ""
-                            },
-                            label = { Text("Enter product or keyword") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth()
-                        )
+                        Text("Choose Search Mode")
+
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            RadioButton(
+                                selected = automaticMode,
+                                onClick = {
+                                    automaticMode = true
+                                    searchMessage = ""
+                                }
+                            )
+                            Text(
+                                "Automatic Deal Hunting",
+                                modifier = Modifier.clickable {
+                                    automaticMode = true
+                                    searchMessage = ""
+                                }
+                            )
+                        }
+
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            RadioButton(
+                                selected = !automaticMode,
+                                onClick = {
+                                    automaticMode = false
+                                    searchMessage = ""
+                                }
+                            )
+                            Text(
+                                "Specific Product Search",
+                                modifier = Modifier.clickable {
+                                    automaticMode = false
+                                    searchMessage = ""
+                                }
+                            )
+                        }
+
+                        if (!automaticMode) {
+                            OutlinedTextField(
+                                value = productSearch,
+                                onValueChange = { productSearch = it },
+                                label = { Text("Enter product or keyword") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
 
                         OutlinedTextField(
                             value = minimumProfit,
@@ -232,20 +286,39 @@ class MainActivity : ComponentActivity() {
 
                         Button(
                             onClick = {
+                                scanning = true
                                 searchMessage =
-                                    if (productSearch.isBlank()) {
-                                        "Enter a product name to search."
+                                    if (!automaticMode && productSearch.isBlank()) {
+                                        scanning = false
+                                        "Enter a product name first."
                                     } else {
-                                        "Search prepared for: $productSearch\n" +
-                                        "Categories selected: ${selectedCategories.size}\n" +
+                                        val mode = if (automaticMode) {
+                                            "Automatic Deal Hunting"
+                                        } else {
+                                            "Product: $productSearch"
+                                        }
+
+                                        "$mode\n" +
+                                        "Categories: ${selectedCategories.size}\n" +
                                         "Minimum profit: $${minimumProfit}\n\n" +
                                         "Live eBay connection is not connected yet."
                                     }
                             },
-                            modifier = Modifier.fillMaxWidth(),
-                            enabled = selectedCategories.isNotEmpty()
+                            enabled = selectedCategories.isNotEmpty() &&
+                                (minimumProfit.toDoubleOrNull() ?: -1.0) >= 0,
+                            modifier = Modifier.fillMaxWidth()
                         ) {
-                            Text("Search Products")
+                            Text("Start Scanning")
+                        }
+
+                        OutlinedButton(
+                            onClick = {
+                                scanning = false
+                                searchMessage = "Scanning stopped."
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Stop Scanning")
                         }
 
                         if (searchMessage.isNotBlank()) {
@@ -287,7 +360,6 @@ class MainActivity : ComponentActivity() {
                         Spacer(Modifier.height(12.dp))
 
                         Text("Estimated Amazon Fees: $${"%.2f".format(estimatedFees)}")
-
                         Text(
                             "Estimated Total Costs: $${"%.2f".format(cost + shippingCost + estimatedFees + extra)}"
                         )
@@ -305,23 +377,26 @@ class MainActivity : ComponentActivity() {
                         Button(
                             onClick = {
                                 if (productSearch.isBlank()) {
-                                    saveMessage = "Enter a product name first."
+                                    saveMessage = "Enter a product name before saving."
                                 } else if (
                                     ebayCost.toDoubleOrNull() == null ||
-                                    amazonPrice.toDoubleOrNull() == null
+                                    amazonPrice.toDoubleOrNull() == null ||
+                                    shipping.toDoubleOrNull() == null ||
+                                    feePercent.toDoubleOrNull() == null ||
+                                    otherCosts.toDoubleOrNull() == null
                                 ) {
-                                    saveMessage = "Enter valid purchase and selling prices first."
+                                    saveMessage = "Enter valid numbers in all calculator fields."
                                 } else {
-                                    val deal = Deal(
-                                        productSearch,
-                                        cost,
-                                        sale,
-                                        shippingCost,
-                                        estimatedFees,
-                                        extra,
-                                        profit
+                                    savedDeals.add(
+                                        Deal(
+                                            productSearch,
+                                            cost,
+                                            sale,
+                                            shippingCost,
+                                            fee,
+                                            extra
+                                        )
                                     )
-                                    savedDeals.add(deal)
                                     saveDeals(context, savedDeals)
                                     saveMessage = "Deal saved successfully!"
                                 }
@@ -347,11 +422,26 @@ class MainActivity : ComponentActivity() {
                             style = MaterialTheme.typography.titleLarge
                         )
 
+                        OutlinedButton(
+                            onClick = {
+                                sortDescending = !sortDescending
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                if (sortDescending) {
+                                    "Sort: Highest Profit First"
+                                } else {
+                                    "Sort: Lowest Profit First"
+                                }
+                            )
+                        }
+
                         if (savedDeals.isEmpty()) {
                             Text("No saved deals yet.")
                         }
 
-                        savedDeals.forEachIndexed { index, deal ->
+                        displayedDeals.forEach { deal ->
                             Card(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -364,29 +454,118 @@ class MainActivity : ComponentActivity() {
                                         deal.name,
                                         style = MaterialTheme.typography.titleMedium
                                     )
-
                                     Text("eBay Price: $${"%.2f".format(deal.ebayPrice)}")
                                     Text("Amazon Price: $${"%.2f".format(deal.amazonPrice)}")
+                                    Text("Shipping: $${"%.2f".format(deal.shipping)}")
                                     Text("Estimated Profit: $${"%.2f".format(deal.profit)}")
 
-                                    TextButton(
-                                        onClick = {
-                                            savedDeals.removeAt(index)
-                                            saveDeals(context, savedDeals)
+                                    Row {
+                                        TextButton(
+                                            onClick = {
+                                                val index = savedDeals.indexOf(deal)
+                                                if (index >= 0) {
+                                                    editingIndex = index
+                                                    editName = deal.name
+                                                    editEbay = deal.ebayPrice.toString()
+                                                    editAmazon = deal.amazonPrice.toString()
+                                                    editShipping = deal.shipping.toString()
+                                                    editFee = deal.feePercent.toString()
+                                                    editOther = deal.otherCosts.toString()
+                                                }
+                                            }
+                                        ) {
+                                            Text("Edit Deal")
                                         }
-                                    ) {
-                                        Text("Delete Deal")
+
+                                        TextButton(
+                                            onClick = {
+                                                savedDeals.remove(deal)
+                                                saveDeals(context, savedDeals)
+                                            }
+                                        ) {
+                                            Text("Delete Deal")
+                                        }
                                     }
                                 }
                             }
                         }
 
                         Spacer(Modifier.height(20.dp))
-
                         Text(
                             "Live eBay product searching will be connected separately."
                         )
                     }
+                }
+
+                if (editingIndex != null) {
+                    AlertDialog(
+                        onDismissRequest = { editingIndex = null },
+                        title = { Text("Edit Saved Deal") },
+                        text = {
+                            Column(
+                                modifier = Modifier.verticalScroll(
+                                    rememberScrollState()
+                                )
+                            ) {
+                                OutlinedTextField(
+                                    value = editName,
+                                    onValueChange = { editName = it },
+                                    label = { Text("Product Name") }
+                                )
+                                MoneyInput("eBay Purchase Price ($)", editEbay) {
+                                    editEbay = it
+                                }
+                                MoneyInput("Amazon Selling Price ($)", editAmazon) {
+                                    editAmazon = it
+                                }
+                                MoneyInput("Shipping Cost ($)", editShipping) {
+                                    editShipping = it
+                                }
+                                MoneyInput("Amazon Fee (%)", editFee) {
+                                    editFee = it
+                                }
+                                MoneyInput("Other Costs ($)", editOther) {
+                                    editOther = it
+                                }
+                            }
+                        },
+                        confirmButton = {
+                            TextButton(
+                                onClick = {
+                                    val index = editingIndex
+                                    val e = editEbay.toDoubleOrNull()
+                                    val a = editAmazon.toDoubleOrNull()
+                                    val s = editShipping.toDoubleOrNull()
+                                    val f = editFee.toDoubleOrNull()
+                                    val o = editOther.toDoubleOrNull()
+
+                                    if (
+                                        index != null &&
+                                        editName.isNotBlank() &&
+                                        e != null && a != null &&
+                                        s != null && f != null && o != null &&
+                                        e >= 0 && a >= 0 && s >= 0 &&
+                                        f >= 0 && o >= 0
+                                    ) {
+                                        savedDeals[index] = Deal(
+                                            editName, e, a, s, f, o
+                                        )
+                                        saveDeals(context, savedDeals)
+                                        editingIndex = null
+                                    }
+                                }
+                            ) {
+                                Text("Save Changes")
+                            }
+                        },
+                        dismissButton = {
+                            TextButton(
+                                onClick = { editingIndex = null }
+                            ) {
+                                Text("Cancel")
+                            }
+                        }
+                    )
                 }
             }
         }
