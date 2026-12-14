@@ -5,6 +5,8 @@ import android.os.Bundle
 import android.content.Context
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -18,6 +20,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.Locale
 
 val productCategories = listOf(
     "Electronics",
@@ -32,6 +35,14 @@ val productCategories = listOf(
     "Other"
 )
 
+val inventoryStatuses = listOf(
+    "Watching",
+    "Purchased",
+    "Listed on Amazon",
+    "Sold",
+    "Not Profitable"
+)
+
 data class Deal(
     val name: String,
     val ebayPrice: Double,
@@ -39,48 +50,73 @@ data class Deal(
     val shipping: Double,
     val feePercent: Double,
     val otherCosts: Double,
-    val category: String = "Other"
+    val category: String = "Other",
+    val ebayUrl: String = "",
+    val amazonUrl: String = "",
+    val notes: String = "",
+    val status: String = "Watching"
 ) {
     val profit: Double
         get() = amazonPrice - ebayPrice - shipping -
-            (amazonPrice * feePercent / 100.0) - otherCosts
+                (amazonPrice * feePercent / 100.0) - otherCosts
 
     val margin: Double
         get() = if (amazonPrice > 0) profit / amazonPrice * 100.0 else 0.0
+
+    val investment: Double
+        get() = ebayPrice + shipping + otherCosts +
+                (amazonPrice * feePercent / 100.0)
+
+    val roi: Double
+        get() = if (investment > 0) profit / investment * 100.0 else 0.0
+
+    val score: Int
+        get() {
+            val profitScore =
+                (profit.coerceAtLeast(0.0) / 50.0 * 40.0).coerceIn(0.0, 40.0)
+            val marginScore =
+                (margin.coerceAtLeast(0.0) / 30.0 * 30.0).coerceIn(0.0, 30.0)
+            val roiScore =
+                (roi.coerceAtLeast(0.0) / 100.0 * 30.0).coerceIn(0.0, 30.0)
+            return (profitScore + marginScore + roiScore).toInt()
+        }
+
+    fun maximumBuyingPrice(targetProfit: Double): Double {
+        return amazonPrice -
+                (amazonPrice * feePercent / 100.0) -
+                shipping - otherCosts - targetProfit
+    }
 }
 
-fun loadDeals(context: Context): List<Deal> {
-    val preferences = context.getSharedPreferences(
-        "FlipFinderDeals", Context.MODE_PRIVATE
-    )
-    val json = preferences.getString("deals", "[]") ?: "[]"
+fun loadDeals(context: Context): MutableList<Deal> {
+    val prefs = context.getSharedPreferences("FlipFinderDeals", Context.MODE_PRIVATE)
+    val json = prefs.getString("deals", "[]") ?: "[]"
+    val array = JSONArray(json)
     val deals = mutableListOf<Deal>()
 
-    try {
-        val array = JSONArray(json)
-        for (i in 0 until array.length()) {
-            val item = array.getJSONObject(i)
-            deals.add(
-                Deal(
-                    item.optString("name"),
-                    item.optDouble("ebayPrice"),
-                    item.optDouble("amazonPrice"),
-                    item.optDouble("shipping"),
-                    item.optDouble("feePercent", 15.0),
-                    item.optDouble("otherCosts"),
-                    item.optString("category", "Other")
-                )
+    for (i in 0 until array.length()) {
+        val item = array.optJSONObject(i) ?: continue
+        deals.add(
+            Deal(
+                name = item.optString("name", ""),
+                ebayPrice = item.optDouble("ebayPrice", 0.0),
+                amazonPrice = item.optDouble("amazonPrice", 0.0),
+                shipping = item.optDouble("shipping", 0.0),
+                feePercent = item.optDouble("feePercent", 15.0),
+                otherCosts = item.optDouble("otherCosts", 0.0),
+                category = item.optString("category", "Other"),
+                ebayUrl = item.optString("ebayUrl", ""),
+                amazonUrl = item.optString("amazonUrl", ""),
+                notes = item.optString("notes", ""),
+                status = item.optString("status", "Watching")
             )
-        }
-    } catch (_: Exception) {
+        )
     }
-
     return deals
 }
 
 fun saveDeals(context: Context, deals: List<Deal>) {
     val array = JSONArray()
-
     deals.forEach { deal ->
         val item = JSONObject()
         item.put("name", deal.name)
@@ -90,39 +126,38 @@ fun saveDeals(context: Context, deals: List<Deal>) {
         item.put("feePercent", deal.feePercent)
         item.put("otherCosts", deal.otherCosts)
         item.put("category", deal.category)
+        item.put("ebayUrl", deal.ebayUrl)
+        item.put("amazonUrl", deal.amazonUrl)
+        item.put("notes", deal.notes)
+        item.put("status", deal.status)
         array.put(item)
     }
+    context.getSharedPreferences("FlipFinderDeals", Context.MODE_PRIVATE)
+        .edit().putString("deals", array.toString()).apply()
+}
 
-    context.getSharedPreferences(
-        "FlipFinderDeals", Context.MODE_PRIVATE
-    ).edit().putString("deals", array.toString()).apply()
+fun csvCell(value: String): String {
+    return "\"" + value.replace("\"", "\"\"") + "\""
 }
 
 @Composable
 fun CategoryPicker(
-    label: String,
     selected: String,
-    onSelected: (String) -> Unit
+    onSelected: (String) -> Unit,
+    options: List<String> = productCategories
 ) {
     var expanded by remember { mutableStateOf(false) }
 
-    Box(modifier = Modifier.fillMaxWidth()) {
-        OutlinedButton(
-            onClick = { expanded = true },
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Text("$label: $selected")
+    Box {
+        OutlinedButton(onClick = { expanded = true }) {
+            Text(selected)
         }
-
-        DropdownMenu(
-            expanded = expanded,
-            onDismissRequest = { expanded = false }
-        ) {
-            productCategories.forEach { category ->
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            options.forEach { option ->
                 DropdownMenuItem(
-                    text = { Text(category) },
+                    text = { Text(option) },
                     onClick = {
-                        onSelected(category)
+                        onSelected(option)
                         expanded = false
                     }
                 )
@@ -131,631 +166,26 @@ fun CategoryPicker(
     }
 }
 
-class MainActivity : ComponentActivity() {
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
+@Composable
+fun StatusPicker(
+    selected: String,
+    onSelected: (String) -> Unit
+) {
+    var expanded by remember { mutableStateOf(false) }
 
-        setContent {
-            val context = this@MainActivity
-
-            val categories = productCategories
-
-            val selectedCategories = remember {
-                mutableStateListOf<String>().apply {
-                    addAll(categories)
-                }
-            }
-
-            val savedDeals = remember {
-                mutableStateListOf<Deal>().apply {
-                    addAll(loadDeals(context))
-                }
-            }
-
-            var automaticMode by remember { mutableStateOf(true) }
-            var productSearch by remember { mutableStateOf("") }
-            var minimumProfit by remember { mutableStateOf("10") }
-            var searchMessage by remember { mutableStateOf("") }
-            var scanning by remember { mutableStateOf(false) }
-            var sortDescending by remember { mutableStateOf(true) }
-
-            var dealName by remember { mutableStateOf("") }
-            var dealCategory by remember { mutableStateOf("Other") }
-
-            var ebayCost by remember { mutableStateOf("") }
-            var amazonPrice by remember { mutableStateOf("") }
-            var shipping by remember { mutableStateOf("") }
-            var feePercent by remember { mutableStateOf("15") }
-            var otherCosts by remember { mutableStateOf("") }
-            var saveMessage by remember { mutableStateOf("") }
-
-            var filterMinimumProfit by remember { mutableStateOf("0") }
-            var filterCategory by remember { mutableStateOf("All Categories") }
-
-            var editingIndex by remember { mutableStateOf<Int?>(null) }
-            var editName by remember { mutableStateOf("") }
-            var editEbay by remember { mutableStateOf("") }
-            var editAmazon by remember { mutableStateOf("") }
-            var editShipping by remember { mutableStateOf("") }
-            var editFee by remember { mutableStateOf("15") }
-            var editOther by remember { mutableStateOf("") }
-            var editCategory by remember { mutableStateOf("Other") }
-
-            var deleteIndex by remember { mutableStateOf<Int?>(null) }
-
-            val cost = ebayCost.toDoubleOrNull() ?: 0.0
-            val sale = amazonPrice.toDoubleOrNull() ?: 0.0
-            val shippingCost = shipping.toDoubleOrNull() ?: 0.0
-            val fee = feePercent.toDoubleOrNull() ?: 0.0
-            val extra = otherCosts.toDoubleOrNull() ?: 0.0
-
-            val estimatedFees = sale * fee / 100.0
-            val profit = sale - cost - shippingCost -
-                estimatedFees - extra
-            val margin = if (sale > 0) profit / sale * 100.0 else 0.0
-
-            val minimumFilter = filterMinimumProfit.toDoubleOrNull() ?: 0.0
-
-            val filteredDeals = savedDeals.filter { deal ->
-                deal.profit >= minimumFilter &&
-                    (filterCategory == "All Categories" ||
-                        deal.category == filterCategory)
-            }
-
-            val displayedDeals = if (sortDescending) {
-                filteredDeals.sortedByDescending { it.profit }
-            } else {
-                filteredDeals.sortedBy { it.profit }
-            }
-
-            MaterialTheme {
-                Scaffold { padding ->
-                    Column(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(padding)
-                            .padding(20.dp)
-                            .verticalScroll(rememberScrollState())
-                    ) {
-                        Text(
-                            "FlipFinder",
-                            style = MaterialTheme.typography.headlineLarge
-                        )
-                        Text("eBay to Amazon Deal Finder")
-
-                        HorizontalDivider(
-                            modifier = Modifier.padding(vertical = 16.dp)
-                        )
-
-                        Text(
-                            "Product Search",
-                            style = MaterialTheme.typography.titleLarge
-                        )
-
-                        Text("Choose Search Mode")
-
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            RadioButton(
-                                selected = automaticMode,
-                                onClick = {
-                                    automaticMode = true
-                                    searchMessage = ""
-                                }
-                            )
-                            Text(
-                                "Automatic Deal Hunting",
-                                modifier = Modifier.clickable {
-                                    automaticMode = true
-                                    searchMessage = ""
-                                }
-                            )
-                        }
-
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            RadioButton(
-                                selected = !automaticMode,
-                                onClick = {
-                                    automaticMode = false
-                                    searchMessage = ""
-                                }
-                            )
-                            Text(
-                                "Specific Product Search",
-                                modifier = Modifier.clickable {
-                                    automaticMode = false
-                                    searchMessage = ""
-                                }
-                            )
-                        }
-
-                        if (!automaticMode) {
-                            OutlinedTextField(
-                                value = productSearch,
-                                onValueChange = { productSearch = it },
-                                label = { Text("Enter product or keyword") },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                        }
-
-                        OutlinedTextField(
-                            value = minimumProfit,
-                            onValueChange = { minimumProfit = it },
-                            label = { Text("Minimum Profit ($)") },
-                            keyboardOptions = KeyboardOptions(
-                                keyboardType = KeyboardType.Decimal
-                            ),
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-
-                        Spacer(Modifier.height(12.dp))
-
-                        Text(
-                            "Choose Product Categories",
-                            style = MaterialTheme.typography.titleMedium
-                        )
-
-                        val allSelected =
-                            selectedCategories.size == categories.size
-
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.clickable {
-                                selectedCategories.clear()
-                                if (!allSelected) {
-                                    selectedCategories.addAll(categories)
-                                }
-                            }
-                        ) {
-                            Checkbox(
-                                checked = allSelected,
-                                onCheckedChange = {
-                                    selectedCategories.clear()
-                                    if (it) selectedCategories.addAll(categories)
-                                }
-                            )
-                            Text("All Categories")
-                        }
-
-                        categories.forEach { category ->
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable {
-                                        if (category in selectedCategories) {
-                                            selectedCategories.remove(category)
-                                        } else {
-                                            selectedCategories.add(category)
-                                        }
-                                    }
-                            ) {
-                                Checkbox(
-                                    checked = category in selectedCategories,
-                                    onCheckedChange = {
-                                        if (it) selectedCategories.add(category)
-                                        else selectedCategories.remove(category)
-                                    }
-                                )
-                                Text(category)
-                            }
-                        }
-
-                        Button(
-                            onClick = {
-                                scanning = true
-                                searchMessage =
-                                    if (!automaticMode && productSearch.isBlank()) {
-                                        scanning = false
-                                        "Enter a product name first."
-                                    } else {
-                                        val mode = if (automaticMode) {
-                                            "Automatic Deal Hunting"
-                                        } else {
-                                            "Product: $productSearch"
-                                        }
-
-                                        "$mode\n" +
-                                            "Categories: ${selectedCategories.size}\n" +
-                                            "Minimum profit: $${minimumProfit}\n\n" +
-                                            "Live eBay connection is not connected yet."
-                                    }
-                            },
-                            enabled = selectedCategories.isNotEmpty() &&
-                                (minimumProfit.toDoubleOrNull() ?: -1.0) >= 0,
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text("Start Scanning")
-                        }
-
-                        OutlinedButton(
-                            onClick = {
-                                scanning = false
-                                searchMessage = "Scanning stopped."
-                            },
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text("Stop Scanning")
-                        }
-
-                        if (searchMessage.isNotBlank()) {
-                            Text(
-                                searchMessage,
-                                modifier = Modifier.padding(vertical = 12.dp)
-                            )
-                        }
-
-                        HorizontalDivider(
-                            modifier = Modifier.padding(vertical = 20.dp)
-                        )
-
-                        Text(
-                            "Profit Calculator",
-                            style = MaterialTheme.typography.titleLarge
-                        )
-
-                        OutlinedTextField(
-                            value = dealName,
-                            onValueChange = { dealName = it },
-                            label = { Text("Product Name") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-
-                        CategoryPicker(
-                            "Product Category",
-                            dealCategory
-                        ) { dealCategory = it }
-
-                        MoneyInput("eBay Purchase Price ($)", ebayCost) {
-                            ebayCost = it
-                        }
-
-                        MoneyInput("Amazon Selling Price ($)", amazonPrice) {
-                            amazonPrice = it
-                        }
-
-                        MoneyInput("Shipping Cost ($)", shipping) {
-                            shipping = it
-                        }
-
-                        MoneyInput("Amazon Fee (%)", feePercent) {
-                            feePercent = it
-                        }
-
-                        MoneyInput("Other Costs ($)", otherCosts) {
-                            otherCosts = it
-                        }
-
-                        Spacer(Modifier.height(12.dp))
-
-                        Text("Estimated Amazon Fees: $${"%.2f".format(estimatedFees)}")
-                        Text(
-                            "Estimated Total Costs: $${"%.2f".format(cost + shippingCost + estimatedFees + extra)}"
-                        )
-
-                        Text(
-                            "Estimated Profit: $${"%.2f".format(profit)}",
-                            style = MaterialTheme.typography.headlineSmall,
-                            color = if (profit >= 0) {
-                                MaterialTheme.colorScheme.primary
-                            } else {
-                                MaterialTheme.colorScheme.error
-                            }
-                        )
-
-                        Text("Profit Margin: ${"%.1f".format(margin)}%")
-
-                        Button(
-                            onClick = {
-                                if (dealName.isBlank()) {
-                                    saveMessage = "Enter a product name before saving."
-                                } else if (
-                                    ebayCost.toDoubleOrNull() == null ||
-                                    amazonPrice.toDoubleOrNull() == null ||
-                                    shipping.toDoubleOrNull() == null ||
-                                    feePercent.toDoubleOrNull() == null ||
-                                    otherCosts.toDoubleOrNull() == null
-                                ) {
-                                    saveMessage = "Enter valid numbers in all calculator fields."
-                                } else if (
-                                    cost < 0 || sale < 0 || shippingCost < 0 ||
-                                    fee < 0 || extra < 0
-                                ) {
-                                    saveMessage = "Prices and costs cannot be negative."
-                                } else {
-                                    savedDeals.add(
-                                        Deal(
-                                            dealName,
-                                            cost,
-                                            sale,
-                                            shippingCost,
-                                            fee,
-                                            extra,
-                                            dealCategory
-                                        )
-                                    )
-                                    saveDeals(context, savedDeals)
-                                    saveMessage = "Deal saved successfully!"
-                                }
-                            },
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text("Save Deal")
-                        }
-
-                        if (saveMessage.isNotBlank()) {
-                            Text(
-                                saveMessage,
-                                modifier = Modifier.padding(vertical = 8.dp)
-                            )
-                        }
-
-                        HorizontalDivider(
-                            modifier = Modifier.padding(vertical = 20.dp)
-                        )
-
-                        Text(
-                            "Saved Deals (${savedDeals.size})",
-                            style = MaterialTheme.typography.titleLarge
-                        )
-
-                        OutlinedTextField(
-                            value = filterMinimumProfit,
-                            onValueChange = { filterMinimumProfit = it },
-                            label = { Text("Filter: Minimum Profit ($)") },
-                            keyboardOptions = KeyboardOptions(
-                                keyboardType = KeyboardType.Decimal
-                            ),
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-
-                        var filterMenuExpanded by remember {
-                            mutableStateOf(false)
-                        }
-
-                        Box(modifier = Modifier.fillMaxWidth()) {
-                            OutlinedButton(
-                                onClick = {
-                                    filterMenuExpanded = true
-                                },
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Text("Filter Category: $filterCategory")
-                            }
-
-                            DropdownMenu(
-                                expanded = filterMenuExpanded,
-                                onDismissRequest = {
-                                    filterMenuExpanded = false
-                                }
-                            ) {
-                                DropdownMenuItem(
-                                    text = { Text("All Categories") },
-                                    onClick = {
-                                        filterCategory = "All Categories"
-                                        filterMenuExpanded = false
-                                    }
-                                )
-                                categories.forEach { category ->
-                                    DropdownMenuItem(
-                                        text = { Text(category) },
-                                        onClick = {
-                                            filterCategory = category
-                                            filterMenuExpanded = false
-                                        }
-                                    )
-                                }
-                            }
-                        }
-
-                        OutlinedButton(
-                            onClick = {
-                                sortDescending = !sortDescending
-                            },
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text(
-                                if (sortDescending) {
-                                    "Sort: Highest Profit First"
-                                } else {
-                                    "Sort: Lowest Profit First"
-                                }
-                            )
-                        }
-
-                        Text(
-                            "Showing ${displayedDeals.size} of ${savedDeals.size} deals"
-                        )
-
-                        if (displayedDeals.isEmpty()) {
-                            Text("No deals match these filters.")
-                        }
-
-                        displayedDeals.forEach { deal ->
-                            Card(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(vertical = 6.dp)
-                            ) {
-                                Column(
-                                    modifier = Modifier.padding(12.dp)
-                                ) {
-                                    Text(
-                                        deal.name,
-                                        style = MaterialTheme.typography.titleMedium
-                                    )
-                                    Text("Category: ${deal.category}")
-                                    Text("eBay Price: $${"%.2f".format(deal.ebayPrice)}")
-                                    Text("Amazon Price: $${"%.2f".format(deal.amazonPrice)}")
-                                    Text("Shipping: $${"%.2f".format(deal.shipping)}")
-
-                                    Text(
-                                        "Estimated Profit: $${"%.2f".format(deal.profit)}",
-                                        style = MaterialTheme.typography.titleMedium
-                                    )
-                                    Text("Profit Margin: ${"%.1f".format(deal.margin)}%")
-
-                                    Row {
-                                        TextButton(
-                                            onClick = {
-                                                val index = savedDeals.indexOf(deal)
-                                                if (index >= 0) {
-                                                    editingIndex = index
-                                                    editName = deal.name
-                                                    editEbay = deal.ebayPrice.toString()
-                                                    editAmazon = deal.amazonPrice.toString()
-                                                    editShipping = deal.shipping.toString()
-                                                    editFee = deal.feePercent.toString()
-                                                    editOther = deal.otherCosts.toString()
-                                                    editCategory = deal.category
-                                                }
-                                            }
-                                        ) {
-                                            Text("Edit Deal")
-                                        }
-
-                                        TextButton(
-                                            onClick = {
-                                                deleteIndex = savedDeals.indexOf(deal)
-                                            }
-                                        ) {
-                                            Text("Delete Deal")
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        Spacer(Modifier.height(20.dp))
-                        Text(
-                            "Live eBay product searching will be connected separately."
-                        )
+    Box {
+        OutlinedButton(onClick = { expanded = true }) {
+            Text(selected)
+        }
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            inventoryStatuses.forEach { option ->
+                DropdownMenuItem(
+                    text = { Text(option) },
+                    onClick = {
+                        onSelected(option)
+                        expanded = false
                     }
-                }
-
-                if (editingIndex != null) {
-                    AlertDialog(
-                        onDismissRequest = { editingIndex = null },
-                        title = { Text("Edit Saved Deal") },
-                        text = {
-                            Column(
-                                modifier = Modifier.verticalScroll(
-                                    rememberScrollState()
-                                )
-                            ) {
-                                OutlinedTextField(
-                                    value = editName,
-                                    onValueChange = { editName = it },
-                                    label = { Text("Product Name") }
-                                )
-                                CategoryPicker(
-                                    "Product Category",
-                                    editCategory
-                                ) { editCategory = it }
-
-                                MoneyInput("eBay Purchase Price ($)", editEbay) {
-                                    editEbay = it
-                                }
-                                MoneyInput("Amazon Selling Price ($)", editAmazon) {
-                                    editAmazon = it
-                                }
-                                MoneyInput("Shipping Cost ($)", editShipping) {
-                                    editShipping = it
-                                }
-                                MoneyInput("Amazon Fee (%)", editFee) {
-                                    editFee = it
-                                }
-                                MoneyInput("Other Costs ($)", editOther) {
-                                    editOther = it
-                                }
-                            }
-                        },
-                        confirmButton = {
-                            TextButton(
-                                onClick = {
-                                    val index = editingIndex
-                                    val e = editEbay.toDoubleOrNull()
-                                    val a = editAmazon.toDoubleOrNull()
-                                    val s = editShipping.toDoubleOrNull()
-                                    val f = editFee.toDoubleOrNull()
-                                    val o = editOther.toDoubleOrNull()
-
-                                    if (
-                                        index != null &&
-                                        editName.isNotBlank() &&
-                                        e != null && a != null &&
-                                        s != null && f != null && o != null &&
-                                        e >= 0 && a >= 0 && s >= 0 &&
-                                        f >= 0 && o >= 0
-                                    ) {
-                                        savedDeals[index] = Deal(
-                                            editName,
-                                            e,
-                                            a,
-                                            s,
-                                            f,
-                                            o,
-                                            editCategory
-                                        )
-                                        saveDeals(context, savedDeals)
-                                        editingIndex = null
-                                    }
-                                }
-                            ) {
-                                Text("Save Changes")
-                            }
-                        },
-                        dismissButton = {
-                            TextButton(
-                                onClick = { editingIndex = null }
-                            ) {
-                                Text("Cancel")
-                            }
-                        }
-                    )
-                }
-
-                if (deleteIndex != null) {
-                    AlertDialog(
-                        onDismissRequest = {
-                            deleteIndex = null
-                        },
-                        title = {
-                            Text("Confirm Delete")
-                        },
-                        text = {
-                            Text("Are you sure you want to delete this saved deal? This cannot be undone.")
-                        },
-                        confirmButton = {
-                            TextButton(
-                                onClick = {
-                                    val index = deleteIndex
-                                    if (index != null &&
-                                        index in savedDeals.indices
-                                    ) {
-                                        savedDeals.removeAt(index)
-                                        saveDeals(context, savedDeals)
-                                    }
-                                    deleteIndex = null
-                                }
-                            ) {
-                                Text("Confirm Delete")
-                            }
-                        },
-                        dismissButton = {
-                            TextButton(
-                                onClick = {
-                                    deleteIndex = null
-                                }
-                            ) {
-                                Text("Cancel")
-                            }
-                        }
-                    )
-                }
+                )
             }
         }
     }
@@ -771,12 +201,649 @@ fun MoneyInput(
         value = value,
         onValueChange = onValueChange,
         label = { Text(label) },
-        keyboardOptions = KeyboardOptions(
-            keyboardType = KeyboardType.Decimal
-        ),
-        singleLine = true,
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = 4.dp)
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+        modifier = Modifier.fillMaxWidth(),
+        singleLine = true
     )
+}
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        val context = this
+
+        setContent {
+            MaterialTheme {
+                var savedDeals by remember {
+                    mutableStateOf(loadDeals(context).toList())
+                }
+
+                var automaticMode by remember { mutableStateOf(true) }
+                var productSearch by remember { mutableStateOf("") }
+                var minimumProfit by remember { mutableStateOf("10") }
+                var selectedCategories by remember {
+                    mutableStateOf(productCategories.toSet())
+                }
+                var scanning by remember { mutableStateOf(false) }
+                var searchMessage by remember { mutableStateOf("") }
+
+                var dealName by remember { mutableStateOf("") }
+                var dealCategory by remember { mutableStateOf("Other") }
+                var ebayPrice by remember { mutableStateOf("") }
+                var amazonPrice by remember { mutableStateOf("") }
+                var shipping by remember { mutableStateOf("0") }
+                var feePercent by remember { mutableStateOf("15") }
+                var otherCosts by remember { mutableStateOf("0") }
+                var ebayUrl by remember { mutableStateOf("") }
+                var amazonUrl by remember { mutableStateOf("") }
+                var notes by remember { mutableStateOf("") }
+                var dealStatus by remember { mutableStateOf("Watching") }
+                var saveMessage by remember { mutableStateOf("") }
+
+                var filterMinimumProfit by remember { mutableStateOf("0") }
+                var filterMinimumROI by remember { mutableStateOf("0") }
+                var filterCategory by remember { mutableStateOf("All Categories") }
+                var sortDescending by remember { mutableStateOf(true) }
+                var targetProfit by remember { mutableStateOf("10") }
+
+                var bulkText by remember { mutableStateOf("") }
+                var bulkMessage by remember { mutableStateOf("") }
+
+                var editingDeal by remember { mutableStateOf<Deal?>(null) }
+                var editName by remember { mutableStateOf("") }
+                var editCategory by remember { mutableStateOf("Other") }
+                var editEbay by remember { mutableStateOf("") }
+                var editAmazon by remember { mutableStateOf("") }
+                var editShipping by remember { mutableStateOf("") }
+                var editFee by remember { mutableStateOf("15") }
+                var editOther by remember { mutableStateOf("0") }
+                var editEbayUrl by remember { mutableStateOf("") }
+                var editAmazonUrl by remember { mutableStateOf("") }
+                var editNotes by remember { mutableStateOf("") }
+                var editStatus by remember { mutableStateOf("Watching") }
+                var deleteDeal by remember { mutableStateOf<Deal?>(null) }
+
+                var csvContent by remember { mutableStateOf("") }
+                var exportMessage by remember { mutableStateOf("") }
+
+                val csvLauncher = rememberLauncherForActivityResult(
+                    ActivityResultContracts.CreateDocument("text/csv")
+                ) { uri ->
+                    if (uri != null) {
+                        try {
+                            context.contentResolver.openOutputStream(uri)?.bufferedWriter()
+                                ?.use { it.write(csvContent) }
+                            exportMessage = "CSV file exported."
+                        } catch (e: Exception) {
+                            exportMessage = "Export failed: ${e.message}"
+                        }
+                    }
+                }
+
+                fun persist(updated: List<Deal>) {
+                    savedDeals = updated.toList()
+                    saveDeals(context, savedDeals)
+                }
+
+                fun isDuplicate(candidate: Deal): Boolean {
+                    return savedDeals.any {
+                        it.name.trim().equals(candidate.name.trim(), ignoreCase = true) &&
+                                it.ebayPrice == candidate.ebayPrice &&
+                                it.amazonPrice == candidate.amazonPrice
+                    }
+                }
+
+                val currentEbay = ebayPrice.toDoubleOrNull() ?: 0.0
+                val currentAmazon = amazonPrice.toDoubleOrNull() ?: 0.0
+                val currentShipping = shipping.toDoubleOrNull() ?: 0.0
+                val currentFee = feePercent.toDoubleOrNull() ?: 15.0
+                val currentOther = otherCosts.toDoubleOrNull() ?: 0.0
+                val currentTarget = targetProfit.toDoubleOrNull() ?: 10.0
+
+                val calculatorDeal = Deal(
+                    name = dealName,
+                    ebayPrice = currentEbay,
+                    amazonPrice = currentAmazon,
+                    shipping = currentShipping,
+                    feePercent = currentFee,
+                    otherCosts = currentOther,
+                    category = dealCategory,
+                    ebayUrl = ebayUrl,
+                    amazonUrl = amazonUrl,
+                    notes = notes,
+                    status = dealStatus
+                )
+
+                val filteredDeals = savedDeals.filter { deal ->
+                    deal.profit >= (filterMinimumProfit.toDoubleOrNull() ?: 0.0) &&
+                            deal.roi >= (filterMinimumROI.toDoubleOrNull() ?: 0.0) &&
+                            (filterCategory == "All Categories" ||
+                                    deal.category == filterCategory)
+                }.let {
+                    if (sortDescending) it.sortedByDescending { d -> d.profit }
+                    else it.sortedBy { d -> d.profit }
+                }
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState())
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Text("FlipFinder", style = MaterialTheme.typography.headlineLarge)
+                    Text("Resale opportunity calculator and deal tracker")
+
+                    Divider()
+
+                    Text("DEAL SCANNER", style = MaterialTheme.typography.titleLarge)
+
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        RadioButton(
+                            selected = automaticMode,
+                            onClick = { automaticMode = true }
+                        )
+                        Text("Automatic category mode")
+                        Spacer(Modifier.width(8.dp))
+                        RadioButton(
+                            selected = !automaticMode,
+                            onClick = { automaticMode = false }
+                        )
+                        Text("Keyword search")
+                    }
+
+                    if (!automaticMode) {
+                        OutlinedTextField(
+                            value = productSearch,
+                            onValueChange = { productSearch = it },
+                            label = { Text("Product name or keyword") },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+
+                    Text("Choose categories")
+
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(
+                            checked = selectedCategories.size == productCategories.size,
+                            onCheckedChange = {
+                                selectedCategories =
+                                    if (it) productCategories.toSet() else emptySet()
+                            }
+                        )
+                        Text("Select all categories")
+                    }
+
+                    productCategories.forEach { category ->
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Checkbox(
+                                checked = category in selectedCategories,
+                                onCheckedChange = { checked ->
+                                    selectedCategories =
+                                        if (checked) selectedCategories + category
+                                        else selectedCategories - category
+                                }
+                            )
+                            Text(category)
+                        }
+                    }
+
+                    MoneyInput(
+                        "Minimum desired profit ($)",
+                        minimumProfit
+                    ) { minimumProfit = it }
+
+                    Button(
+                        onClick = {
+                            scanning = !scanning
+                            searchMessage =
+                                if (scanning) "Scanning stopped."
+                                else "Live eBay connection is not connected yet. Your scanner settings are saved, but live product searches are not running."
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(if (scanning) "Stop Scanning" else "Start Scanning")
+                    }
+
+                    if (searchMessage.isNotBlank()) {
+                        Text(searchMessage)
+                    }
+
+                    Divider()
+
+                    Text("PROFIT CALCULATOR", style = MaterialTheme.typography.titleLarge)
+
+                    OutlinedTextField(
+                        value = dealName,
+                        onValueChange = { dealName = it },
+                        label = { Text("Product name") },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    Text("Product category")
+                    CategoryPicker(dealCategory, { dealCategory = it })
+
+                    MoneyInput("eBay buying price ($)", ebayPrice) { ebayPrice = it }
+                    MoneyInput("Amazon selling price ($)", amazonPrice) { amazonPrice = it }
+                    MoneyInput("Shipping cost ($)", shipping) { shipping = it }
+                    MoneyInput("Amazon fee (%)", feePercent) { feePercent = it }
+                    MoneyInput("Other costs ($)", otherCosts) { otherCosts = it }
+
+                    OutlinedTextField(
+                        value = ebayUrl,
+                        onValueChange = { ebayUrl = it },
+                        label = { Text("eBay listing URL (optional)") },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    OutlinedTextField(
+                        value = amazonUrl,
+                        onValueChange = { amazonUrl = it },
+                        label = { Text("Amazon product URL (optional)") },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    OutlinedTextField(
+                        value = notes,
+                        onValueChange = { notes = it },
+                        label = { Text("Deal notes (optional)") },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    Text("Inventory status")
+                    StatusPicker(dealStatus, { dealStatus = it })
+
+                    if (amazonPrice.toDoubleOrNull() != null) {
+                        Card {
+                            Column(Modifier.padding(12.dp)) {
+                                Text("Estimated profit: $${"%.2f".format(calculatorDeal.profit)}")
+                                Text("Profit margin: ${"%.1f".format(calculatorDeal.margin)}%")
+                                Text("ROI: ${"%.1f".format(calculatorDeal.roi)}%")
+                                Text("Opportunity score: ${calculatorDeal.score}/100")
+                                MoneyInput(
+                                    "Desired profit target ($)",
+                                    targetProfit
+                                ) { targetProfit = it }
+                                Text(
+                                    "Maximum eBay buying price: " +
+                                            "$${"%.2f".format(calculatorDeal.maximumBuyingPrice(currentTarget))}"
+                                )
+                                Text(
+                                    "Score is an estimate based on profit, margin, and ROI. " +
+                                            "It does not guarantee a sale or profit."
+                                )
+                            }
+                        }
+                    }
+
+                    Button(
+                        onClick = {
+                            if (dealName.isBlank() || ebayPrice.toDoubleOrNull() == null ||
+                                amazonPrice.toDoubleOrNull() == null
+                            ) {
+                                saveMessage = "Enter a product name and valid buying and selling prices."
+                            } else {
+                                val candidate = calculatorDeal
+                                if (isDuplicate(candidate)) {
+                                    saveMessage = "This deal already exists. Duplicate not added."
+                                } else {
+                                    persist(savedDeals + candidate)
+                                    saveMessage = "Deal saved."
+                                }
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Save Deal")
+                    }
+
+                    if (saveMessage.isNotBlank()) Text(saveMessage)
+
+                    Divider()
+
+                    Text("BULK DEAL ENTRY", style = MaterialTheme.typography.titleLarge)
+                    Text(
+                        "Enter one deal per line using this format:\n" +
+                                "Name | Category | eBay price | Amazon price | Shipping | Fee % | Other costs"
+                    )
+
+                    OutlinedTextField(
+                        value = bulkText,
+                        onValueChange = { bulkText = it },
+                        label = { Text("Paste multiple deals here") },
+                        modifier = Modifier.fillMaxWidth(),
+                        minLines = 4
+                    )
+
+                    Button(
+                        onClick = {
+                            var added = 0
+                            var skipped = 0
+                            val newDeals = savedDeals.toMutableList()
+
+                            bulkText.lines().filter { it.isNotBlank() }.forEach { line ->
+                                val parts = line.split("|").map { it.trim() }
+                                if (parts.size >= 7) {
+                                    val category = productCategories.firstOrNull {
+                                        it.equals(parts[1], ignoreCase = true)
+                                    } ?: "Other"
+
+                                    val candidate = Deal(
+                                        name = parts[0],
+                                        ebayPrice = parts[2].toDoubleOrNull() ?: -1.0,
+                                        amazonPrice = parts[3].toDoubleOrNull() ?: -1.0,
+                                        shipping = parts[4].toDoubleOrNull() ?: 0.0,
+                                        feePercent = parts[5].toDoubleOrNull() ?: 15.0,
+                                        otherCosts = parts[6].toDoubleOrNull() ?: 0.0,
+                                        category = category
+                                    )
+
+                                    val duplicate = newDeals.any {
+                                        it.name.trim().equals(candidate.name.trim(), true) &&
+                                                it.ebayPrice == candidate.ebayPrice &&
+                                                it.amazonPrice == candidate.amazonPrice
+                                    }
+
+                                    if (candidate.name.isNotBlank() &&
+                                        candidate.ebayPrice >= 0 &&
+                                        candidate.amazonPrice >= 0 &&
+                                        !duplicate
+                                    ) {
+                                        newDeals.add(candidate)
+                                        added++
+                                    } else {
+                                        skipped++
+                                    }
+                                } else {
+                                    skipped++
+                                }
+                            }
+
+                            persist(newDeals)
+                            bulkMessage = "$added deals added. $skipped lines skipped."
+                            bulkText = ""
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Add Bulk Deals")
+                    }
+
+                    if (bulkMessage.isNotBlank()) Text(bulkMessage)
+
+                    Divider()
+
+                    Text("DASHBOARD", style = MaterialTheme.typography.titleLarge)
+
+                    val totalProfit = savedDeals.sumOf { it.profit }
+                    val averageProfit =
+                        if (savedDeals.isNotEmpty()) totalProfit / savedDeals.size else 0.0
+                    val bestDeal = savedDeals.maxByOrNull { it.profit }
+
+                    Card {
+                        Column(
+                            Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text("Saved deals: ${savedDeals.size}")
+                            Text("Average estimated profit: $${"%.2f".format(averageProfit)}")
+                            Text("Potential total profit: $${"%.2f".format(totalProfit)}")
+                            Text("Best deal: ${bestDeal?.name ?: "None"}")
+                            if (bestDeal != null) {
+                                Text("Best deal profit: $${"%.2f".format(bestDeal.profit)}")
+                            }
+                            Text("Potential profit is an estimate, not money already earned.")
+
+                            Divider()
+                            Text("Inventory by status", style = MaterialTheme.typography.titleMedium)
+                            inventoryStatuses.forEach { status ->
+                                Text("$status: ${savedDeals.count { it.status == status }}")
+                            }
+                        }
+                    }
+
+                    Button(
+                        onClick = {
+                            val header = listOf(
+                                "Name", "Category", "eBay Price", "Amazon Price",
+                                "Shipping", "Fee Percent", "Other Costs", "Profit",
+                                "Margin", "ROI", "Score", "Status",
+                                "eBay URL", "Amazon URL", "Notes"
+                            ).joinToString(",") { csvCell(it) }
+
+                            val rows = savedDeals.joinToString("\n") { d ->
+                                listOf(
+                                    d.name,
+                                    d.category,
+                                    d.ebayPrice.toString(),
+                                    d.amazonPrice.toString(),
+                                    d.shipping.toString(),
+                                    d.feePercent.toString(),
+                                    d.otherCosts.toString(),
+                                    "%.2f".format(Locale.US, d.profit),
+                                    "%.2f".format(Locale.US, d.margin),
+                                    "%.2f".format(Locale.US, d.roi),
+                                    d.score.toString(),
+                                    d.status,
+                                    d.ebayUrl,
+                                    d.amazonUrl,
+                                    d.notes
+                                ).joinToString(",") { csvCell(it) }
+                            }
+
+                            csvContent = header + "\n" + rows
+                            csvLauncher.launch("FlipFinder_Deals.csv")
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Export Deals to CSV Spreadsheet")
+                    }
+
+                    if (exportMessage.isNotBlank()) Text(exportMessage)
+
+                    Divider()
+
+                    Text("SAVED DEALS", style = MaterialTheme.typography.titleLarge)
+
+                    MoneyInput(
+                        "Minimum profit filter ($)",
+                        filterMinimumProfit
+                    ) { filterMinimumProfit = it }
+
+                    MoneyInput(
+                        "Minimum ROI filter (%)",
+                        filterMinimumROI
+                    ) { filterMinimumROI = it }
+
+                    Text("Category filter")
+                    CategoryPicker(
+                        filterCategory,
+                        { filterCategory = it },
+                        listOf("All Categories") + productCategories
+                    )
+
+                    Button(
+                        onClick = { sortDescending = !sortDescending },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            if (sortDescending) "Sort: Highest Profit First"
+                            else "Sort: Lowest Profit First"
+                        )
+                    }
+
+                    Text("Showing ${filteredDeals.size} of ${savedDeals.size} deals")
+
+                    filteredDeals.forEach { deal ->
+                        Card {
+                            Column(
+                                Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Text(deal.name, style = MaterialTheme.typography.titleMedium)
+                                Text("Category: ${deal.category}")
+                                Text("Status: ${deal.status}")
+                                Text("Estimated profit: $${"%.2f".format(deal.profit)}")
+                                Text("Margin: ${"%.1f".format(deal.margin)}%")
+                                Text("ROI: ${"%.1f".format(deal.roi)}%")
+                                Text("Opportunity score: ${deal.score}/100")
+
+                                val meetsTargets =
+                                    deal.profit >= (minimumProfit.toDoubleOrNull() ?: 10.0) &&
+                                            deal.roi >= (filterMinimumROI.toDoubleOrNull() ?: 0.0)
+
+                                Text(
+                                    if (meetsTargets) "Meets your scanner profit and ROI targets"
+                                    else "Below your scanner profit or ROI target"
+                                )
+
+                                if (deal.ebayUrl.isNotBlank()) Text("eBay: ${deal.ebayUrl}")
+                                if (deal.amazonUrl.isNotBlank()) Text("Amazon: ${deal.amazonUrl}")
+                                if (deal.notes.isNotBlank()) Text("Notes: ${deal.notes}")
+
+                                Text("Update inventory status")
+                                StatusPicker(deal.status) { newStatus ->
+                                    val index = savedDeals.indexOf(deal)
+                                    if (index >= 0) {
+                                        val updated = savedDeals.toMutableList()
+                                        updated[index] = deal.copy(status = newStatus)
+                                        persist(updated)
+                                    }
+                                }
+
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Button(onClick = {
+                                        editingDeal = deal
+                                        editName = deal.name
+                                        editCategory = deal.category
+                                        editEbay = deal.ebayPrice.toString()
+                                        editAmazon = deal.amazonPrice.toString()
+                                        editShipping = deal.shipping.toString()
+                                        editFee = deal.feePercent.toString()
+                                        editOther = deal.otherCosts.toString()
+                                        editEbayUrl = deal.ebayUrl
+                                        editAmazonUrl = deal.amazonUrl
+                                        editNotes = deal.notes
+                                        editStatus = deal.status
+                                    }) {
+                                        Text("Edit")
+                                    }
+
+                                    OutlinedButton(onClick = { deleteDeal = deal }) {
+                                        Text("Delete")
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (savedDeals.isEmpty()) {
+                        Text("No saved deals yet. Use the calculator to add your first deal.")
+                    }
+                }
+
+                if (editingDeal != null) {
+                    AlertDialog(
+                        onDismissRequest = { editingDeal = null },
+                        title = { Text("Edit Deal") },
+                        text = {
+                            Column(
+                                modifier = Modifier
+                                    .heightIn(max = 500.dp)
+                                    .verticalScroll(rememberScrollState()),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                OutlinedTextField(
+                                    editName,
+                                    { editName = it },
+                                    label = { Text("Product name") }
+                                )
+                                CategoryPicker(editCategory, { editCategory = it })
+                                MoneyInput("eBay price", editEbay) { editEbay = it }
+                                MoneyInput("Amazon price", editAmazon) { editAmazon = it }
+                                MoneyInput("Shipping", editShipping) { editShipping = it }
+                                MoneyInput("Fee percent", editFee) { editFee = it }
+                                MoneyInput("Other costs", editOther) { editOther = it }
+                                OutlinedTextField(
+                                    editEbayUrl,
+                                    { editEbayUrl = it },
+                                    label = { Text("eBay URL") }
+                                )
+                                OutlinedTextField(
+                                    editAmazonUrl,
+                                    { editAmazonUrl = it },
+                                    label = { Text("Amazon URL") }
+                                )
+                                OutlinedTextField(
+                                    editNotes,
+                                    { editNotes = it },
+                                    label = { Text("Notes") }
+                                )
+                                StatusPicker(editStatus, { editStatus = it })
+                            }
+                        },
+                        confirmButton = {
+                            TextButton(onClick = {
+                                val old = editingDeal
+                                val index = savedDeals.indexOf(old)
+                                val buy = editEbay.toDoubleOrNull()
+                                val sale = editAmazon.toDoubleOrNull()
+
+                                if (old != null && index >= 0 &&
+                                    editName.isNotBlank() && buy != null && sale != null
+                                ) {
+                                    val updated = savedDeals.toMutableList()
+                                    updated[index] = Deal(
+                                        name = editName,
+                                        ebayPrice = buy,
+                                        amazonPrice = sale,
+                                        shipping = editShipping.toDoubleOrNull() ?: 0.0,
+                                        feePercent = editFee.toDoubleOrNull() ?: 15.0,
+                                        otherCosts = editOther.toDoubleOrNull() ?: 0.0,
+                                        category = editCategory,
+                                        ebayUrl = editEbayUrl,
+                                        amazonUrl = editAmazonUrl,
+                                        notes = editNotes,
+                                        status = editStatus
+                                    )
+                                    persist(updated)
+                                    editingDeal = null
+                                }
+                            }) {
+                                Text("Save Changes")
+                            }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { editingDeal = null }) {
+                                Text("Cancel")
+                            }
+                        }
+                    )
+                }
+
+                if (deleteDeal != null) {
+                    AlertDialog(
+                        onDismissRequest = { deleteDeal = null },
+                        title = { Text("Delete Deal?") },
+                        text = { Text("Are you sure you want to delete ${deleteDeal?.name}?") },
+                        confirmButton = {
+                            TextButton(onClick = {
+                                val updated = savedDeals.toMutableList()
+                                updated.remove(deleteDeal)
+                                persist(updated)
+                                deleteDeal = null
+                            }) {
+                                Text("Confirm Delete")
+                            }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { deleteDeal = null }) {
+                                Text("Cancel")
+                            }
+                        }
+                    )
+                }
+            }
+        }
+    }
 }
