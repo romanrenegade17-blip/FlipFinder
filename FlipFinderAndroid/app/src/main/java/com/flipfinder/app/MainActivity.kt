@@ -4,6 +4,7 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -15,35 +16,50 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
 
         setContent {
+            var scanning by remember { mutableStateOf(false) }
+
             MaterialTheme {
-                Surface(
-                    modifier = Modifier.fillMaxSize()
-                ) {
+                Scaffold { padding ->
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
-                            .padding(24.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center
+                            .padding(padding)
+                            .padding(20.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
                     ) {
                         Text(
-                            text = "FlipFinder",
+                            "FlipFinder",
                             style = MaterialTheme.typography.headlineLarge
                         )
 
-                        Spacer(modifier = Modifier.height(16.dp))
+                        Text("eBay to Amazon Deal Finder")
 
-                        Text("Find products with resale potential.")
+                        Spacer(Modifier.height(24.dp))
 
-                        Spacer(modifier = Modifier.height(24.dp))
-
-                        Button(onClick = {}) {
-                            Text("Start Scanning")
+                        Button(
+                            onClick = { scanning = !scanning },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(if (scanning) "Stop Scanning" else "Start Scanning")
                         }
 
+                        Spacer(Modifier.height(16.dp))
+
                         Text(
-                            text = "Product scanning setup coming next.",
-                            modifier = Modifier.padding(top = 16.dp)
+                            if (scanning) "Scanner interface active" 
+                            else "Ready to find profitable products"
+                        )
+
+                        Spacer(Modifier.height(24.dp))
+
+                        Text(
+                            "Potential Deals",
+                            style = MaterialTheme.typography.titleLarge
+                        )
+
+                        Text(
+                            "Live product scanning will be connected next.",
+                            modifier = Modifier.padding(top = 12.dp)
                         )
                     }
                 }
