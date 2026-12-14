@@ -1,11 +1,10 @@
-
 name: Build FlipFinder Android APK
 
 on:
   workflow_dispatch:
   push:
     paths:
-      - 'FlipFinderAndroid_Starter.zip'
+      - 'FlipFinderAndroid/**'
       - '.github/workflows/android.yml'
 
 jobs:
@@ -15,9 +14,6 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-
-      - name: Extract Android project
-        run: unzip -o FlipFinderAndroid_Starter.zip -d .
 
       - name: Set up Java
         uses: actions/setup-java@v4
