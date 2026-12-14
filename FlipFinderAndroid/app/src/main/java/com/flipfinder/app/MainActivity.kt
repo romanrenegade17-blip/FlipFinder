@@ -19,17 +19,34 @@ import androidx.compose.ui.unit.dp
 import org.json.JSONArray
 import org.json.JSONObject
 
+val productCategories = listOf(
+    "Electronics",
+    "Toys & Games",
+    "Tools & Home Improvement",
+    "Home & Kitchen",
+    "Clothing & Shoes",
+    "Sports & Outdoors",
+    "Collectibles",
+    "Automotive",
+    "Health & Beauty",
+    "Other"
+)
+
 data class Deal(
     val name: String,
     val ebayPrice: Double,
     val amazonPrice: Double,
     val shipping: Double,
     val feePercent: Double,
-    val otherCosts: Double
+    val otherCosts: Double,
+    val category: String = "Other"
 ) {
     val profit: Double
         get() = amazonPrice - ebayPrice - shipping -
             (amazonPrice * feePercent / 100.0) - otherCosts
+
+    val margin: Double
+        get() = if (amazonPrice > 0) profit / amazonPrice * 100.0 else 0.0
 }
 
 fun loadDeals(context: Context): List<Deal> {
@@ -49,9 +66,9 @@ fun loadDeals(context: Context): List<Deal> {
                     item.optDouble("ebayPrice"),
                     item.optDouble("amazonPrice"),
                     item.optDouble("shipping"),
-                    item.optDouble("feePercent",
-                        if (item.has("fees")) 15.0 else 15.0),
-                    item.optDouble("otherCosts")
+                    item.optDouble("feePercent", 15.0),
+                    item.optDouble("otherCosts"),
+                    item.optString("category", "Other")
                 )
             )
         }
@@ -72,12 +89,46 @@ fun saveDeals(context: Context, deals: List<Deal>) {
         item.put("shipping", deal.shipping)
         item.put("feePercent", deal.feePercent)
         item.put("otherCosts", deal.otherCosts)
+        item.put("category", deal.category)
         array.put(item)
     }
 
     context.getSharedPreferences(
         "FlipFinderDeals", Context.MODE_PRIVATE
     ).edit().putString("deals", array.toString()).apply()
+}
+
+@Composable
+fun CategoryPicker(
+    label: String,
+    selected: String,
+    onSelected: (String) -> Unit
+) {
+    var expanded by remember { mutableStateOf(false) }
+
+    Box(modifier = Modifier.fillMaxWidth()) {
+        OutlinedButton(
+            onClick = { expanded = true },
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text("$label: $selected")
+        }
+
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { expanded = false }
+        ) {
+            productCategories.forEach { category ->
+                DropdownMenuItem(
+                    text = { Text(category) },
+                    onClick = {
+                        onSelected(category)
+                        expanded = false
+                    }
+                )
+            }
+        }
+    }
 }
 
 class MainActivity : ComponentActivity() {
@@ -87,18 +138,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             val context = this@MainActivity
 
-            val categories = listOf(
-                "Electronics",
-                "Toys & Games",
-                "Tools & Home Improvement",
-                "Home & Kitchen",
-                "Clothing & Shoes",
-                "Sports & Outdoors",
-                "Collectibles",
-                "Automotive",
-                "Health & Beauty",
-                "Other"
-            )
+            val categories = productCategories
 
             val selectedCategories = remember {
                 mutableStateListOf<String>().apply {
@@ -119,12 +159,18 @@ class MainActivity : ComponentActivity() {
             var scanning by remember { mutableStateOf(false) }
             var sortDescending by remember { mutableStateOf(true) }
 
+            var dealName by remember { mutableStateOf("") }
+            var dealCategory by remember { mutableStateOf("Other") }
+
             var ebayCost by remember { mutableStateOf("") }
             var amazonPrice by remember { mutableStateOf("") }
             var shipping by remember { mutableStateOf("") }
             var feePercent by remember { mutableStateOf("15") }
             var otherCosts by remember { mutableStateOf("") }
             var saveMessage by remember { mutableStateOf("") }
+
+            var filterMinimumProfit by remember { mutableStateOf("0") }
+            var filterCategory by remember { mutableStateOf("All Categories") }
 
             var editingIndex by remember { mutableStateOf<Int?>(null) }
             var editName by remember { mutableStateOf("") }
@@ -133,6 +179,9 @@ class MainActivity : ComponentActivity() {
             var editShipping by remember { mutableStateOf("") }
             var editFee by remember { mutableStateOf("15") }
             var editOther by remember { mutableStateOf("") }
+            var editCategory by remember { mutableStateOf("Other") }
+
+            var deleteIndex by remember { mutableStateOf<Int?>(null) }
 
             val cost = ebayCost.toDoubleOrNull() ?: 0.0
             val sale = amazonPrice.toDoubleOrNull() ?: 0.0
@@ -143,11 +192,20 @@ class MainActivity : ComponentActivity() {
             val estimatedFees = sale * fee / 100.0
             val profit = sale - cost - shippingCost -
                 estimatedFees - extra
+            val margin = if (sale > 0) profit / sale * 100.0 else 0.0
+
+            val minimumFilter = filterMinimumProfit.toDoubleOrNull() ?: 0.0
+
+            val filteredDeals = savedDeals.filter { deal ->
+                deal.profit >= minimumFilter &&
+                    (filterCategory == "All Categories" ||
+                        deal.category == filterCategory)
+            }
 
             val displayedDeals = if (sortDescending) {
-                savedDeals.sortedByDescending { it.profit }
+                filteredDeals.sortedByDescending { it.profit }
             } else {
-                savedDeals.sortedBy { it.profit }
+                filteredDeals.sortedBy { it.profit }
             }
 
             MaterialTheme {
@@ -299,9 +357,9 @@ class MainActivity : ComponentActivity() {
                                         }
 
                                         "$mode\n" +
-                                        "Categories: ${selectedCategories.size}\n" +
-                                        "Minimum profit: $${minimumProfit}\n\n" +
-                                        "Live eBay connection is not connected yet."
+                                            "Categories: ${selectedCategories.size}\n" +
+                                            "Minimum profit: $${minimumProfit}\n\n" +
+                                            "Live eBay connection is not connected yet."
                                     }
                             },
                             enabled = selectedCategories.isNotEmpty() &&
@@ -336,6 +394,19 @@ class MainActivity : ComponentActivity() {
                             "Profit Calculator",
                             style = MaterialTheme.typography.titleLarge
                         )
+
+                        OutlinedTextField(
+                            value = dealName,
+                            onValueChange = { dealName = it },
+                            label = { Text("Product Name") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
+                        CategoryPicker(
+                            "Product Category",
+                            dealCategory
+                        ) { dealCategory = it }
 
                         MoneyInput("eBay Purchase Price ($)", ebayCost) {
                             ebayCost = it
@@ -374,9 +445,11 @@ class MainActivity : ComponentActivity() {
                             }
                         )
 
+                        Text("Profit Margin: ${"%.1f".format(margin)}%")
+
                         Button(
                             onClick = {
-                                if (productSearch.isBlank()) {
+                                if (dealName.isBlank()) {
                                     saveMessage = "Enter a product name before saving."
                                 } else if (
                                     ebayCost.toDoubleOrNull() == null ||
@@ -386,15 +459,21 @@ class MainActivity : ComponentActivity() {
                                     otherCosts.toDoubleOrNull() == null
                                 ) {
                                     saveMessage = "Enter valid numbers in all calculator fields."
+                                } else if (
+                                    cost < 0 || sale < 0 || shippingCost < 0 ||
+                                    fee < 0 || extra < 0
+                                ) {
+                                    saveMessage = "Prices and costs cannot be negative."
                                 } else {
                                     savedDeals.add(
                                         Deal(
-                                            productSearch,
+                                            dealName,
                                             cost,
                                             sale,
                                             shippingCost,
                                             fee,
-                                            extra
+                                            extra,
+                                            dealCategory
                                         )
                                     )
                                     saveDeals(context, savedDeals)
@@ -422,6 +501,56 @@ class MainActivity : ComponentActivity() {
                             style = MaterialTheme.typography.titleLarge
                         )
 
+                        OutlinedTextField(
+                            value = filterMinimumProfit,
+                            onValueChange = { filterMinimumProfit = it },
+                            label = { Text("Filter: Minimum Profit ($)") },
+                            keyboardOptions = KeyboardOptions(
+                                keyboardType = KeyboardType.Decimal
+                            ),
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
+                        var filterMenuExpanded by remember {
+                            mutableStateOf(false)
+                        }
+
+                        Box(modifier = Modifier.fillMaxWidth()) {
+                            OutlinedButton(
+                                onClick = {
+                                    filterMenuExpanded = true
+                                },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text("Filter Category: $filterCategory")
+                            }
+
+                            DropdownMenu(
+                                expanded = filterMenuExpanded,
+                                onDismissRequest = {
+                                    filterMenuExpanded = false
+                                }
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text("All Categories") },
+                                    onClick = {
+                                        filterCategory = "All Categories"
+                                        filterMenuExpanded = false
+                                    }
+                                )
+                                categories.forEach { category ->
+                                    DropdownMenuItem(
+                                        text = { Text(category) },
+                                        onClick = {
+                                            filterCategory = category
+                                            filterMenuExpanded = false
+                                        }
+                                    )
+                                }
+                            }
+                        }
+
                         OutlinedButton(
                             onClick = {
                                 sortDescending = !sortDescending
@@ -437,8 +566,12 @@ class MainActivity : ComponentActivity() {
                             )
                         }
 
-                        if (savedDeals.isEmpty()) {
-                            Text("No saved deals yet.")
+                        Text(
+                            "Showing ${displayedDeals.size} of ${savedDeals.size} deals"
+                        )
+
+                        if (displayedDeals.isEmpty()) {
+                            Text("No deals match these filters.")
                         }
 
                         displayedDeals.forEach { deal ->
@@ -454,10 +587,16 @@ class MainActivity : ComponentActivity() {
                                         deal.name,
                                         style = MaterialTheme.typography.titleMedium
                                     )
+                                    Text("Category: ${deal.category}")
                                     Text("eBay Price: $${"%.2f".format(deal.ebayPrice)}")
                                     Text("Amazon Price: $${"%.2f".format(deal.amazonPrice)}")
                                     Text("Shipping: $${"%.2f".format(deal.shipping)}")
-                                    Text("Estimated Profit: $${"%.2f".format(deal.profit)}")
+
+                                    Text(
+                                        "Estimated Profit: $${"%.2f".format(deal.profit)}",
+                                        style = MaterialTheme.typography.titleMedium
+                                    )
+                                    Text("Profit Margin: ${"%.1f".format(deal.margin)}%")
 
                                     Row {
                                         TextButton(
@@ -471,6 +610,7 @@ class MainActivity : ComponentActivity() {
                                                     editShipping = deal.shipping.toString()
                                                     editFee = deal.feePercent.toString()
                                                     editOther = deal.otherCosts.toString()
+                                                    editCategory = deal.category
                                                 }
                                             }
                                         ) {
@@ -479,8 +619,7 @@ class MainActivity : ComponentActivity() {
 
                                         TextButton(
                                             onClick = {
-                                                savedDeals.remove(deal)
-                                                saveDeals(context, savedDeals)
+                                                deleteIndex = savedDeals.indexOf(deal)
                                             }
                                         ) {
                                             Text("Delete Deal")
@@ -512,6 +651,11 @@ class MainActivity : ComponentActivity() {
                                     onValueChange = { editName = it },
                                     label = { Text("Product Name") }
                                 )
+                                CategoryPicker(
+                                    "Product Category",
+                                    editCategory
+                                ) { editCategory = it }
+
                                 MoneyInput("eBay Purchase Price ($)", editEbay) {
                                     editEbay = it
                                 }
@@ -548,7 +692,13 @@ class MainActivity : ComponentActivity() {
                                         f >= 0 && o >= 0
                                     ) {
                                         savedDeals[index] = Deal(
-                                            editName, e, a, s, f, o
+                                            editName,
+                                            e,
+                                            a,
+                                            s,
+                                            f,
+                                            o,
+                                            editCategory
                                         )
                                         saveDeals(context, savedDeals)
                                         editingIndex = null
@@ -561,6 +711,45 @@ class MainActivity : ComponentActivity() {
                         dismissButton = {
                             TextButton(
                                 onClick = { editingIndex = null }
+                            ) {
+                                Text("Cancel")
+                            }
+                        }
+                    )
+                }
+
+                if (deleteIndex != null) {
+                    AlertDialog(
+                        onDismissRequest = {
+                            deleteIndex = null
+                        },
+                        title = {
+                            Text("Confirm Delete")
+                        },
+                        text = {
+                            Text("Are you sure you want to delete this saved deal? This cannot be undone.")
+                        },
+                        confirmButton = {
+                            TextButton(
+                                onClick = {
+                                    val index = deleteIndex
+                                    if (index != null &&
+                                        index in savedDeals.indices
+                                    ) {
+                                        savedDeals.removeAt(index)
+                                        saveDeals(context, savedDeals)
+                                    }
+                                    deleteIndex = null
+                                }
+                            ) {
+                                Text("Confirm Delete")
+                            }
+                        },
+                        dismissButton = {
+                            TextButton(
+                                onClick = {
+                                    deleteIndex = null
+                                }
                             ) {
                                 Text("Cancel")
                             }
