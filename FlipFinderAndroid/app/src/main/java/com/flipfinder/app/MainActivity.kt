@@ -41,6 +41,10 @@ class MainActivity : ComponentActivity() {
             }
 
             var scanning by remember { mutableStateOf(false) }
+            var productSearch by remember { mutableStateOf("") }
+            var minimumProfit by remember { mutableStateOf("10") }
+            var searchMessage by remember { mutableStateOf("") }
+
             var ebayCost by remember { mutableStateOf("") }
             var amazonPrice by remember { mutableStateOf("") }
             var shipping by remember { mutableStateOf("") }
@@ -69,13 +73,47 @@ class MainActivity : ComponentActivity() {
                             "FlipFinder",
                             style = MaterialTheme.typography.headlineLarge
                         )
+
                         Text("eBay to Amazon Deal Finder")
 
-                        Spacer(Modifier.height(20.dp))
+                        HorizontalDivider(
+                            modifier = Modifier.padding(vertical = 16.dp)
+                        )
+
+                        Text(
+                            "Product Search",
+                            style = MaterialTheme.typography.titleLarge
+                        )
+
+                        OutlinedTextField(
+                            value = productSearch,
+                            onValueChange = {
+                                productSearch = it
+                                searchMessage = ""
+                            },
+                            label = { Text("Enter product or keyword") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
+                        Spacer(Modifier.height(8.dp))
+
+                        OutlinedTextField(
+                            value = minimumProfit,
+                            onValueChange = { minimumProfit = it },
+                            label = { Text("Minimum Profit ($)") },
+                            keyboardOptions = KeyboardOptions(
+                                keyboardType = KeyboardType.Decimal
+                            ),
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
+                        Spacer(Modifier.height(12.dp))
 
                         Text(
                             "Choose Product Categories",
-                            style = MaterialTheme.typography.titleLarge
+                            style = MaterialTheme.typography.titleMedium
                         )
 
                         val allSelected =
@@ -83,18 +121,22 @@ class MainActivity : ComponentActivity() {
 
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.clickable {
-                                selectedCategories.clear()
-                                if (!allSelected) {
-                                    selectedCategories.addAll(categories)
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    selectedCategories.clear()
+                                    if (!allSelected) {
+                                        selectedCategories.addAll(categories)
+                                    }
                                 }
-                            }
                         ) {
                             Checkbox(
                                 checked = allSelected,
                                 onCheckedChange = {
                                     selectedCategories.clear()
-                                    if (it) selectedCategories.addAll(categories)
+                                    if (it) {
+                                        selectedCategories.addAll(categories)
+                                    }
                                 }
                             )
                             Text("All Categories")
@@ -124,23 +166,42 @@ class MainActivity : ComponentActivity() {
                             }
                         }
 
-                        Spacer(Modifier.height(20.dp))
+                        Spacer(Modifier.height(12.dp))
 
                         Button(
-                            onClick = { scanning = !scanning },
+                            onClick = {
+                                scanning = true
+                                searchMessage = if (productSearch.isBlank()) {
+                                    "Enter a product name to search."
+                                } else {
+                                    "Search prepared for: $productSearch\n" +
+                                    "Categories selected: ${selectedCategories.size}\n" +
+                                    "Minimum profit: $${minimumProfit}\n\n" +
+                                    "Live eBay connection is not connected yet."
+                                }
+                            },
                             modifier = Modifier.fillMaxWidth(),
                             enabled = selectedCategories.isNotEmpty()
                         ) {
-                            Text(
-                                if (scanning) "Stop Scanning"
-                                else "Start Scanning"
-                            )
+                            Text("Search Products")
                         }
 
-                        Text(
-                            if (scanning) "Scanner interface active"
-                            else "${selectedCategories.size} categories selected"
-                        )
+                        OutlinedButton(
+                            onClick = {
+                                scanning = false
+                                searchMessage = "Search stopped."
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Stop Search")
+                        }
+
+                        if (searchMessage.isNotBlank()) {
+                            Text(
+                                searchMessage,
+                                modifier = Modifier.padding(vertical = 12.dp)
+                            )
+                        }
 
                         HorizontalDivider(
                             modifier = Modifier.padding(vertical = 20.dp)
@@ -150,8 +211,6 @@ class MainActivity : ComponentActivity() {
                             "Profit Calculator",
                             style = MaterialTheme.typography.titleLarge
                         )
-
-                        Spacer(Modifier.height(12.dp))
 
                         MoneyInput("eBay Purchase Price ($)", ebayCost) {
                             ebayCost = it
@@ -175,7 +234,10 @@ class MainActivity : ComponentActivity() {
 
                         Spacer(Modifier.height(16.dp))
 
-                        Text("Estimated Amazon Fees: $${"%.2f".format(estimatedFees)}")
+                        Text(
+                            "Estimated Amazon Fees: $${"%.2f".format(estimatedFees)}"
+                        )
+
                         Text(
                             "Estimated Total Costs: $${"%.2f".format(cost + shippingCost + estimatedFees + extra)}"
                         )
@@ -193,7 +255,7 @@ class MainActivity : ComponentActivity() {
                         )
 
                         Text(
-                            "This is an estimate. Actual marketplace fees and costs may vary."
+                            "This is an estimate. Actual fees and costs may vary."
                         )
 
                         Spacer(Modifier.height(20.dp))
@@ -202,8 +264,9 @@ class MainActivity : ComponentActivity() {
                             "Potential Deals",
                             style = MaterialTheme.typography.titleLarge
                         )
+
                         Text(
-                            "Live eBay product searching will be connected separately."
+                            "Live product results will appear here once eBay is connected."
                         )
                     }
                 }
