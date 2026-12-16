@@ -30,24 +30,13 @@ private const val WORKER_URL =
     "https://flipfinder-api.timsgleasman.workers.dev/"
 
 val productCategories = listOf(
-    "Electronics",
-    "Toys & Games",
-    "Tools & Home Improvement",
-    "Home & Kitchen",
-    "Clothing & Shoes",
-    "Sports & Outdoors",
-    "Collectibles",
-    "Automotive",
-    "Health & Beauty",
-    "Other"
+    "Electronics", "Toys & Games", "Tools & Home Improvement",
+    "Home & Kitchen", "Clothing & Shoes", "Sports & Outdoors",
+    "Collectibles", "Automotive", "Health & Beauty", "Other"
 )
 
 val inventoryStatuses = listOf(
-    "Watching",
-    "Purchased",
-    "Listed on Amazon",
-    "Sold",
-    "Not Profitable"
+    "Watching", "Purchased", "Listed on Amazon", "Sold", "Not Profitable"
 )
 
 data class EbayListing(
@@ -66,6 +55,21 @@ data class AmazonProduct(
     val url: String
 )
 
+data class AmazonOffer(
+    val fulfillment: String,
+    val listingPrice: Double,
+    val shipping: Double,
+    val totalPrice: Double,
+    val currency: String
+)
+
+data class AmazonPriceResult(
+    val lowestOffer: AmazonOffer?,
+    val nextLowestFba: AmazonOffer?,
+    val featuredPrice: Double?,
+    val offerCount: Int
+)
+
 suspend fun searchEbay(query: String): List<EbayListing> =
     withContext(Dispatchers.IO) {
         val encodedQuery = URLEncoder.encode(query, "UTF-8")
@@ -78,13 +82,9 @@ suspend fun searchEbay(query: String): List<EbayListing> =
             connection.readTimeout = 20000
 
             val responseCode = connection.responseCode
-            val responseStream =
-                if (responseCode in 200..299) connection.inputStream
-                else connection.errorStream
-
-            val response = responseStream.bufferedReader().use {
-                it.readText()
-            }
+            val stream = if (responseCode in 200..299)
+                connection.inputStream else connection.errorStream
+            val response = stream.bufferedReader().use { it.readText() }
 
             if (responseCode !in 200..299) {
                 throw Exception("Server returned error $responseCode: $response")
@@ -99,35 +99,29 @@ suspend fun searchEbay(query: String): List<EbayListing> =
                 val priceObject = item.optJSONObject("price") ?: JSONObject()
                 val price = priceObject.optString("value").toDoubleOrNull() ?: 0.0
                 val currency = priceObject.optString("currency", "USD")
-
-                val shippingOptions =
-                    item.optJSONArray("shippingOptions")
+                val shippingOptions = item.optJSONArray("shippingOptions")
                 var shippingText = "Shipping not listed"
 
                 if (shippingOptions != null && shippingOptions.length() > 0) {
-                    val shippingOption = shippingOptions.optJSONObject(0)
-                    val shippingCost =
-                        shippingOption?.optJSONObject("shippingCost")
-                    if (shippingCost != null) {
-                        shippingText =
-                            shippingCost.optString("value", "Unknown") +
-                                    " " +
-                                    shippingCost.optString("currency", currency)
+                    val option = shippingOptions.optJSONObject(0)
+                    val cost = option?.optJSONObject("shippingCost")
+                    if (cost != null) {
+                        shippingText = cost.optString("value", "Unknown") +
+                            " " + cost.optString("currency", currency)
                     }
                 }
 
                 results.add(
                     EbayListing(
-                        title = item.optString("title", "Untitled listing"),
-                        price = price,
-                        currency = currency,
-                        condition = item.optString("condition", "Not specified"),
-                        url = item.optString("itemWebUrl", ""),
-                        shipping = shippingText
+                        item.optString("title", "Untitled listing"),
+                        price,
+                        currency,
+                        item.optString("condition", "Not specified"),
+                        item.optString("itemWebUrl", ""),
+                        shippingText
                     )
                 )
             }
-
             results
         } finally {
             connection.disconnect()
@@ -146,67 +140,214 @@ suspend fun searchAmazon(query: String): List<AmazonProduct> =
             connection.readTimeout = 25000
 
             val responseCode = connection.responseCode
-            val responseStream =
-                if (responseCode in 200..299) connection.inputStream
-                else connection.errorStream
-
-            val response = responseStream.bufferedReader().use {
-                it.readText()
-            }
+            val stream = if (responseCode in 200..299)
+                connection.inputStream else connection.errorStream
+            val response = stream.bufferedReader().use { it.readText() }
 
             if (responseCode !in 200..299) {
                 throw Exception("Amazon server error $responseCode: $response")
             }
 
             val json = JSONObject(response)
-
-            if (json.optBoolean("success", true).not()) {
-                throw Exception(
-                    json.optString("error", "Amazon search was unsuccessful.")
-                )
+            if (!json.optBoolean("success", true)) {
+                throw Exception(json.optString("error", "Amazon search failed."))
             }
 
             val resultsObject = json.optJSONObject("results") ?: json
-
-            val items =
-                resultsObject.optJSONArray("items")
-                    ?: json.optJSONArray("items")
-                    ?: JSONArray()
+            val items = resultsObject.optJSONArray("items")
+                ?: json.optJSONArray("items") ?: JSONArray()
 
             val products = mutableListOf<AmazonProduct>()
 
             for (i in 0 until items.length()) {
                 val item = items.optJSONObject(i) ?: continue
-
                 val asin = item.optString("asin", "").trim()
                 if (asin.isBlank()) continue
 
-                val summaries = item.optJSONArray("summaries")
-                val summary = summaries?.optJSONObject(0)
-
+                val summary = item.optJSONArray("summaries")?.optJSONObject(0)
                 val title = summary?.optString("itemName", "")
                     ?.takeIf { it.isNotBlank() }
-                    ?: item.optString("title", "")
-                        .takeIf { it.isNotBlank() }
-                    ?: item.optString("itemName", "")
-                        .takeIf { it.isNotBlank() }
-                    ?: "Amazon product"
-
+                    ?: item.optString("title", "Amazon product")
                 val brand = summary?.optString("brand", "")
                     ?.takeIf { it.isNotBlank() }
                     ?: item.optString("brand", "")
 
                 products.add(
                     AmazonProduct(
-                        title = title,
-                        asin = asin,
-                        brand = brand,
-                        url = "https://www.amazon.com/dp/$asin"
+                        title, asin, brand,
+                        "https://www.amazon.com/dp/$asin"
                     )
                 )
             }
-
             products.distinctBy { it.asin }
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+/*
+ * Retrieves Amazon's New offers.
+ * The lowest offer is selected using listing price + shipping.
+ * If that offer is FBM, the cheapest FBA offer is also returned.
+ */
+suspend fun fetchAmazonPrice(asin: String): AmazonPriceResult =
+    withContext(Dispatchers.IO) {
+        val encodedAsin = URLEncoder.encode(asin, "UTF-8")
+        val url = URL("${WORKER_URL}amazon-price?asin=$encodedAsin")
+        val connection = url.openConnection() as HttpURLConnection
+
+        try {
+            connection.requestMethod = "GET"
+            connection.connectTimeout = 15000
+            connection.readTimeout = 25000
+
+            val responseCode = connection.responseCode
+            val stream = if (responseCode in 200..299)
+                connection.inputStream else connection.errorStream
+            val response = stream.bufferedReader().use { it.readText() }
+
+            if (responseCode !in 200..299) {
+                throw Exception("Amazon pricing error $responseCode: $response")
+            }
+
+            val root = JSONObject(response)
+            val responses = root.optJSONArray("responses")
+                ?: throw Exception("Amazon returned no pricing response.")
+
+            if (responses.length() == 0) {
+                throw Exception("Amazon returned an empty pricing response.")
+            }
+
+            val firstResponse = responses.optJSONObject(0) ?: JSONObject()
+            val status = firstResponse.optJSONObject("status")
+            val statusCode = status?.optInt("statusCode", 0) ?: 0
+
+            if (statusCode !in 200..299) {
+                val details = firstResponse.optJSONObject("body")
+                    ?.optString("errors", "")
+                throw Exception(
+                    "Amazon pricing request was not successful. " +
+                        (details ?: "Status: $statusCode")
+                )
+            }
+
+            val body = firstResponse.optJSONObject("body")
+                ?: throw Exception("Amazon pricing response had no body.")
+
+            val offers = mutableListOf<AmazonOffer>()
+            val lowestGroups = body.optJSONArray("lowestPricedOffers")
+                ?: JSONArray()
+
+            for (groupIndex in 0 until lowestGroups.length()) {
+                val group = lowestGroups.optJSONObject(groupIndex) ?: continue
+                val groupOffers = group.optJSONArray("offers") ?: continue
+
+                for (offerIndex in 0 until groupOffers.length()) {
+                    val offer = groupOffers.optJSONObject(offerIndex) ?: continue
+
+                    val fulfillmentRaw = offer.optString(
+                        "fulfillmentType",
+                        offer.optString("fulfillmentChannel", "")
+                    )
+
+                    val fulfillment = when {
+                        fulfillmentRaw.contains("AFN", true) ||
+                            fulfillmentRaw.contains("AMAZON", true) ||
+                            fulfillmentRaw.contains("FBA", true) -> "FBA"
+
+                        fulfillmentRaw.contains("MFN", true) ||
+                            fulfillmentRaw.contains("MERCHANT", true) ||
+                            fulfillmentRaw.contains("FBM", true) -> "FBM"
+
+                        else -> "Unknown"
+                    }
+
+                    val listingObject =
+                        offer.optJSONObject("listingPrice") ?: continue
+                    val listing = listingObject.optDouble("amount", -1.0)
+                    if (listing < 0) continue
+
+                    val currency = listingObject.optString("currencyCode", "USD")
+                    val shippingOptions = offer.optJSONArray("shippingOptions")
+                    var shippingCost = 0.0
+
+                    if (shippingOptions != null &&
+                        shippingOptions.length() > 0
+                    ) {
+                        val shippingOption = shippingOptions.optJSONObject(0)
+                        val shippingPrice =
+                            shippingOption?.optJSONObject("price")
+                        if (shippingPrice != null) {
+                            shippingCost =
+                                shippingPrice.optDouble("amount", 0.0)
+                        }
+                    }
+
+                    offers.add(
+                        AmazonOffer(
+                            fulfillment,
+                            listing,
+                            shippingCost,
+                            listing + shippingCost,
+                            currency
+                        )
+                    )
+                }
+            }
+
+            val sortedOffers = offers.sortedBy { it.totalPrice }
+            val lowest = sortedOffers.firstOrNull()
+
+            val nextFba = if (lowest?.fulfillment == "FBM") {
+                sortedOffers.firstOrNull {
+                    it.fulfillment == "FBA"
+                }
+            } else {
+                null
+            }
+
+            // Featured offer is retained as an additional reference price.
+            var featuredPrice: Double? = null
+            val featuredOptions = body.optJSONArray("featuredBuyingOptions")
+                ?: JSONArray()
+
+            for (i in 0 until featuredOptions.length()) {
+                val option = featuredOptions.optJSONObject(i) ?: continue
+                val segments =
+                    option.optJSONArray("segmentedFeaturedOffers") ?: continue
+
+                for (j in 0 until segments.length()) {
+                    val segment = segments.optJSONObject(j) ?: continue
+                    val priceSegments =
+                        segment.optJSONArray("featuredOfferSegments")
+                            ?: continue
+
+                    for (k in 0 until priceSegments.length()) {
+                        val priceSegment =
+                            priceSegments.optJSONObject(k) ?: continue
+                        val price = priceSegment.optJSONObject("listingPrice")
+                            ?.optDouble("amount", -1.0) ?: -1.0
+
+                        if (price >= 0) {
+                            featuredPrice = price
+                            break
+                        }
+                    }
+                    if (featuredPrice != null) break
+                }
+                if (featuredPrice != null) break
+            }
+
+            if (lowest == null) {
+                throw Exception("Amazon did not return any New offers.")
+            }
+
+            AmazonPriceResult(
+                lowest,
+                nextFba,
+                featuredPrice,
+                offers.size
+            )
         } finally {
             connection.disconnect()
         }
@@ -227,14 +368,14 @@ data class Deal(
 ) {
     val profit: Double
         get() = amazonPrice - ebayPrice - shipping -
-                (amazonPrice * feePercent / 100.0) - otherCosts
+            (amazonPrice * feePercent / 100.0) - otherCosts
 
     val margin: Double
         get() = if (amazonPrice > 0) profit / amazonPrice * 100.0 else 0.0
 
     val investment: Double
         get() = ebayPrice + shipping + otherCosts +
-                (amazonPrice * feePercent / 100.0)
+            (amazonPrice * feePercent / 100.0)
 
     val roi: Double
         get() = if (investment > 0) profit / investment * 100.0 else 0.0
@@ -250,11 +391,9 @@ data class Deal(
             return (p + m + r).toInt()
         }
 
-    fun maximumBuyingPrice(targetProfit: Double): Double {
-        return amazonPrice -
-                (amazonPrice * feePercent / 100.0) -
-                shipping - otherCosts - targetProfit
-    }
+    fun maximumBuyingPrice(targetProfit: Double): Double =
+        amazonPrice - (amazonPrice * feePercent / 100.0) -
+            shipping - otherCosts - targetProfit
 }
 
 fun loadDeals(context: Context): MutableList<Deal> {
@@ -266,17 +405,17 @@ fun loadDeals(context: Context): MutableList<Deal> {
         val item = array.optJSONObject(i) ?: continue
         deals.add(
             Deal(
-                name = item.optString("name", ""),
-                ebayPrice = item.optDouble("ebayPrice", 0.0),
-                amazonPrice = item.optDouble("amazonPrice", 0.0),
-                shipping = item.optDouble("shipping", 0.0),
-                feePercent = item.optDouble("feePercent", 15.0),
-                otherCosts = item.optDouble("otherCosts", 0.0),
-                category = item.optString("category", "Other"),
-                ebayUrl = item.optString("ebayUrl", ""),
-                amazonUrl = item.optString("amazonUrl", ""),
-                notes = item.optString("notes", ""),
-                status = item.optString("status", "Watching")
+                item.optString("name", ""),
+                item.optDouble("ebayPrice", 0.0),
+                item.optDouble("amazonPrice", 0.0),
+                item.optDouble("shipping", 0.0),
+                item.optDouble("feePercent", 15.0),
+                item.optDouble("otherCosts", 0.0),
+                item.optString("category", "Other"),
+                item.optString("ebayUrl", ""),
+                item.optString("amazonUrl", ""),
+                item.optString("notes", ""),
+                item.optString("status", "Watching")
             )
         )
     }
@@ -315,10 +454,8 @@ fun CategoryPicker(
 ) {
     var expanded by remember { mutableStateOf(false) }
     Box {
-        OutlinedButton(onClick = { expanded = true }) {
-            Text(selected)
-        }
-        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+        OutlinedButton(onClick = { expanded = true }) { Text(selected) }
+        DropdownMenu(expanded, { expanded = false }) {
             options.forEach { option ->
                 DropdownMenuItem(
                     text = { Text(option) },
@@ -336,10 +473,8 @@ fun CategoryPicker(
 fun StatusPicker(selected: String, onSelected: (String) -> Unit) {
     var expanded by remember { mutableStateOf(false) }
     Box {
-        OutlinedButton(onClick = { expanded = true }) {
-            Text(selected)
-        }
-        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+        OutlinedButton(onClick = { expanded = true }) { Text(selected) }
+        DropdownMenu(expanded, { expanded = false }) {
             inventoryStatuses.forEach { option ->
                 DropdownMenuItem(
                     text = { Text(option) },
@@ -378,9 +513,7 @@ class MainActivity : ComponentActivity() {
             MaterialTheme {
                 val scope = rememberCoroutineScope()
 
-                var savedDeals by remember {
-                    mutableStateOf(loadDeals(context).toList())
-                }
+                var savedDeals by remember { mutableStateOf(loadDeals(context).toList()) }
                 var automaticMode by remember { mutableStateOf(true) }
                 var productSearch by remember { mutableStateOf("") }
                 var minimumProfit by remember { mutableStateOf("10") }
@@ -392,11 +525,16 @@ class MainActivity : ComponentActivity() {
                 var liveListings by remember { mutableStateOf(listOf<EbayListing>()) }
 
                 var amazonSearchQuery by remember { mutableStateOf("") }
-                var amazonProducts by remember {
-                    mutableStateOf(listOf<AmazonProduct>())
-                }
+                var amazonProducts by remember { mutableStateOf(listOf<AmazonProduct>()) }
                 var amazonSearching by remember { mutableStateOf(false) }
                 var amazonSearchMessage by remember { mutableStateOf("") }
+
+                var selectedAmazonAsin by remember { mutableStateOf("") }
+                var amazonPriceLoading by remember { mutableStateOf(false) }
+                var amazonPriceMessage by remember { mutableStateOf("") }
+                var amazonPriceResult by remember {
+                    mutableStateOf<AmazonPriceResult?>(null)
+                }
 
                 var dealName by remember { mutableStateOf("") }
                 var dealCategory by remember { mutableStateOf("Other") }
@@ -459,8 +597,8 @@ class MainActivity : ComponentActivity() {
                 fun isDuplicate(candidate: Deal): Boolean =
                     savedDeals.any {
                         it.name.trim().equals(candidate.name.trim(), true) &&
-                                it.ebayPrice == candidate.ebayPrice &&
-                                it.amazonPrice == candidate.amazonPrice
+                            it.ebayPrice == candidate.ebayPrice &&
+                            it.amazonPrice == candidate.amazonPrice
                     }
 
                 val currentEbay = ebayPrice.toDoubleOrNull() ?: 0.0
@@ -471,24 +609,16 @@ class MainActivity : ComponentActivity() {
                 val currentTarget = targetProfit.toDoubleOrNull() ?: 10.0
 
                 val calculatorDeal = Deal(
-                    name = dealName,
-                    ebayPrice = currentEbay,
-                    amazonPrice = currentAmazon,
-                    shipping = currentShipping,
-                    feePercent = currentFee,
-                    otherCosts = currentOther,
-                    category = dealCategory,
-                    ebayUrl = ebayUrl,
-                    amazonUrl = amazonUrl,
-                    notes = notes,
-                    status = dealStatus
+                    dealName, currentEbay, currentAmazon, currentShipping,
+                    currentFee, currentOther, dealCategory, ebayUrl,
+                    amazonUrl, notes, dealStatus
                 )
 
                 val filteredDeals = savedDeals.filter { deal ->
                     deal.profit >= (filterMinimumProfit.toDoubleOrNull() ?: 0.0) &&
-                            deal.roi >= (filterMinimumROI.toDoubleOrNull() ?: 0.0) &&
-                            (filterCategory == "All Categories" ||
-                                    deal.category == filterCategory)
+                        deal.roi >= (filterMinimumROI.toDoubleOrNull() ?: 0.0) &&
+                        (filterCategory == "All Categories" ||
+                            deal.category == filterCategory)
                 }.let {
                     if (sortDescending) it.sortedByDescending { d -> d.profit }
                     else it.sortedBy { d -> d.profit }
@@ -507,23 +637,16 @@ class MainActivity : ComponentActivity() {
                     Text("DEAL SCANNER", style = MaterialTheme.typography.titleLarge)
 
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        RadioButton(
-                            selected = automaticMode,
-                            onClick = { automaticMode = true }
-                        )
+                        RadioButton(automaticMode, { automaticMode = true })
                         Text("Automatic category mode")
                         Spacer(Modifier.width(8.dp))
-                        RadioButton(
-                            selected = !automaticMode,
-                            onClick = { automaticMode = false }
-                        )
+                        RadioButton(!automaticMode, { automaticMode = false })
                         Text("Keyword search")
                     }
 
                     if (!automaticMode) {
                         OutlinedTextField(
-                            value = productSearch,
-                            onValueChange = { productSearch = it },
+                            productSearch, { productSearch = it },
                             label = { Text("Product name or keyword") },
                             modifier = Modifier.fillMaxWidth()
                         )
@@ -532,8 +655,8 @@ class MainActivity : ComponentActivity() {
                     Text("Choose categories")
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Checkbox(
-                            checked = selectedCategories.size == productCategories.size,
-                            onCheckedChange = {
+                            selectedCategories.size == productCategories.size,
+                            {
                                 selectedCategories =
                                     if (it) productCategories.toSet() else emptySet()
                             }
@@ -543,14 +666,11 @@ class MainActivity : ComponentActivity() {
 
                     productCategories.forEach { category ->
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Checkbox(
-                                checked = category in selectedCategories,
-                                onCheckedChange = { checked ->
-                                    selectedCategories =
-                                        if (checked) selectedCategories + category
-                                        else selectedCategories - category
-                                }
-                            )
+                            Checkbox(category in selectedCategories, { checked ->
+                                selectedCategories =
+                                    if (checked) selectedCategories + category
+                                    else selectedCategories - category
+                            })
                             Text(category)
                         }
                     }
@@ -565,15 +685,11 @@ class MainActivity : ComponentActivity() {
                                 scanning = false
                                 searchMessage = "Search stopped."
                             } else {
-                                val queries = if (automaticMode) {
+                                val queries = if (automaticMode)
                                     selectedCategories.toList()
-                                } else {
-                                    listOf(productSearch.trim())
-                                }
+                                else listOf(productSearch.trim())
 
-                                if (queries.isEmpty() ||
-                                    queries.any { it.isBlank() }
-                                ) {
+                                if (queries.isEmpty() || queries.any { it.isBlank() }) {
                                     searchMessage =
                                         "Select at least one category or enter a keyword."
                                 } else {
@@ -591,7 +707,7 @@ class MainActivity : ComponentActivity() {
                                             liveListings = allResults.distinctBy { it.url }
                                             searchMessage =
                                                 "${liveListings.size} eBay listings found. " +
-                                                "Amazon prices have not yet been matched."
+                                                    "Amazon prices have not yet been matched."
                                         } catch (e: Exception) {
                                             searchMessage =
                                                 "Search failed: ${e.message ?: "Unknown error"}"
@@ -617,32 +733,25 @@ class MainActivity : ComponentActivity() {
                                     Modifier.padding(12.dp),
                                     verticalArrangement = Arrangement.spacedBy(5.dp)
                                 ) {
-                                    Text(
-                                        listing.title,
-                                        style = MaterialTheme.typography.titleMedium
-                                    )
+                                    Text(listing.title, style = MaterialTheme.typography.titleMedium)
                                     Text(
                                         "Price: ${listing.currency} " +
-                                                "%.2f".format(Locale.US, listing.price)
+                                            "%.2f".format(Locale.US, listing.price)
                                     )
                                     Text("Condition: ${listing.condition}")
                                     Text("Shipping: ${listing.shipping}")
-                                    if (listing.url.isNotBlank()) {
-                                        Text("eBay listing: ${listing.url}")
-                                    }
-                                    OutlinedButton(
-                                        onClick = {
-                                            dealName = listing.title
-                                            ebayPrice = listing.price.toString()
-                                            ebayUrl = listing.url
-                                            shipping = "0"
-                                            dealCategory =
-                                                selectedCategories.firstOrNull() ?: "Other"
-                                            searchMessage =
-                                                "Listing copied to the calculator. " +
-                                                "Enter its Amazon selling price to calculate profit."
-                                        }
-                                    ) {
+                                    if (listing.url.isNotBlank()) Text("eBay listing: ${listing.url}")
+
+                                    OutlinedButton(onClick = {
+                                        dealName = listing.title
+                                        ebayPrice = listing.price.toString()
+                                        ebayUrl = listing.url
+                                        shipping = "0"
+                                        dealCategory =
+                                            selectedCategories.firstOrNull() ?: "Other"
+                                        searchMessage =
+                                            "Listing copied to calculator. Enter its Amazon selling price."
+                                    }) {
                                         Text("Use in Calculator")
                                     }
                                 }
@@ -651,19 +760,15 @@ class MainActivity : ComponentActivity() {
                     }
 
                     HorizontalDivider()
-
-                    Text(
-                        "AMAZON PRODUCT SEARCH",
-                        style = MaterialTheme.typography.titleLarge
-                    )
+                    Text("AMAZON PRODUCT SEARCH", style = MaterialTheme.typography.titleLarge)
                     Text(
                         "Search Amazon's catalog for a matching product. " +
-                                "Selecting a result fills in the product name and Amazon link."
+                            "Selecting a result fills in the product name and Amazon link."
                     )
 
                     OutlinedTextField(
-                        value = amazonSearchQuery,
-                        onValueChange = { amazonSearchQuery = it },
+                        amazonSearchQuery,
+                        { amazonSearchQuery = it },
                         label = { Text("Amazon product name or keyword") },
                         modifier = Modifier.fillMaxWidth(),
                         singleLine = true
@@ -671,26 +776,20 @@ class MainActivity : ComponentActivity() {
 
                     Button(
                         onClick = {
-                            if (amazonSearching) {
-                                amazonSearchMessage = "Please wait for the current search to finish."
-                            } else if (amazonSearchQuery.isBlank()) {
+                            if (amazonSearchQuery.isBlank()) {
                                 amazonSearchMessage = "Enter a product name or keyword."
                             } else {
                                 amazonSearching = true
                                 amazonProducts = emptyList()
                                 amazonSearchMessage = "Searching Amazon catalog..."
-
                                 scope.launch {
                                     try {
                                         val results = searchAmazon(amazonSearchQuery.trim())
                                         amazonProducts = results
                                         amazonSearchMessage =
-                                            if (results.isEmpty()) {
+                                            if (results.isEmpty())
                                                 "No Amazon products found. Try another search."
-                                            } else {
-                                                "${results.size} Amazon catalog products found. " +
-                                                        "Select a product below."
-                                            }
+                                            else "${results.size} Amazon products found. Select one below."
                                     } catch (e: Exception) {
                                         amazonSearchMessage =
                                             "Amazon search failed: ${e.message ?: "Unknown error"}"
@@ -703,15 +802,10 @@ class MainActivity : ComponentActivity() {
                         enabled = !amazonSearching,
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text(
-                            if (amazonSearching) "Searching Amazon..."
-                            else "Search Amazon"
-                        )
+                        Text(if (amazonSearching) "Searching Amazon..." else "Search Amazon")
                     }
 
-                    if (amazonSearchMessage.isNotBlank()) {
-                        Text(amazonSearchMessage)
-                    }
+                    if (amazonSearchMessage.isNotBlank()) Text(amazonSearchMessage)
 
                     amazonProducts.forEach { product ->
                         Card {
@@ -719,26 +813,21 @@ class MainActivity : ComponentActivity() {
                                 Modifier.padding(12.dp),
                                 verticalArrangement = Arrangement.spacedBy(5.dp)
                             ) {
-                                Text(
-                                    product.title,
-                                    style = MaterialTheme.typography.titleMedium
-                                )
+                                Text(product.title, style = MaterialTheme.typography.titleMedium)
                                 Text("ASIN: ${product.asin}")
-
-                                if (product.brand.isNotBlank()) {
-                                    Text("Brand: ${product.brand}")
-                                }
-
+                                if (product.brand.isNotBlank()) Text("Brand: ${product.brand}")
                                 Text("Amazon link: ${product.url}")
 
-                                OutlinedButton(
-                                    onClick = {
-                                        dealName = product.title
-                                        amazonUrl = product.url
-                                        amazonSearchMessage =
-                                            "Amazon product selected. Enter or verify its current selling price in the calculator."
-                                    }
-                                ) {
+                                OutlinedButton(onClick = {
+                                    dealName = product.title
+                                    amazonUrl = product.url
+                                    selectedAmazonAsin = product.asin
+                                    amazonPrice = ""
+                                    amazonPriceResult = null
+                                    amazonPriceMessage =
+                                        "Product selected. Tap Get Amazon Prices in the calculator."
+                                    amazonSearchMessage = "Amazon product selected."
+                                }) {
                                     Text("Use This Amazon Product")
                                 }
                             }
@@ -749,8 +838,7 @@ class MainActivity : ComponentActivity() {
                     Text("PROFIT CALCULATOR", style = MaterialTheme.typography.titleLarge)
 
                     OutlinedTextField(
-                        value = dealName,
-                        onValueChange = { dealName = it },
+                        dealName, { dealName = it },
                         label = { Text("Product name") },
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -758,25 +846,162 @@ class MainActivity : ComponentActivity() {
                     CategoryPicker(dealCategory, { dealCategory = it })
                     MoneyInput("eBay buying price ($)", ebayPrice) { ebayPrice = it }
                     MoneyInput("Amazon selling price ($)", amazonPrice) { amazonPrice = it }
+
+                    if (selectedAmazonAsin.isNotBlank()) {
+                        Text("Selected Amazon ASIN: $selectedAmazonAsin")
+
+                        Button(
+                            onClick = {
+                                amazonPriceLoading = true
+                                amazonPriceMessage = "Checking Amazon New offers..."
+                                scope.launch {
+                                    try {
+                                        val result = fetchAmazonPrice(selectedAmazonAsin)
+                                        amazonPriceResult = result
+                                        val lowest = result.lowestOffer
+                                            ?: throw Exception("No lowest offer was returned.")
+                                        amazonPrice = "%.2f".format(
+                                            Locale.US, lowest.totalPrice
+                                        )
+                                        amazonPriceMessage =
+                                            "Amazon pricing loaded. Select an offer below " +
+                                                "to use its price in the calculator."
+                                    } catch (e: Exception) {
+                                        amazonPriceMessage =
+                                            "Amazon price lookup failed: ${e.message}"
+                                    } finally {
+                                        amazonPriceLoading = false
+                                    }
+                                }
+                            },
+                            enabled = !amazonPriceLoading,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                if (amazonPriceLoading) "Getting Amazon Prices..."
+                                else "Get Amazon Prices"
+                            )
+                        }
+
+                        if (amazonPriceMessage.isNotBlank()) {
+                            Text(amazonPriceMessage)
+                        }
+
+                        amazonPriceResult?.let { result ->
+                            Card {
+                                Column(
+                                    Modifier.padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text(
+                                        "AMAZON OFFER OPTIONS",
+                                        style = MaterialTheme.typography.titleMedium
+                                    )
+
+                                    val lowest = result.lowestOffer
+                                    if (lowest != null) {
+                                        Text(
+                                            "Lowest New Offer — ${lowest.fulfillment}",
+                                            style = MaterialTheme.typography.titleSmall
+                                        )
+                                        Text(
+                                            "Item: ${lowest.currency} " +
+                                                "%.2f".format(Locale.US, lowest.listingPrice)
+                                        )
+                                        Text(
+                                            "Shipping: ${lowest.currency} " +
+                                                "%.2f".format(Locale.US, lowest.shipping)
+                                        )
+                                        Text(
+                                            "Total: ${lowest.currency} " +
+                                                "%.2f".format(Locale.US, lowest.totalPrice)
+                                        )
+                                        Button(
+                                            onClick = {
+                                                amazonPrice = "%.2f".format(
+                                                    Locale.US, lowest.totalPrice
+                                                )
+                                                amazonPriceMessage =
+                                                    "Calculator set to Lowest New Offer (${lowest.fulfillment})."
+                                            },
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Text("Use Lowest New Offer")
+                                        }
+                                    }
+
+                                    val fba = result.nextLowestFba
+                                    if (fba != null) {
+                                        HorizontalDivider()
+                                        Text(
+                                            "Next Lowest FBA Offer",
+                                            style = MaterialTheme.typography.titleSmall
+                                        )
+                                        Text(
+                                            "Item: ${fba.currency} " +
+                                                "%.2f".format(Locale.US, fba.listingPrice)
+                                        )
+                                        Text(
+                                            "Shipping: ${fba.currency} " +
+                                                "%.2f".format(Locale.US, fba.shipping)
+                                        )
+                                        Text(
+                                            "Total: ${fba.currency} " +
+                                                "%.2f".format(Locale.US, fba.totalPrice)
+                                        )
+                                        Button(
+                                            onClick = {
+                                                amazonPrice = "%.2f".format(
+                                                    Locale.US, fba.totalPrice
+                                                )
+                                                amazonPriceMessage =
+                                                    "Calculator set to Next Lowest FBA Offer."
+                                            },
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Text("Use Next Lowest FBA Offer")
+                                        }
+                                    } else if (lowest?.fulfillment == "FBA") {
+                                        Text(
+                                            "The lowest New offer is already FBA. " +
+                                                "No additional FBA offer is needed."
+                                        )
+                                    }
+
+                                    result.featuredPrice?.let {
+                                        Text(
+                                            "Featured offer reference: " +
+                                                "$" + "%.2f".format(Locale.US, it)
+                                        )
+                                    }
+                                    Text("Offers returned: ${result.offerCount}")
+                                    Text(
+                                        "Amazon offer prices can change and may vary by " +
+                                            "customer, location, and availability."
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        Text("Select an Amazon catalog product above to enable live pricing.")
+                    }
+
                     MoneyInput("Shipping cost ($)", shipping) { shipping = it }
                     MoneyInput("Amazon fee (%)", feePercent) { feePercent = it }
                     MoneyInput("Other costs ($)", otherCosts) { otherCosts = it }
 
                     OutlinedTextField(
-                        value = ebayUrl,
-                        onValueChange = { ebayUrl = it },
+                        ebayUrl, { ebayUrl = it },
                         label = { Text("eBay listing URL (optional)") },
                         modifier = Modifier.fillMaxWidth()
                     )
                     OutlinedTextField(
-                        value = amazonUrl,
-                        onValueChange = { amazonUrl = it },
+                        amazonUrl, { amazonUrl = it },
                         label = { Text("Amazon product URL (optional)") },
                         modifier = Modifier.fillMaxWidth()
                     )
                     OutlinedTextField(
-                        value = notes,
-                        onValueChange = { notes = it },
+                        notes, { notes = it },
                         label = { Text("Deal notes (optional)") },
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -796,11 +1021,9 @@ class MainActivity : ComponentActivity() {
                                 }
                                 Text(
                                     "Maximum eBay buying price: " +
-                                            "$${"%.2f".format(calculatorDeal.maximumBuyingPrice(currentTarget))}"
+                                        "$${"%.2f".format(calculatorDeal.maximumBuyingPrice(currentTarget))}"
                                 )
-                                Text(
-                                    "Scores are estimates and do not guarantee a sale or profit."
-                                )
+                                Text("Scores are estimates and do not guarantee a sale or profit.")
                             }
                         }
                     }
@@ -833,11 +1056,10 @@ class MainActivity : ComponentActivity() {
                     Text("BULK DEAL ENTRY", style = MaterialTheme.typography.titleLarge)
                     Text(
                         "One deal per line:\n" +
-                                "Name | Category | eBay price | Amazon price | Shipping | Fee % | Other costs"
+                            "Name | Category | eBay price | Amazon price | Shipping | Fee % | Other costs"
                     )
                     OutlinedTextField(
-                        value = bulkText,
-                        onValueChange = { bulkText = it },
+                        bulkText, { bulkText = it },
                         label = { Text("Paste multiple deals here") },
                         modifier = Modifier.fillMaxWidth(),
                         minLines = 4
@@ -852,21 +1074,21 @@ class MainActivity : ComponentActivity() {
                                 val parts = line.split("|").map { it.trim() }
                                 if (parts.size >= 7) {
                                     val category = productCategories.firstOrNull {
-                                        it.equals(parts[1], ignoreCase = true)
+                                        it.equals(parts[1], true)
                                     } ?: "Other"
                                     val candidate = Deal(
-                                        name = parts[0],
-                                        ebayPrice = parts[2].toDoubleOrNull() ?: -1.0,
-                                        amazonPrice = parts[3].toDoubleOrNull() ?: -1.0,
-                                        shipping = parts[4].toDoubleOrNull() ?: 0.0,
-                                        feePercent = parts[5].toDoubleOrNull() ?: 15.0,
-                                        otherCosts = parts[6].toDoubleOrNull() ?: 0.0,
-                                        category = category
+                                        parts[0],
+                                        parts[2].toDoubleOrNull() ?: -1.0,
+                                        parts[3].toDoubleOrNull() ?: -1.0,
+                                        parts[4].toDoubleOrNull() ?: 0.0,
+                                        parts[5].toDoubleOrNull() ?: 15.0,
+                                        parts[6].toDoubleOrNull() ?: 0.0,
+                                        category
                                     )
                                     val duplicate = newDeals.any {
                                         it.name.trim().equals(candidate.name.trim(), true) &&
-                                                it.ebayPrice == candidate.ebayPrice &&
-                                                it.amazonPrice == candidate.amazonPrice
+                                            it.ebayPrice == candidate.ebayPrice &&
+                                            it.amazonPrice == candidate.amazonPrice
                                     }
                                     if (candidate.name.isNotBlank() &&
                                         candidate.ebayPrice >= 0 &&
@@ -989,9 +1211,10 @@ class MainActivity : ComponentActivity() {
 
                                 val meetsTargets =
                                     deal.profit >= (minimumProfit.toDoubleOrNull() ?: 10.0) &&
-                                            deal.roi >= (filterMinimumROI.toDoubleOrNull() ?: 0.0)
+                                        deal.roi >= (filterMinimumROI.toDoubleOrNull() ?: 0.0)
                                 Text(
-                                    if (meetsTargets) "Meets your scanner profit and ROI targets"
+                                    if (meetsTargets)
+                                        "Meets your scanner profit and ROI targets"
                                     else "Below your scanner profit or ROI target"
                                 )
                                 if (deal.ebayUrl.isNotBlank()) Text("eBay: ${deal.ebayUrl}")
@@ -1022,9 +1245,8 @@ class MainActivity : ComponentActivity() {
                                         editAmazonUrl = deal.amazonUrl
                                         editNotes = deal.notes
                                         editStatus = deal.status
-                                    }) {
-                                        Text("Edit")
-                                    }
+                                    }) { Text("Edit") }
+
                                     OutlinedButton(onClick = { deleteDeal = deal }) {
                                         Text("Delete")
                                     }
@@ -1044,7 +1266,7 @@ class MainActivity : ComponentActivity() {
                         title = { Text("Edit Deal") },
                         text = {
                             Column(
-                                modifier = Modifier.heightIn(max = 500.dp)
+                                Modifier.heightIn(max = 500.dp)
                                     .verticalScroll(rememberScrollState()),
                                 verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
@@ -1085,24 +1307,17 @@ class MainActivity : ComponentActivity() {
                                 ) {
                                     val updated = savedDeals.toMutableList()
                                     updated[index] = Deal(
-                                        name = editName,
-                                        ebayPrice = buy,
-                                        amazonPrice = sale,
-                                        shipping = editShipping.toDoubleOrNull() ?: 0.0,
-                                        feePercent = editFee.toDoubleOrNull() ?: 15.0,
-                                        otherCosts = editOther.toDoubleOrNull() ?: 0.0,
-                                        category = editCategory,
-                                        ebayUrl = editEbayUrl,
-                                        amazonUrl = editAmazonUrl,
-                                        notes = editNotes,
-                                        status = editStatus
+                                        editName, buy, sale,
+                                        editShipping.toDoubleOrNull() ?: 0.0,
+                                        editFee.toDoubleOrNull() ?: 15.0,
+                                        editOther.toDoubleOrNull() ?: 0.0,
+                                        editCategory, editEbayUrl, editAmazonUrl,
+                                        editNotes, editStatus
                                     )
                                     persist(updated)
                                     editingDeal = null
                                 }
-                            }) {
-                                Text("Save Changes")
-                            }
+                            }) { Text("Save Changes") }
                         },
                         dismissButton = {
                             TextButton(onClick = { editingDeal = null }) {
@@ -1123,9 +1338,7 @@ class MainActivity : ComponentActivity() {
                                 updated.remove(deleteDeal)
                                 persist(updated)
                                 deleteDeal = null
-                            }) {
-                                Text("Confirm Delete")
-                            }
+                            }) { Text("Confirm Delete") }
                         },
                         dismissButton = {
                             TextButton(onClick = { deleteDeal = null }) {
