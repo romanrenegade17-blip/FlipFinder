@@ -1,4 +1,3 @@
-
 package com.flipfinder.app
 
 import android.os.Bundle
@@ -58,6 +57,13 @@ data class EbayListing(
     val condition: String,
     val url: String,
     val shipping: String
+)
+
+data class AmazonProduct(
+    val title: String,
+    val asin: String,
+    val brand: String,
+    val url: String
 )
 
 suspend fun searchEbay(query: String): List<EbayListing> =
@@ -123,6 +129,84 @@ suspend fun searchEbay(query: String): List<EbayListing> =
             }
 
             results
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+suspend fun searchAmazon(query: String): List<AmazonProduct> =
+    withContext(Dispatchers.IO) {
+        val encodedQuery = URLEncoder.encode(query, "UTF-8")
+        val url = URL("${WORKER_URL}amazon-search?q=$encodedQuery")
+        val connection = url.openConnection() as HttpURLConnection
+
+        try {
+            connection.requestMethod = "GET"
+            connection.connectTimeout = 15000
+            connection.readTimeout = 25000
+
+            val responseCode = connection.responseCode
+            val responseStream =
+                if (responseCode in 200..299) connection.inputStream
+                else connection.errorStream
+
+            val response = responseStream.bufferedReader().use {
+                it.readText()
+            }
+
+            if (responseCode !in 200..299) {
+                throw Exception("Amazon server error $responseCode: $response")
+            }
+
+            val json = JSONObject(response)
+
+            if (json.optBoolean("success", true).not()) {
+                throw Exception(
+                    json.optString("error", "Amazon search was unsuccessful.")
+                )
+            }
+
+            val resultsObject = json.optJSONObject("results") ?: json
+
+            val items =
+                resultsObject.optJSONArray("items")
+                    ?: json.optJSONArray("items")
+                    ?: JSONArray()
+
+            val products = mutableListOf<AmazonProduct>()
+
+            for (i in 0 until items.length()) {
+                val item = items.optJSONObject(i) ?: continue
+
+                val asin = item.optString("asin", "").trim()
+                if (asin.isBlank()) continue
+
+                val summaries = item.optJSONArray("summaries")
+                val summary = summaries?.optJSONObject(0)
+
+                val title = summary?.optString("itemName", "")
+                    ?.takeIf { it.isNotBlank() }
+                    ?: item.optString("title", "")
+                        .takeIf { it.isNotBlank() }
+                    ?: item.optString("itemName", "")
+                        .takeIf { it.isNotBlank() }
+                    ?: "Amazon product"
+
+                val brand = summary?.optString("brand", "")
+                    ?.takeIf { it.isNotBlank() }
+                    ?: item.optString("brand", "")
+
+                products.add(
+                    AmazonProduct(
+                        title = title,
+                        asin = asin,
+                        brand = brand,
+                        url = "https://www.amazon.com/dp/$asin"
+                    )
+                )
+            }
+
+            products.distinctBy { it.asin }
         } finally {
             connection.disconnect()
         }
@@ -306,6 +390,13 @@ class MainActivity : ComponentActivity() {
                 var scanning by remember { mutableStateOf(false) }
                 var searchMessage by remember { mutableStateOf("") }
                 var liveListings by remember { mutableStateOf(listOf<EbayListing>()) }
+
+                var amazonSearchQuery by remember { mutableStateOf("") }
+                var amazonProducts by remember {
+                    mutableStateOf(listOf<AmazonProduct>())
+                }
+                var amazonSearching by remember { mutableStateOf(false) }
+                var amazonSearchMessage by remember { mutableStateOf("") }
 
                 var dealName by remember { mutableStateOf("") }
                 var dealCategory by remember { mutableStateOf("Other") }
@@ -554,6 +645,101 @@ class MainActivity : ComponentActivity() {
                                     ) {
                                         Text("Use in Calculator")
                                     }
+                                }
+                            }
+                        }
+                    }
+
+                    HorizontalDivider()
+
+                    Text(
+                        "AMAZON PRODUCT SEARCH",
+                        style = MaterialTheme.typography.titleLarge
+                    )
+                    Text(
+                        "Search Amazon's catalog for a matching product. " +
+                                "Selecting a result fills in the product name and Amazon link."
+                    )
+
+                    OutlinedTextField(
+                        value = amazonSearchQuery,
+                        onValueChange = { amazonSearchQuery = it },
+                        label = { Text("Amazon product name or keyword") },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true
+                    )
+
+                    Button(
+                        onClick = {
+                            if (amazonSearching) {
+                                amazonSearchMessage = "Please wait for the current search to finish."
+                            } else if (amazonSearchQuery.isBlank()) {
+                                amazonSearchMessage = "Enter a product name or keyword."
+                            } else {
+                                amazonSearching = true
+                                amazonProducts = emptyList()
+                                amazonSearchMessage = "Searching Amazon catalog..."
+
+                                scope.launch {
+                                    try {
+                                        val results = searchAmazon(amazonSearchQuery.trim())
+                                        amazonProducts = results
+                                        amazonSearchMessage =
+                                            if (results.isEmpty()) {
+                                                "No Amazon products found. Try another search."
+                                            } else {
+                                                "${results.size} Amazon catalog products found. " +
+                                                        "Select a product below."
+                                            }
+                                    } catch (e: Exception) {
+                                        amazonSearchMessage =
+                                            "Amazon search failed: ${e.message ?: "Unknown error"}"
+                                    } finally {
+                                        amazonSearching = false
+                                    }
+                                }
+                            }
+                        },
+                        enabled = !amazonSearching,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            if (amazonSearching) "Searching Amazon..."
+                            else "Search Amazon"
+                        )
+                    }
+
+                    if (amazonSearchMessage.isNotBlank()) {
+                        Text(amazonSearchMessage)
+                    }
+
+                    amazonProducts.forEach { product ->
+                        Card {
+                            Column(
+                                Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Text(
+                                    product.title,
+                                    style = MaterialTheme.typography.titleMedium
+                                )
+                                Text("ASIN: ${product.asin}")
+
+                                if (product.brand.isNotBlank()) {
+                                    Text("Brand: ${product.brand}")
+                                }
+
+                                Text("Amazon link: ${product.url}")
+
+                                OutlinedButton(
+                                    onClick = {
+                                        dealName = product.title
+                                        amazonUrl = product.url
+                                        amazonSearchMessage =
+                                            "Amazon product selected. Enter or verify its current selling price in the calculator."
+                                    }
+                                ) {
+                                    Text("Use This Amazon Product")
                                 }
                             }
                         }
