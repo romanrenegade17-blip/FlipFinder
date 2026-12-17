@@ -99,14 +99,24 @@ data class ScannerDeal(
     val otherCosts: Double,
     val roi: Double,
     val category: String,
-    val matchReason: String
+    val matchReason: String,
+    val matchConfidence: MatchConfidence
 )
 
-private data class Match(val product: AmazonProduct, val reason: String)
+enum class MatchConfidence(val label: String, val priority: Int) {
+    HIGH("High", 3), MEDIUM("Medium", 2), LOW("Low", 1)
+}
+
+private data class Match(
+    val product: AmazonProduct,
+    val reason: String,
+    val confidence: MatchConfidence,
+    val score: Double
+)
 private data class ScanCandidate(val listing: EbayListing, val category: String)
 
 enum class ScannerSort {
-    PROFIT, RANK, NAME, BUYING_PRICE, MARGIN, ROI
+    PROFIT, RANK, NAME, BUYING_PRICE, MARGIN, ROI, MATCH_PRIORITY
 }
 
 data class Deal(
@@ -353,44 +363,159 @@ suspend fun searchAmazon(query: String): List<AmazonProduct> {
     return products.distinctBy { it.asin }
 }
 
-// An identifier match must be unique. Conflicting product identifiers,
-// brands or models are rejected rather than guessed. The fallback is strict:
-// exact title plus matching brand, or exact model/brand with exact title.
+// Flexible matching: title differences alone do not disqualify candidates.
+// Confidence is a heuristic, not a verified product identity.
+private val titleNoise = setOf(
+    "new", "brand", "sealed", "factory", "authentic", "genuine", "original",
+    "retail", "shipping", "free", "sale", "the", "a", "an", "and", "of",
+    "for", "with", "in", "on", "by", "from", "to", "item", "product",
+    "fast", "nib", "bnib", "unused", "condition"
+)
+
+private fun titleWords(value: String): Set<String> =
+    value.lowercase(Locale.US).split(Regex("[^a-z0-9]+"))
+        .filter { it.isNotBlank() }.toSet()
+
+private fun meaningfulTitle(value: String): Set<String> =
+    titleWords(value).filter { it.length >= 2 && it !in titleNoise }.toSet()
+
+private fun knownValue(value: String): String {
+    val n = normalized(value)
+    return if (n in setOf("", "na", "none", "unknown", "notapplicable",
+            "doesnotapply", "notspecified", "unbranded", "generic")) "" else n
+}
+
+private fun containsPhrase(title: String, phrase: String): Boolean {
+    val words = titleWords(phrase)
+    return words.isNotEmpty() && titleWords(title).containsAll(words)
+}
+
+private fun modelCodes(title: String): Set<String> =
+    titleWords(title).filter { token ->
+        token.length >= 4 && token.count { it.isDigit() } >= 2 &&
+            !token.matches(Regex("(19|20)[0-9]{2}")) &&
+            !token.matches(Regex("[0-9]+(gb|tb|mb|hz|khz|mhz|ghz|mm|cm|ml|oz|w|v|mah|in|p|k)"))
+    }.toSet()
+
+private fun packCount(title: String): Int? {
+    val lower = title.lowercase(Locale.US)
+    val before = Regex("\\b([0-9]{1,3})\\s*[- ]?\\s*(?:pack|count|ct|pcs|pieces|pk)\\b")
+    val after = Regex("\\b(?:pack|lot|set)\\s+of\\s+([0-9]{1,3})\\b")
+    return (before.find(lower) ?: after.find(lower))
+        ?.groupValues?.getOrNull(1)?.toIntOrNull()
+}
+
+private fun accessoryOrBundle(title: String): Set<String> {
+    val words = titleWords(title)
+    return words.intersect(setOf("replacement", "compatible", "accessory", "adapter",
+        "cover", "case", "bundle", "lot", "refill", "parts", "shell"))
+}
+
+private fun variantConflict(a: String, b: String): Boolean {
+    val countA = packCount(a)
+    val countB = packCount(b)
+    if (countA != null && countB != null && countA != countB) return true
+    if ((countA ?: 1) > 1 && countB == null) return true
+    if ((countB ?: 1) > 1 && countA == null) return true
+
+    // Prevent common accessory, replacement and bundle mismatches.
+    if (accessoryOrBundle(a) != accessoryOrBundle(b)) return true
+
+    val colorWords = setOf("black", "white", "red", "blue", "green", "pink",
+        "purple", "yellow", "orange", "gray", "grey", "brown", "silver", "gold")
+    val colorsA = titleWords(a).intersect(colorWords)
+    val colorsB = titleWords(b).intersect(colorWords)
+    if (colorsA.isNotEmpty() && colorsB.isNotEmpty() &&
+        colorsA.intersect(colorsB).isEmpty()) return true
+
+    val codesA = modelCodes(a)
+    val codesB = modelCodes(b)
+    if (codesA.isNotEmpty() && codesB.isNotEmpty() &&
+        codesA.intersect(codesB).isEmpty()) return true
+    return false
+}
+
 private fun findConfidentMatch(ebay: EbayListing, products: List<AmazonProduct>): Match? {
     val ebayIds = ebay.identifiers.toSet()
-    val ebayBrand = normalized(ebay.brand)
-    val ebayModel = normalized(ebay.model)
-    val ebayTitle = normalized(ebay.title)
+    val ebayBrand = knownValue(ebay.brand)
+    val ebayModel = knownValue(ebay.model)
+    val ebayWords = meaningfulTitle(ebay.title)
+    if (ebayWords.isEmpty() && ebayIds.isEmpty()) return null
 
-    fun compatible(product: AmazonProduct): Boolean {
-        val brand = normalized(product.brand)
-        val model = normalized(product.model)
+    val scored = products.distinctBy { it.asin }.mapNotNull { product ->
+        val brand = knownValue(product.brand)
+        val model = knownValue(product.model)
         val productIds = product.identifiers.toSet()
-        return !(ebayIds.isNotEmpty() && productIds.isNotEmpty() &&
-            ebayIds.intersect(productIds).isEmpty()) &&
-            !(ebayBrand.isNotBlank() && brand.isNotBlank() && ebayBrand != brand) &&
-            !(ebayModel.isNotBlank() && model.isNotBlank() && ebayModel != model)
-    }
+        val sameGtin = ebayIds.intersect(productIds).isNotEmpty()
 
-    if (ebayIds.isNotEmpty()) {
-        val matches = products.filter { product ->
-            product.identifiers.any { it in ebayIds } && compatible(product)
-        }.distinctBy { it.asin }
-        if (matches.size == 1) return Match(matches.first(), "Exact GTIN")
-        if (matches.size > 1) return null
-    }
+        // Never override contradictory known product identifiers.
+        if (ebayIds.isNotEmpty() && productIds.isNotEmpty() && !sameGtin)
+            return@mapNotNull null
+        if (ebayBrand.isNotBlank() && brand.isNotBlank() && ebayBrand != brand)
+            return@mapNotNull null
+        if (ebayModel.isNotBlank() && model.isNotBlank() && ebayModel != model)
+            return@mapNotNull null
+        if (variantConflict(ebay.title, product.title)) return@mapNotNull null
 
-    if (ebayTitle.isBlank() || ebayBrand.isBlank()) return null
-    val matches = products.filter {
-        normalized(it.title) == ebayTitle &&
-            normalized(it.brand) == ebayBrand &&
-            compatible(it)
-    }.distinctBy { it.asin }
-    if (matches.size != 1) return null
-    val product = matches.first()
-    val reason = if (ebayModel.isNotBlank() && normalized(product.model) == ebayModel)
-        "Exact title, brand and model" else "Exact title and brand"
-    return Match(product, reason)
+        val productWords = meaningfulTitle(product.title)
+        val shared = ebayWords.intersect(productWords).size
+        val totalWords = ebayWords.size + productWords.size
+        val similarity = if (totalWords > 0) 2.0 * shared / totalWords else 0.0
+        val shorter = minOf(ebayWords.size, productWords.size)
+        val coverage = if (shorter > 0) shared.toDouble() / shorter else 0.0
+
+        val brandEvidence = brand.isNotBlank() &&
+            (ebayBrand == brand || containsPhrase(ebay.title, product.brand)) ||
+            ebayBrand.isNotBlank() && containsPhrase(product.title, ebay.brand)
+        val explicitModel = ebayModel.isNotBlank() && model.isNotBlank() &&
+            ebayModel == model
+        val sharedCodes = modelCodes(ebay.title).intersect(modelCodes(product.title))
+        val modelEvidence = explicitModel || sharedCodes.isNotEmpty() ||
+            (ebayModel.isNotBlank() && containsPhrase(product.title, ebay.model)) ||
+            (model.isNotBlank() && containsPhrase(ebay.title, product.model))
+        val exactTitle = normalized(ebay.title) == normalized(product.title)
+
+        val score = (similarity * 0.7 + coverage * 0.3 +
+            (if (brandEvidence) 0.20 else 0.0) +
+            (if (modelEvidence) 0.35 else 0.0) +
+            (if (sameGtin) 2.0 else 0.0))
+
+        when {
+            sameGtin -> Match(product, "Matching barcode / GTIN", MatchConfidence.HIGH, score)
+
+            exactTitle && brandEvidence && explicitModel ->
+                Match(product, "Exact title, brand and model", MatchConfidence.HIGH, score)
+
+            brandEvidence && modelEvidence && shared >= 2 ->
+                Match(product, "Matching brand and model clues", MatchConfidence.MEDIUM, score)
+
+            exactTitle && shared >= 2 ->
+                Match(product, "Exact title; identifier not confirmed", MatchConfidence.MEDIUM, score)
+
+            brandEvidence && shared >= 3 && similarity >= 0.52 && coverage >= 0.60 ->
+                Match(product, "Brand and strongly similar title", MatchConfidence.MEDIUM, score)
+
+            modelEvidence && shared >= 2 && coverage >= 0.45 ->
+                Match(product, "Possible model match; verify exact product", MatchConfidence.LOW, score)
+
+            shared >= 3 && similarity >= 0.38 && coverage >= 0.55 ->
+                Match(product, "Similar title only; verify exact product", MatchConfidence.LOW, score)
+
+            else -> null
+        }
+    }.sortedWith(compareByDescending<Match> { it.confidence.priority }
+        .thenByDescending { it.score })
+
+    val best = scored.firstOrNull() ?: return null
+    val second = scored.getOrNull(1)
+
+    // Do not label ambiguous candidates as high/medium priority.
+    if (second != null && best.confidence == second.confidence &&
+        best.score - second.score < 0.10) {
+        return best.copy(confidence = MatchConfidence.LOW,
+            reason = "Multiple similar Amazon candidates; verify the exact ASIN")
+    }
+    return best
 }
 
 // Round-robin selection: one result from each query before moving on.
@@ -598,7 +723,16 @@ fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Un
                         "Amazon rank: ${result.amazon.rank}" +
                             if (result.amazon.rankCategory.isNotBlank()) " (${result.amazon.rankCategory})" else ""
                         else "Rank unavailable")
-                    Text("Match: ${result.matchReason}")
+                    Text(
+                        "${result.matchConfidence.label} match priority",
+                        color = when (result.matchConfidence) {
+                            MatchConfidence.HIGH -> Color(0xFF16833B)
+                            MatchConfidence.MEDIUM -> Color(0xFFB26A00)
+                            MatchConfidence.LOW -> MaterialTheme.colorScheme.error
+                        },
+                        style = MaterialTheme.typography.labelLarge
+                    )
+                    Text(result.matchReason, style = MaterialTheme.typography.bodySmall)
                 }
                 TextButton(onClick = onExpand) { Text(if (expanded) "▲" else "▼") }
             }
@@ -613,7 +747,11 @@ fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Un
                 Text("Total buying cost: ${money(result.buyingTotal)}")
                 ProductLink("Open eBay listing", result.ebay.url)
                 HorizontalDivider()
-                Text("MATCHED AMAZON PRODUCT", style = MaterialTheme.typography.titleSmall)
+                Text("POTENTIAL AMAZON MATCH", style = MaterialTheme.typography.titleSmall)
+                if (result.matchConfidence != MatchConfidence.HIGH) {
+                    Text("Review required: profit is only hypothetical until you verify this ASIN.",
+                        color = MaterialTheme.colorScheme.error)
+                }
                 Text(result.amazon.title)
                 Text("ASIN: ${result.amazon.asin}")
                 if (result.amazon.brand.isNotBlank()) Text("Brand: ${result.amazon.brand}")
@@ -825,6 +963,11 @@ class MainActivity : ComponentActivity() {
                             results.sortedByDescending { it.margin } else results.sortedBy { it.margin }
                         ScannerSort.ROI -> if (scannerSortDescending)
                             results.sortedByDescending { it.roi } else results.sortedBy { it.roi }
+                        ScannerSort.MATCH_PRIORITY -> if (scannerSortDescending)
+                            results.sortedWith(compareByDescending<ScannerDeal> { it.matchConfidence.priority }
+                                .thenByDescending { it.profit })
+                            else results.sortedWith(compareBy<ScannerDeal> { it.matchConfidence.priority }
+                                .thenByDescending { it.profit })
                     }
                 }
 
@@ -932,6 +1075,7 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                     Text("If neither filter is enabled, no minimum profit or margin threshold is applied.")
+                    Text("Matches are color coded: High, Medium and Low. Low confidence is a lead for manual review, not a confirmed match.")
 
                     Button(
                         onClick = {
@@ -1043,7 +1187,7 @@ class MainActivity : ComponentActivity() {
                                                     val deal = ScannerDeal(
                                                         listing, product, pricing, buyingTotal, sellingPrice,
                                                         fee, profit, margin, feeRate, extraCosts, roi,
-                                                        candidate.category, match.reason
+                                                        candidate.category, match.reason, match.confidence
                                                     )
                                                     scannerResults = scannerResults + deal
                                                 } catch (e: CancellationException) {
@@ -1056,7 +1200,11 @@ class MainActivity : ComponentActivity() {
 
                                             searchMessage = (if (stopRequested) "Scan stopped." else "Scan finished.") +
                                                 " Checked $checked of ${candidates.size} available eBay listings. " +
-                                                "${scannerResults.size} potential matches, $noMatch unmatched, " +
+                                                "${scannerResults.size} potential matches (" +
+                                                "${scannerResults.count { it.matchConfidence == MatchConfidence.HIGH }} high, " +
+                                                "${scannerResults.count { it.matchConfidence == MatchConfidence.MEDIUM }} medium, " +
+                                                "${scannerResults.count { it.matchConfidence == MatchConfidence.LOW }} low), " +
+                                                "$noMatch unmatched, " +
                                                 "$notNew non-New or unknown condition, $noShipping unknown shipping, " +
                                                 "$wrongCurrency non-USD, $pricingErrors Amazon search/pricing errors, " +
                                                 "$categoryErrors eBay search errors." +
@@ -1115,6 +1263,7 @@ class MainActivity : ComponentActivity() {
                                                 ScannerSort.BUYING_PRICE -> "Buying Price"
                                                 ScannerSort.MARGIN -> "Profit Margin"
                                                 ScannerSort.ROI -> "ROI"
+                                                ScannerSort.MATCH_PRIORITY -> "Match Priority"
                                             })
                                         }, onClick = {
                                             if (scannerSort == option) {
@@ -1164,7 +1313,7 @@ class MainActivity : ComponentActivity() {
                                         amazonPriceResult = result.pricing
                                         dealCategory = result.category
                                         amazonPriceMessage = "Scanner offer price copied to calculator."
-                                        saveMessage = "Selected scanner result. Review the calculator."
+                                        saveMessage = "Selected ${result.matchConfidence.label.lowercase(Locale.US)} priority result. Verify the exact product before relying on the estimate."
                                     }
                                 )
                             }
