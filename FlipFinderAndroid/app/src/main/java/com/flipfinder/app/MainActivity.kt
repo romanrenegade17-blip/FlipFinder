@@ -60,7 +60,15 @@ data class EbayListing(
   val identifiers: List<String>,
   val brand: String,
   val model: String,
-  val listingId: String = ""
+  val listingId: String = "",
+  val models: List<String> = emptyList(),
+  val packQuantity: Int? = null,
+  val pieceCount: Int? = null,
+  val color: String = "",
+  val size: String = "",
+  val choiceListing: Boolean = false,
+  val detailed: Boolean = false,
+  val restricted: Boolean = false
 )
 
 data class AmazonProduct(
@@ -72,7 +80,13 @@ data class AmazonProduct(
   val identifiers: List<String>,
   val model: String,
   val rank: Int?,
-  val rankCategory: String
+  val rankCategory: String,
+  val models: List<String> = emptyList(),
+  val packQuantity: Int? = null,
+  val pieceCount: Int? = null,
+  val color: String = "",
+  val size: String = "",
+  val isParent: Boolean = false
 )
 
 data class AmazonOffer(
@@ -209,6 +223,15 @@ private fun jsonIdentifiers(item: JSONObject): List<String> {
       canonicalGtin(identifier.optString("identifier", ""))?.let { found.add(it) }
     }
   }
+  val assigned = item.optJSONObject("attributes")
+    ?.optJSONArray("externally_assigned_product_identifier") ?: JSONArray()
+  for (i in 0 until assigned.length()) {
+    val value = assigned.optJSONObject(i) ?: continue
+    val type = value.optString("type", "").uppercase(Locale.US)
+    if (type in setOf("UPC", "EAN", "GTIN", "GTIN14", "GTIN13", "GTIN12", "GTIN8")) {
+      canonicalGtin(value.optString("value", ""))?.let { found.add(it) }
+    }
+  }
   return found.distinct()
 }
 
@@ -222,6 +245,39 @@ private fun ebayAspect(item: JSONObject, requested: String): String {
   }
   return ""
 }
+
+private fun firstAspect(item: JSONObject, vararg names: String): String =
+  names.asSequence().map { ebayAspect(item, it) }
+    .firstOrNull { knownValue(it).isNotBlank() }.orEmpty()
+
+private fun ebayIdentifiers(item: JSONObject): List<String> {
+  val found = mutableListOf<String>()
+  for (key in listOf("gtin", "upc", "ean")) {
+    canonicalGtin(item.optString(key, ""))?.let { found.add(it) }
+  }
+  val gtins = item.optJSONArray("gtins") ?: JSONArray()
+  for (i in 0 until gtins.length()) {
+    canonicalGtin(gtins.optString(i))?.let { found.add(it) }
+  }
+  for (key in listOf("UPC", "EAN", "GTIN", "GTIN-14", "GTIN-13", "GTIN-12", "GTIN-8")) {
+    canonicalGtin(ebayAspect(item, key))?.let { found.add(it) }
+  }
+  return found.distinct()
+}
+
+private fun ebayModels(item: JSONObject): List<String> =
+  listOf(item.optString("mpn", ""), item.optString("model", ""),
+    ebayAspect(item, "MPN"), ebayAspect(item, "Model"),
+    ebayAspect(item, "Model Number"), ebayAspect(item, "LEGO Set Number"),
+    ebayAspect(item, "Manufacturer Part Number"))
+    .map { it.trim() }.filter { modelValue(it).isNotBlank() }.distinctBy { modelValue(it) }
+
+private fun positiveInteger(value: String): Int? =
+  value.trim().replace(",", "").toIntOrNull()?.takeIf { it > 0 }
+
+private fun choiceListing(title: String): Boolean =
+  Regex("\\b(?:you pick|you choose|choose your|pick your|your choice|select your|choose from|pick from|choice of|(?:choose|pick|select) (?:a |the )?(?:colou?r|size|style|model|variant)|assorted styles|various styles)\\b",
+    RegexOption.IGNORE_CASE).containsMatchIn(title)
 
 private fun isFactoryNew(listing: EbayListing): Boolean =
   listing.condition.trim().lowercase(Locale.US) in setOf(
@@ -356,44 +412,128 @@ suspend fun searchEbay(query: String, limit: Int = 10): List<EbayListing> {
     val priceObject = item.optJSONObject("price") ?: continue
     val price = nonnegative(priceObject.optString("value")) ?: continue
     val currency = priceObject.optString("currency", "")
-    val shippingOptions = item.optJSONArray("shippingOptions")
-    var shipping: Double? = null
-    var shippingText = "Shipping unknown"
-    if (shippingOptions != null && shippingOptions.length() > 0) {
-      val cost = shippingOptions.optJSONObject(0)?.optJSONObject("shippingCost")
-      if (cost != null && cost.optString("currency", currency) == currency) {
-        shipping = nonnegative(cost.optString("value"))
-        if (shipping != null) {
-          shippingText = "$currency " + "%.2f".format(Locale.US, shipping)
-        }
-      }
-    }
-    val identifiers = mutableListOf<String>()
-    canonicalGtin(item.optString("gtin", ""))?.let { identifiers.add(it) }
-    val gtins = item.optJSONArray("gtins") ?: JSONArray()
-    for (j in 0 until gtins.length()) {
-      canonicalGtin(gtins.optString(j))?.let { identifiers.add(it) }
-    }
-    for (aspect in listOf("UPC", "EAN", "GTIN")) {
-      canonicalGtin(ebayAspect(item, aspect))?.let { identifiers.add(it) }
-    }
+    val shipping = ebayShipping(item, currency)
+    val models = ebayModels(item)
+    val title = item.optString("title", "Untitled listing")
     results.add(
       EbayListing(
-        title = item.optString("title", "Untitled listing"),
+        title = title,
         price = price,
         currency = currency,
         condition = item.optString("condition", "Not specified"),
         url = item.optString("itemWebUrl", ""),
         shipping = shipping,
-        shippingText = shippingText,
-        identifiers = identifiers.distinct(),
-        brand = ebayAspect(item, "Brand"),
-        model = ebayAspect(item, "Model").ifBlank { ebayAspect(item, "MPN") },
-        listingId = item.optString("itemId", "")
+        shippingText = shipping?.let { "$currency " + "%.2f".format(Locale.US, it) }
+          ?: "Shipping unknown",
+        identifiers = ebayIdentifiers(item),
+        brand = item.optString("brand", "").takeIf { knownValue(it).isNotBlank() }
+          ?: ebayAspect(item, "Brand"),
+        model = models.firstOrNull().orEmpty(),
+        listingId = item.optString("itemId", ""),
+        models = models,
+        packQuantity = ebayPackQuantity(item, title),
+        pieceCount = positiveInteger(firstAspect(item, "Number of Pieces", "Piece Count")),
+        color = firstAspect(item, "Color", "Colour"),
+        size = firstAspect(item, "Size"),
+        choiceListing = choiceListing(title),
+        restricted = item.optBoolean("adultOnly", false)
       )
     )
   }
   return results
+}
+
+private fun ebayShipping(item: JSONObject, currency: String): Double? {
+  val cost = item.optJSONArray("shippingOptions")?.optJSONObject(0)
+    ?.optJSONObject("shippingCost") ?: return null
+  if (cost.optString("currency", currency) != currency) return null
+  return nonnegative(cost.optString("value"))
+}
+
+private fun ebayPackQuantity(item: JSONObject, title: String): Int? =
+  listOfNotNull(
+    positiveInteger(firstAspect(item, "Number in Pack", "Pack Quantity",
+      "Package Quantity", "Number of Items", "Unit Quantity")),
+    item.optInt("lotSize", 0).takeIf { it > 0 },
+    packCount(title)
+  ).maxOrNull()
+
+private suspend fun fetchEbayDetails(listing: EbayListing): EbayListing {
+  if (!listing.listingId.matches(Regex("v1\\|[0-9]+\\|[0-9]+")))
+    throw IllegalStateException("Missing valid eBay listing ID")
+  val encoded = URLEncoder.encode(listing.listingId, "UTF-8")
+  val root = workerGet("ebay-item?itemId=$encoded", 20000)
+  if (root.optString("itemId", "") != listing.listingId)
+    throw IllegalStateException("eBay returned a different listing ID")
+  val priceObject = root.optJSONObject("price")
+  val currency = priceObject?.optString("currency", "")?.takeIf { it.isNotBlank() }
+    ?: listing.currency
+  val price = priceObject?.optString("value", "")?.let { nonnegative(it) }
+    ?: listing.price
+  val shipping = ebayShipping(root, currency) ?: listing.shipping.takeIf {
+    currency == listing.currency
+  }
+  val title = root.optString("title", "").ifBlank { listing.title }
+  val detailModels = ebayModels(root)
+  val summaryModels = listing.models.map { modelValue(it) }.toSet()
+  val detailModelValues = detailModels.map { modelValue(it) }.toSet()
+  val modelConflict = summaryModels.isNotEmpty() && detailModelValues.isNotEmpty() &&
+    summaryModels.intersect(detailModelValues).isEmpty()
+  val models = detailModels.ifEmpty { listing.models }
+  val brand = root.optString("brand", "").takeIf { knownValue(it).isNotBlank() }
+    ?: firstAspect(root, "Brand").ifBlank { listing.brand }
+  val ids = (ebayIdentifiers(root) + listing.identifiers).distinct()
+  return listing.copy(
+    title = title, price = price, currency = currency,
+    condition = root.optString("condition", "").ifBlank { listing.condition },
+    url = root.optString("itemWebUrl", "").ifBlank { listing.url },
+    shipping = shipping,
+    shippingText = shipping?.let { "$currency " + "%.2f".format(Locale.US, it) }
+      ?: "Shipping unknown",
+    identifiers = ids, brand = brand, model = models.firstOrNull().orEmpty(),
+    models = models,
+    packQuantity = ebayPackQuantity(root, title) ?: listing.packQuantity,
+    pieceCount = positiveInteger(firstAspect(root, "Number of Pieces", "Piece Count"))
+      ?: listing.pieceCount,
+    color = firstAspect(root, "Color", "Colour").ifBlank { listing.color },
+    size = firstAspect(root, "Size").ifBlank { listing.size },
+    choiceListing = listing.choiceListing || choiceListing(title) ||
+      choiceListing(root.optString("shortDescription", "")) || modelConflict ||
+      (root.optString("itemGroupType", "").equals("SELLER_DEFINED_VARIATIONS", true) &&
+        listing.listingId.endsWith("|0")) ||
+      (knownValue(brand).isNotBlank() && knownValue(listing.brand).isNotBlank() &&
+        knownValue(brand) != knownValue(listing.brand)),
+    detailed = true,
+    restricted = listing.restricted || root.optBoolean("adultOnly", false)
+  )
+}
+
+private fun attributeValues(item: JSONObject, vararg keys: String): List<String> {
+  val attributes = item.optJSONObject("attributes") ?: return emptyList()
+  val found = mutableListOf<String>()
+  for (key in keys) {
+    val values = attributes.optJSONArray(key) ?: continue
+    for (i in 0 until values.length()) {
+      val obj = values.optJSONObject(i) ?: continue
+      val marketplace = obj.optString("marketplace_id", "")
+      if (marketplace.isNotBlank() && marketplace != "ATVPDKIKX0DER") continue
+      val value = obj.optString("value", "").trim()
+      if (knownValue(value).isNotBlank()) found.add(value)
+    }
+  }
+  return found.distinct()
+}
+
+private fun amazonParent(item: JSONObject): Boolean {
+  val groups = item.optJSONArray("relationships") ?: return false
+  for (i in 0 until groups.length()) {
+    val relationships = groups.optJSONObject(i)?.optJSONArray("relationships") ?: continue
+    for (j in 0 until relationships.length()) {
+      val children = relationships.optJSONObject(j)?.optJSONArray("childAsins")
+      if (children != null && children.length() > 0) return true
+    }
+  }
+  return false
 }
 
 suspend fun searchAmazon(
@@ -402,7 +542,15 @@ suspend fun searchAmazon(
   onWait: (String) -> Unit = {}
 ): List<AmazonProduct> {
   val encoded = URLEncoder.encode(query, "UTF-8")
-  val json = pacedAmazonGet("amazon-search?q=$encoded", false, stop, onWait)
+  return searchAmazonPath("amazon-search?q=$encoded", stop, onWait)
+}
+
+private suspend fun searchAmazonPath(
+  path: String,
+  stop: () -> Boolean,
+  onWait: (String) -> Unit
+): List<AmazonProduct> {
+  val json = pacedAmazonGet(path, false, stop, onWait)
   val resultsObject = json.optJSONObject("results") ?: json
   val items = resultsObject.optJSONArray("items")
     ?: json.optJSONArray("items") ?: JSONArray()
@@ -413,11 +561,21 @@ suspend fun searchAmazon(
     if (asin.isBlank()) continue
     val summary = item.optJSONArray("summaries")?.optJSONObject(0)
     val title = summary?.optString("itemName", "")?.takeIf { it.isNotBlank() }
+      ?: attributeValues(item, "item_name").firstOrNull()
       ?: item.optString("title", "Amazon product")
-    val brand = summary?.optString("brand", "")?.takeIf { it.isNotBlank() }
-      ?: item.optString("brand", "")
-    val model = summary?.optString("modelNumber", "")?.takeIf { it.isNotBlank() }
-      ?: summary?.optString("partNumber", "") ?: ""
+    val brand = summary?.optString("brand", "")?.takeIf { knownValue(it).isNotBlank() }
+      ?: attributeValues(item, "brand").firstOrNull() ?: item.optString("brand", "")
+    val models = (listOf(summary?.optString("modelNumber", "").orEmpty(),
+        summary?.optString("partNumber", "").orEmpty()) +
+        attributeValues(item, "model_number", "part_number", "manufacturer_part_number",
+          "item_model_number"))
+      .filter { modelValue(it).isNotBlank() }.distinctBy { modelValue(it) }
+    val model = models.firstOrNull().orEmpty()
+    val quantity = (attributeValues(item, "item_package_quantity", "number_of_items")
+      .mapNotNull { positiveInteger(it) } + listOfNotNull(packCount(title))).maxOrNull()
+    val pieces = attributeValues(item, "number_of_pieces", "piece_count")
+      .mapNotNull { positiveInteger(it) }.firstOrNull()
+      ?: pieceCountFromTitle(title)
     var imageUrl = ""
     val imageGroups = item.optJSONArray("images") ?: JSONArray()
     if (imageGroups.length() > 0) {
@@ -458,14 +616,15 @@ suspend fun searchAmazon(
     }
     products.add(
       AmazonProduct(title, asin, brand, "https://www.amazon.com/dp/$asin",
-        imageUrl, jsonIdentifiers(item), model, rank, rankCategory)
+        imageUrl, jsonIdentifiers(item), model, rank, rankCategory, models,
+        quantity, pieces, attributeValues(item, "color").firstOrNull().orEmpty(),
+        attributeValues(item, "size").firstOrNull().orEmpty(), amazonParent(item))
     )
   }
   return products.distinctBy { it.asin }
 }
 
-// Flexible matching: title differences alone do not disqualify candidates.
-// Confidence is a heuristic, not a verified product identity.
+// Identity-first matching; confidence remains an estimate, not proof.
 private val titleNoise = setOf(
   "new", "brand", "sealed", "factory", "authentic", "genuine", "original",
   "retail", "shipping", "free", "sale", "the", "a", "an", "and", "of",
@@ -483,12 +642,18 @@ private fun meaningfulTitle(value: String): Set<String> =
 private fun knownValue(value: String): String {
   val n = normalized(value)
   return if (n in setOf("", "na", "none", "unknown", "notapplicable",
-      "doesnotapply", "notspecified", "unbranded", "generic")) "" else n
+      "doesnotapply", "notspecified", "notavailable", "null", "unbranded", "generic")) "" else n
 }
 
 private fun containsPhrase(title: String, phrase: String): Boolean {
   val words = titleWords(phrase)
   return words.isNotEmpty() && titleWords(title).containsAll(words)
+}
+
+private fun modelValue(value: String): String {
+  val n = knownValue(value)
+  return n.takeIf { it.length >= 3 && it.any { c -> c.isDigit() } &&
+    it.any { c -> c != '0' } } ?: ""
 }
 
 private fun modelCodes(title: String): Set<String> =
@@ -500,8 +665,8 @@ private fun modelCodes(title: String): Set<String> =
 
 private fun packCount(title: String): Int? {
   val lower = title.lowercase(Locale.US)
-  val before = Regex("\\b([0-9]{1,3})\\s*[- ]?\\s*(?:pack|count|ct|pcs|pieces|pk)\\b")
-  val after = Regex("\\b(?:pack|lot|set)\\s+of\\s+([0-9]{1,3})\\b")
+  val before = Regex("\\b([0-9]{1,3})\\s*[- ]?\\s*(?:pack|count|ct|pk)\\b")
+  val after = Regex("\\b(?:pack|lot)\\s+of\\s+([0-9]{1,3})\\b")
   val declared = (before.find(lower) ?: after.find(lower))
     ?.groupValues?.getOrNull(1)?.toIntOrNull()
   if (declared != null) return declared
@@ -524,51 +689,64 @@ private fun accessoryOrBundle(title: String): Set<String> {
     "cover", "case", "bundle", "lot", "refill", "parts", "shell"))
 }
 
-private fun variantConflict(a: String, b: String): Boolean {
-  val countA = packCount(a)
-  val countB = packCount(b)
-  if (countA != null && countB != null && countA != countB) return true
-  if ((countA ?: 1) > 1 && countB == null) return true
-  if ((countB ?: 1) > 1 && countA == null) return true
+private fun pieceCountFromTitle(title: String): Int? =
+  Regex("\\b([0-9][0-9,]{0,6})\\s*[- ]?\\s*(?:pieces|pcs)\\b", RegexOption.IGNORE_CASE)
+    .find(title)?.groupValues?.getOrNull(1)?.let { positiveInteger(it) }
 
-  // Prevent common accessory, replacement and bundle mismatches.
-  if (accessoryOrBundle(a) != accessoryOrBundle(b)) return true
+private fun variantConflict(ebay: EbayListing, product: AmazonProduct): Boolean {
+  if (ebay.choiceListing || product.isParent || choiceListing(product.title)) return true
+  val countA = ebay.packQuantity ?: packCount(ebay.title)
+  val countB = product.packQuantity ?: packCount(product.title)
+  if (countA != null && countB != null && countA != countB) return true
+  // A barcode can identify a single unit even when the listing is a lot.
+  if (((countA ?: 1) > 1 && countB == null) ||
+      ((countB ?: 1) > 1 && countA == null)) return true
+
+  val piecesA = ebay.pieceCount ?: pieceCountFromTitle(ebay.title)
+  val piecesB = product.pieceCount ?: pieceCountFromTitle(product.title)
+  if (piecesA != null && piecesB != null && piecesA != piecesB) return true
+
+  fun conflict(a: String, b: String): Boolean =
+    knownValue(a).isNotBlank() && knownValue(b).isNotBlank() &&
+      knownValue(a) != knownValue(b)
+  if (conflict(ebay.color, product.color) || conflict(ebay.size, product.size)) return true
+  if (accessoryOrBundle(ebay.title) != accessoryOrBundle(product.title)) return true
 
   val colorWords = setOf("black", "white", "red", "blue", "green", "pink",
     "purple", "yellow", "orange", "gray", "grey", "brown", "silver", "gold")
-  val colorsA = titleWords(a).intersect(colorWords)
-  val colorsB = titleWords(b).intersect(colorWords)
-  if (colorsA.isNotEmpty() && colorsB.isNotEmpty() &&
-    colorsA.intersect(colorsB).isEmpty()) return true
-
-  val codesA = modelCodes(a)
-  val codesB = modelCodes(b)
-  if (codesA.isNotEmpty() && codesB.isNotEmpty() &&
-    codesA.intersect(codesB).isEmpty()) return true
-  return false
+  val colorsA = titleWords(ebay.title).intersect(colorWords)
+  val colorsB = titleWords(product.title).intersect(colorWords)
+  return colorsA.isNotEmpty() && colorsB.isNotEmpty() &&
+    colorsA.intersect(colorsB).isEmpty()
 }
 
 private fun findConfidentMatch(ebay: EbayListing, products: List<AmazonProduct>): Match? {
+  if (ebay.restricted || ebay.choiceListing) return null
   val ebayIds = ebay.identifiers.toSet()
+  // Multiple genuinely different barcodes can indicate a mixed/choice listing.
+  if (ebayIds.size > 1) return null
   val ebayBrand = knownValue(ebay.brand)
-  val ebayModel = knownValue(ebay.model)
+  val ebayModels = (ebay.models + ebay.model).map { modelValue(it) }
+    .filter { it.isNotBlank() }.toSet()
   val ebayWords = meaningfulTitle(ebay.title)
   if (ebayWords.isEmpty() && ebayIds.isEmpty()) return null
 
   val scored = products.distinctBy { it.asin }.mapNotNull { product ->
     val brand = knownValue(product.brand)
-    val model = knownValue(product.model)
+    val models = (product.models + product.model).map { modelValue(it) }
+      .filter { it.isNotBlank() }.toSet()
     val productIds = product.identifiers.toSet()
     val sameGtin = ebayIds.intersect(productIds).isNotEmpty()
+    val exactBrand = ebayBrand.isNotBlank() && brand.isNotBlank() && ebayBrand == brand
+    val explicitModel = ebayModels.intersect(models).isNotEmpty()
 
-    // Never override contradictory known product identifiers.
     if (ebayIds.isNotEmpty() && productIds.isNotEmpty() && !sameGtin)
       return@mapNotNull null
-    if (ebayBrand.isNotBlank() && brand.isNotBlank() && ebayBrand != brand)
+    if (ebayBrand.isNotBlank() && brand.isNotBlank() && !exactBrand)
       return@mapNotNull null
-    if (ebayModel.isNotBlank() && model.isNotBlank() && ebayModel != model)
+    if (ebayModels.isNotEmpty() && models.isNotEmpty() && !explicitModel)
       return@mapNotNull null
-    if (variantConflict(ebay.title, product.title)) return@mapNotNull null
+    if (variantConflict(ebay, product)) return@mapNotNull null
 
     val productWords = meaningfulTitle(product.title)
     val shared = ebayWords.intersect(productWords).size
@@ -576,59 +754,110 @@ private fun findConfidentMatch(ebay: EbayListing, products: List<AmazonProduct>)
     val similarity = if (totalWords > 0) 2.0 * shared / totalWords else 0.0
     val shorter = minOf(ebayWords.size, productWords.size)
     val coverage = if (shorter > 0) shared.toDouble() / shorter else 0.0
+    val titleModel = ebayModels.any { model ->
+      modelCodes(product.title).any { modelValue(it) == model }
+    } || models.any { model ->
+      modelCodes(ebay.title).any { modelValue(it) == model }
+    }
+    val titleCodes = modelCodes(ebay.title).intersect(modelCodes(product.title))
+    val score = similarity * 0.7 + coverage * 0.3 +
+      (if (exactBrand) 0.25 else 0.0) +
+      (if (explicitModel) 0.60 else if (titleModel) 0.30 else 0.0) +
+      (if (sameGtin) 3.0 else 0.0)
 
-    val brandEvidence = brand.isNotBlank() &&
-      (ebayBrand == brand || containsPhrase(ebay.title, product.brand)) ||
-      ebayBrand.isNotBlank() && containsPhrase(product.title, ebay.brand)
-    val explicitModel = ebayModel.isNotBlank() && model.isNotBlank() &&
-      ebayModel == model
-    val sharedCodes = modelCodes(ebay.title).intersect(modelCodes(product.title))
-    val modelEvidence = explicitModel || sharedCodes.isNotEmpty() ||
-      (ebayModel.isNotBlank() && containsPhrase(product.title, ebay.model)) ||
-      (model.isNotBlank() && containsPhrase(ebay.title, product.model))
-    val exactTitle = normalized(ebay.title) == normalized(product.title)
-
-    val score = (similarity * 0.7 + coverage * 0.3 +
-      (if (brandEvidence) 0.20 else 0.0) +
-      (if (modelEvidence) 0.35 else 0.0) +
-      (if (sameGtin) 2.0 else 0.0))
-
-    when {
-      sameGtin -> Match(product, "Matching barcode / GTIN", MatchConfidence.HIGH, score)
-
-      exactTitle && brandEvidence && explicitModel ->
-        Match(product, "Exact title, brand and model", MatchConfidence.HIGH, score)
-
-      brandEvidence && modelEvidence && shared >= 2 ->
-        Match(product, "Matching brand and model clues", MatchConfidence.MEDIUM, score)
-
-      exactTitle && shared >= 2 ->
-        Match(product, "Exact title; identifier not confirmed", MatchConfidence.MEDIUM, score)
-
-      brandEvidence && shared >= 3 && similarity >= 0.52 && coverage >= 0.60 ->
-        Match(product, "Brand and strongly similar title", MatchConfidence.MEDIUM, score)
-
-      modelEvidence && shared >= 2 && coverage >= 0.45 ->
-        Match(product, "Possible model match; verify exact product", MatchConfidence.LOW, score)
-
-      shared >= 3 && similarity >= 0.38 && coverage >= 0.55 ->
-        Match(product, "Similar title only; verify exact product", MatchConfidence.LOW, score)
-
+    val match = when {
+      sameGtin -> Match(product, "Exact UPC/EAN/GTIN; no known conflicts",
+        MatchConfidence.HIGH, score)
+      exactBrand && explicitModel && shared >= 2 && coverage >= 0.30 ->
+        Match(product, "Exact brand and catalog model; barcode not verified",
+          MatchConfidence.MEDIUM, score)
+      exactBrand && titleModel && shared >= 3 && coverage >= 0.55 ->
+        Match(product, "Brand and model in title; verify model and variant",
+          MatchConfidence.LOW, score)
+      exactBrand && normalized(ebay.title) == normalized(product.title) && shared >= 3 ->
+        Match(product, "Same brand and title; verify identifier and package",
+          MatchConfidence.LOW, score)
+      (exactBrand || titleCodes.isNotEmpty()) && shared >= 3 &&
+        similarity >= 0.45 && coverage >= 0.55 ->
+        Match(product, "Possible title match; manually verify exact product",
+          MatchConfidence.LOW, score)
       else -> null
     }
+    if (!ebay.detailed && match != null && match.confidence != MatchConfidence.LOW) {
+      match.copy(confidence = MatchConfidence.LOW,
+        reason = "${match.reason}; eBay detail lookup unavailable")
+    } else match
   }.sortedWith(compareByDescending<Match> { it.confidence.priority }
     .thenByDescending { it.score })
 
   val best = scored.firstOrNull() ?: return null
   val second = scored.getOrNull(1)
-
-  // Do not label ambiguous candidates as high/medium priority.
   if (second != null && best.confidence == second.confidence &&
-    best.score - second.score < 0.10) {
+    (best.confidence != MatchConfidence.LOW || best.score - second.score < 0.10)) {
     return best.copy(confidence = MatchConfidence.LOW,
-      reason = "Multiple similar Amazon candidates; verify the exact ASIN")
+      reason = "Multiple similar Amazon products; verify exact ASIN")
   }
   return best
+}
+
+// Canonical GTINs compare across UPC/EAN/GTIN formats. Prefer the shorter
+// conventional query encoding for zero-padded UPC/EAN and a GTIN otherwise.
+private fun identifierPath(gtin: String): String {
+  val (identifier, type) = when {
+    gtin.startsWith("000000") -> gtin.takeLast(8) to "EAN"
+    gtin.startsWith("00") -> gtin.takeLast(12) to "UPC"
+    gtin.startsWith("0") -> gtin.takeLast(13) to "EAN"
+    else -> gtin to "GTIN"
+  }
+  return "amazon-search?identifier=$identifier&identifierType=$type&details=1&limit=20"
+}
+
+private suspend fun findScannerMatch(
+  listing: EbayListing,
+  cache: MutableMap<String, List<AmazonProduct>>,
+  stop: () -> Boolean,
+  onStage: (String) -> Unit,
+  onError: (String) -> Unit
+): Match? {
+  if (listing.choiceListing || listing.restricted || listing.identifiers.size > 1) return null
+  val all = linkedMapOf<String, AmazonProduct>()
+  suspend fun lookup(path: String, label: String) {
+    if (stop()) throw ScanStoppedException()
+    onStage(label)
+    try {
+      val products = cache[path] ?: searchAmazonPath(path, stop) { onStage("$label — $it") }
+        .also { cache[path] = it }
+      for (product in products) all[product.asin] = product
+    } catch (e: ScanStoppedException) {
+      throw e
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      onError(e.message.orEmpty().take(200))
+      // Do not send more catalog calls after a retry-exhausted throttle.
+      if (e is WorkerRequestException && e.throttled) throw e
+    }
+    if (stop()) throw ScanStoppedException()
+  }
+  val gtin = listing.identifiers.singleOrNull()
+  if (gtin != null) {
+    lookup(identifierPath(gtin), "Checking exact barcode")
+    val barcodeMatch = findConfidentMatch(listing, all.values.toList())
+    if (barcodeMatch?.confidence == MatchConfidence.HIGH) return barcodeMatch
+  }
+  val brand = listing.brand.takeIf { knownValue(it).isNotBlank() }
+  val model = (listing.models + listing.model).firstOrNull { modelValue(it).isNotBlank() }
+  if (brand != null && model != null) {
+    val q = URLEncoder.encode("$brand $model", "UTF-8")
+    val b = URLEncoder.encode(brand, "UTF-8")
+    lookup("amazon-search?q=$q&brand=$b&details=1&limit=20", "Checking brand and model")
+    val modelMatch = findConfidentMatch(listing, all.values.toList())
+    if (modelMatch != null && modelMatch.confidence != MatchConfidence.LOW) return modelMatch
+  }
+  val title = URLEncoder.encode(listing.title, "UTF-8")
+  // Title fallback searches a full result page, not just the first candidate.
+  lookup("amazon-search?q=$title&details=1&limit=20", "Checking title candidates")
+  return findConfidentMatch(listing, all.values.toList())
 }
 
 // Round-robin selection: one result from each query before moving on.
@@ -917,6 +1146,13 @@ fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Un
         Text("EBAY LISTING", style = MaterialTheme.typography.titleSmall)
         Text(result.ebay.title)
         Text("Condition: ${result.ebay.condition}")
+        if (result.ebay.brand.isNotBlank()) Text("Brand: ${result.ebay.brand}")
+        if (result.ebay.model.isNotBlank()) Text("Model / MPN: ${result.ebay.model}")
+        if (result.ebay.identifiers.isNotEmpty())
+          Text("GTIN: ${result.ebay.identifiers.joinToString(", ")}")
+        result.ebay.packQuantity?.let { Text("Pack quantity: $it") }
+        result.ebay.pieceCount?.let { Text("Piece count: $it") }
+        if (!result.ebay.detailed) Text("Listing detail lookup unavailable.")
         Text("Search category: ${result.category}")
         Text("eBay item price: ${money(result.ebay.price)}")
         Text("eBay shipping: ${result.ebay.shippingText}")
@@ -932,6 +1168,10 @@ fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Un
         Text("ASIN: ${result.amazon.asin}")
         if (result.amazon.brand.isNotBlank()) Text("Brand: ${result.amazon.brand}")
         if (result.amazon.model.isNotBlank()) Text("Model: ${result.amazon.model}")
+        if (result.amazon.identifiers.isNotEmpty())
+          Text("GTIN: ${result.amazon.identifiers.joinToString(", ")}")
+        result.amazon.packQuantity?.let { Text("Pack quantity: $it") }
+        result.amazon.pieceCount?.let { Text("Piece count: $it") }
         ProductLink("Open Amazon product", result.amazon.url)
         result.pricing.lowestOffer?.let { lowest ->
           Text("Lowest New offer — ${lowest.fulfillment}")
@@ -1265,7 +1505,7 @@ class MainActivity : ComponentActivity() {
             { matchPriorityFilter = it },
             listOf("Medium and High", "High only", "All matches")
           )
-          Text("Low confidence is a lead for manual review. Select All matches to include these results. Filters can be changed after a scan.")
+          Text("High priority requires a matching barcode. Medium priority requires an exact brand and catalog model. Low priority results need manual review. Clearly conflicting variants are skipped.")
 
           Button(
             onClick = {
@@ -1301,6 +1541,10 @@ class MainActivity : ComponentActivity() {
                     var wrongCurrency = 0
                     var noMatch = 0
                     var catalogErrors = 0
+                    var detailErrors = 0
+                    var detailSuccesses = 0
+                    var ambiguousListings = 0
+                    var restrictedListings = 0
                     var pricingErrors = 0
                     var categoryErrors = 0
                     var lastError = ""
@@ -1333,11 +1577,15 @@ class MainActivity : ComponentActivity() {
                       val catalogCache = mutableMapOf<String, List<AmazonProduct>>()
                       for (candidate in candidates) {
                         if (stopRequested) break
-                        val listing = candidate.listing
+                        var listing = candidate.listing
                         checked++
                         scannedCount = checked
-                        val checking = "Checking catalog $checked of ${candidates.size}: ${listing.title}"
+                        val checking = "Checking $checked of ${candidates.size}: ${listing.title}"
                         searchMessage = checking
+                        if (listing.restricted) {
+                          restrictedListings++
+                          continue
+                        }
                         if (!isFactoryNew(listing)) {
                           notNew++
                           continue
@@ -1346,30 +1594,60 @@ class MainActivity : ComponentActivity() {
                           wrongCurrency++
                           continue
                         }
+                        try {
+                          searchMessage = "$checking — fetching eBay product details"
+                          listing = fetchEbayDetails(listing)
+                          detailSuccesses++
+                        } catch (e: CancellationException) {
+                          throw e
+                        } catch (e: Exception) {
+                          detailErrors++
+                          lastError = e.message.orEmpty().take(200)
+                        }
+                        if (stopRequested) break
+                        if (listing.restricted) {
+                          restrictedListings++
+                          continue
+                        }
+                        if (!isFactoryNew(listing)) {
+                          notNew++
+                          continue
+                        }
+                        if (listing.currency != "USD") {
+                          wrongCurrency++
+                          continue
+                        }
+                        if (listing.choiceListing || listing.identifiers.size > 1) {
+                          ambiguousListings++
+                          continue
+                        }
                         if (listing.shipping == null) {
                           noShipping++
                           continue
                         }
                         try {
-                          val cacheKey = listing.title.trim().lowercase(Locale.US)
-                          val products = catalogCache[cacheKey] ?: searchAmazon(
-                            listing.title,
+                          val match = findScannerMatch(
+                            listing, catalogCache,
                             stop = { stopRequested },
-                            onWait = { searchMessage = "$checking — $it" }
-                          ).also { catalogCache[cacheKey] = it }
+                            onStage = { searchMessage = "$checking — $it" },
+                            onError = {
+                              catalogErrors++
+                              lastError = it
+                            }
+                          )
                           if (stopRequested) break
-                          val match = findConfidentMatch(listing, products)
                           if (match == null) {
                             noMatch++
                           } else {
-                            pending.add(PendingMatch(candidate, match))
+                            pending.add(PendingMatch(candidate.copy(listing = listing), match))
                           }
                         } catch (e: ScanStoppedException) {
                           break
                         } catch (e: CancellationException) {
                           throw e
                         } catch (e: Exception) {
-                          catalogErrors++
+                          // A retry-exhausted throttling error was already counted by lookup.
+                          if (e !is WorkerRequestException || !e.throttled) catalogErrors++
                           lastError = e.message.orEmpty().take(200)
                         }
                       }
@@ -1442,7 +1720,10 @@ class MainActivity : ComponentActivity() {
                         "${scannerResults.count { it.matchConfidence == MatchConfidence.LOW }} low), " +
                         "$noMatch unmatched, " +
                         "$notNew non-New or unknown condition, $noShipping unknown shipping, " +
-                        "$wrongCurrency non-USD, $catalogErrors Amazon catalog errors, " +
+                        "$wrongCurrency non-USD, $ambiguousListings ambiguous variants, " +
+                        "$restrictedListings restricted listings skipped. " +
+                        "$detailSuccesses eBay details retrieved, $detailErrors eBay detail errors, " +
+                        "$catalogErrors Amazon catalog errors, " +
                         "$pricingErrors Amazon pricing errors, $categoryErrors eBay search errors." +
                         (if (unpricedOnStop > 0) " $unpricedOnStop matches not priced because scan stopped." else "") +
                         (if (lastError.isNotBlank()) " Last error: $lastError" else "")
