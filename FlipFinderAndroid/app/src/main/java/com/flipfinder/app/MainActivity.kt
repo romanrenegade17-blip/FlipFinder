@@ -1264,6 +1264,7 @@ class MainActivity : ComponentActivity() {
         var scannerFee by remember { mutableStateOf(AMAZON_FEE_PERCENT.toString()) }
         var scannerOtherCosts by remember { mutableStateOf("0") }
 
+        var useBuyingPriceRange by remember { mutableStateOf(false) }
         var ebayPriceRange by remember { mutableStateOf(0f..500f) }
         var useMinimumProfit by remember { mutableStateOf(false) }
         var minimumScannerProfit by remember { mutableStateOf("10") }
@@ -1380,8 +1381,9 @@ class MainActivity : ComponentActivity() {
         }
 
         val visibleScannerResults = scannerResults.filter { result ->
-          val pricePass = result.ebay.price >= ebayPriceRange.start &&
-            result.ebay.price <= ebayPriceRange.endInclusive
+          val pricePass = !useBuyingPriceRange ||
+            (result.ebay.price >= ebayPriceRange.start &&
+              result.ebay.price <= ebayPriceRange.endInclusive)
           val profitPass = result.profit >= (finiteNumber(minimumScannerProfit) ?: 0.0)
           val marginPass = result.margin >= (finiteNumber(minimumScannerMargin) ?: 0.0)
           val filterPass = when {
@@ -1492,10 +1494,18 @@ class MainActivity : ComponentActivity() {
 
           HorizontalDivider()
           Text("eBay buying price range", style = MaterialTheme.typography.titleMedium)
-          Text("${money(ebayPriceRange.start.toDouble())} – ${money(ebayPriceRange.endInclusive.toDouble())}")
-          RangeSlider(value = ebayPriceRange, onValueChange = { ebayPriceRange = it },
-            valueRange = 0f..500f, steps = 99)
-          Text("Price range applies to the eBay item price, before shipping. You can adjust it after a scan.")
+          Row(verticalAlignment = Alignment.CenterVertically) {
+            Checkbox(useBuyingPriceRange, { useBuyingPriceRange = it })
+            Text("Limit buying price")
+          }
+          if (useBuyingPriceRange) {
+            Text("${money(ebayPriceRange.start.toDouble())} – ${money(ebayPriceRange.endInclusive.toDouble())}")
+            RangeSlider(value = ebayPriceRange, onValueChange = { ebayPriceRange = it },
+              valueRange = 0f..500f, steps = 99)
+            Text("Price range applies to the eBay item price, before shipping.")
+          } else {
+            Text("No buying price limit")
+          }
 
           HorizontalDivider()
           Text("Scanner cost estimates", style = MaterialTheme.typography.titleMedium)
@@ -1852,6 +1862,10 @@ class MainActivity : ComponentActivity() {
               }
             }
 
+            Text("Showing ${visibleScannerResults.size} of ${scannerResults.size} priced matches.")
+            if (visibleScannerResults.size < scannerResults.size) {
+              Text("${scannerResults.size - visibleScannerResults.size} hidden by current filters. Change filters without rescanning.")
+            }
             Text("Sorted by ${scannerSort.name.lowercase(Locale.US)}. Sorting does not rerun the scan.")
             if (scannerSort == ScannerSort.RANK) {
               Text("Ranks from different Amazon categories are not directly comparable.")
@@ -1883,7 +1897,7 @@ class MainActivity : ComponentActivity() {
               }
             }
             if (visibleScannerResults.isEmpty()) {
-              Text("No results meet the current price, profitability and match-priority filters. Try adjusting the filters.")
+              Text("Matches were found, but none meet all active filters.")
             }
           }
 
