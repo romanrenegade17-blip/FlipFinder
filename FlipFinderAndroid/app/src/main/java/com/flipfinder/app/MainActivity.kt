@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -67,6 +68,7 @@ data class EbayListing(
   val color: String = "",
   val size: String = "",
   val choiceListing: Boolean = false,
+  val alternativeListing: Boolean = false,
   val detailed: Boolean = false,
   val restricted: Boolean = false
 )
@@ -279,6 +281,28 @@ private fun choiceListing(title: String): Boolean =
   Regex("\\b(?:you pick|you choose|choose your|pick your|your choice|select your|choose from|pick from|choice of|(?:choose|pick|select) (?:a |the )?(?:colou?r|size|style|model|variant)|assorted styles|various styles)\\b",
     RegexOption.IGNORE_CASE).containsMatchIn(title)
 
+// A seller's structured brand/MPN can contradict the listing's title.
+// Do not price expressly generic substitutes as the referenced brand.
+private fun alternativeListing(title: String, brand: String): Boolean {
+  val text = title.trim().lowercase(Locale.US)
+  val explicit = Regex(
+    """\b(?:alt[.]?\s+(?:of|to|for)|alternative\s+(?:of|to|for)|""" +
+      """generic\s+(?:bricks|building\s+blocks|building\s+set)|""" +
+      """(?:non[-\s]?genuine|non[-\s]?authentic|not\s+(?:genuine|authentic|original|official)|""" +
+      """knock[-\s]?off|look[-\s]?alike|off[-\s]?brand))\b"""
+  )
+  if (explicit.containsMatchIn(text)) return true
+  val declaredBrand = brand.trim()
+  if (knownValue(declaredBrand).isBlank()) return false
+  val escaped = Regex.escape(declaredBrand.lowercase(Locale.US))
+  val contradiction = Regex(
+    """\b(?:not\s+(?:(?:a|an|real|genuine|authentic|original)\s+)*|""" +
+      """non[-\s]|compatible\s+with\s+|replica\s+of\s+|""" +
+      """substitute\s+for\s+)""" + escaped + """\b"""
+  )
+  return contradiction.containsMatchIn(text)
+}
+
 private fun isFactoryNew(listing: EbayListing): Boolean =
   listing.condition.trim().lowercase(Locale.US) in setOf(
     "new", "brand new", "new with tags", "new with box", "brand new with tags"
@@ -436,6 +460,9 @@ suspend fun searchEbay(query: String, limit: Int = 10): List<EbayListing> {
         color = firstAspect(item, "Color", "Colour"),
         size = firstAspect(item, "Size"),
         choiceListing = choiceListing(title),
+        alternativeListing = alternativeListing(title,
+          item.optString("brand", "").takeIf { knownValue(it).isNotBlank() }
+            ?: ebayAspect(item, "Brand")),
         restricted = item.optBoolean("adultOnly", false)
       )
     )
@@ -503,6 +530,8 @@ private suspend fun fetchEbayDetails(listing: EbayListing): EbayListing {
         listing.listingId.endsWith("|0")) ||
       (knownValue(brand).isNotBlank() && knownValue(listing.brand).isNotBlank() &&
         knownValue(brand) != knownValue(listing.brand)),
+    alternativeListing = listing.alternativeListing || alternativeListing(title, brand) ||
+      alternativeListing(root.optString("shortDescription", ""), brand),
     detailed = true,
     restricted = listing.restricted || root.optBoolean("adultOnly", false)
   )
@@ -721,7 +750,8 @@ private fun variantConflict(ebay: EbayListing, product: AmazonProduct): Boolean 
 }
 
 private fun findConfidentMatch(ebay: EbayListing, products: List<AmazonProduct>): Match? {
-  if (ebay.restricted || ebay.choiceListing) return null
+  if (ebay.restricted || ebay.choiceListing || ebay.alternativeListing ||
+    alternativeListing(ebay.title, ebay.brand)) return null
   val ebayIds = ebay.identifiers.toSet()
   // Multiple genuinely different barcodes can indicate a mixed/choice listing.
   if (ebayIds.size > 1) return null
@@ -732,6 +762,7 @@ private fun findConfidentMatch(ebay: EbayListing, products: List<AmazonProduct>)
   if (ebayWords.isEmpty() && ebayIds.isEmpty()) return null
 
   val scored = products.distinctBy { it.asin }.mapNotNull { product ->
+    if (alternativeListing(product.title, product.brand)) return@mapNotNull null
     val brand = knownValue(product.brand)
     val models = (product.models + product.model).map { modelValue(it) }
       .filter { it.isNotBlank() }.toSet()
@@ -819,7 +850,9 @@ private suspend fun findScannerMatch(
   onStage: (String) -> Unit,
   onError: (String) -> Unit
 ): Match? {
-  if (listing.choiceListing || listing.restricted || listing.identifiers.size > 1) return null
+  if (listing.choiceListing || listing.restricted || listing.alternativeListing ||
+    alternativeListing(listing.title, listing.brand) ||
+    listing.identifiers.size > 1) return null
   val all = linkedMapOf<String, AmazonProduct>()
   suspend fun lookup(path: String, label: String) {
     if (stop()) throw ScanStoppedException()
@@ -1394,6 +1427,8 @@ class MainActivity : ComponentActivity() {
           }
         }
 
+        // Long-press displayed text, move the selection handles and use Copy.
+        SelectionContainer {
         Column(
           modifier = Modifier.fillMaxSize()
             .verticalScroll(rememberScrollState())
@@ -1505,7 +1540,7 @@ class MainActivity : ComponentActivity() {
             { matchPriorityFilter = it },
             listOf("Medium and High", "High only", "All matches")
           )
-          Text("High priority requires a matching barcode. Medium priority requires an exact brand and catalog model. Low priority results need manual review. Clearly conflicting variants are skipped.")
+          Text("High priority requires a matching barcode. Medium priority requires an exact brand and catalog model. Low priority results need manual review. Conflicting variants and explicitly labeled substitutes are skipped.")
 
           Button(
             onClick = {
@@ -1544,6 +1579,7 @@ class MainActivity : ComponentActivity() {
                     var detailErrors = 0
                     var detailSuccesses = 0
                     var ambiguousListings = 0
+                    var alternativeListings = 0
                     var restrictedListings = 0
                     var pricingErrors = 0
                     var categoryErrors = 0
@@ -1586,6 +1622,10 @@ class MainActivity : ComponentActivity() {
                           restrictedListings++
                           continue
                         }
+                        if (listing.alternativeListing || alternativeListing(listing.title, listing.brand)) {
+                          alternativeListings++
+                          continue
+                        }
                         if (!isFactoryNew(listing)) {
                           notNew++
                           continue
@@ -1607,6 +1647,10 @@ class MainActivity : ComponentActivity() {
                         if (stopRequested) break
                         if (listing.restricted) {
                           restrictedListings++
+                          continue
+                        }
+                        if (listing.alternativeListing || alternativeListing(listing.title, listing.brand)) {
+                          alternativeListings++
                           continue
                         }
                         if (!isFactoryNew(listing)) {
@@ -1721,6 +1765,7 @@ class MainActivity : ComponentActivity() {
                         "$noMatch unmatched, " +
                         "$notNew non-New or unknown condition, $noShipping unknown shipping, " +
                         "$wrongCurrency non-USD, $ambiguousListings ambiguous variants, " +
+                        "$alternativeListings alternative/generic listings skipped, " +
                         "$restrictedListings restricted listings skipped. " +
                         "$detailSuccesses eBay details retrieved, $detailErrors eBay detail errors, " +
                         "$catalogErrors Amazon catalog errors, " +
@@ -2189,6 +2234,7 @@ class MainActivity : ComponentActivity() {
             Text("No saved deals yet. Use the calculator to add your first deal.")
           }
         }
+        } // SelectionContainer
 
         // -----------------------------------------------------
         // EDIT DEAL DIALOG
