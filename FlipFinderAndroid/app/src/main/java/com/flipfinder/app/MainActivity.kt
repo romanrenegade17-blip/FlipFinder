@@ -154,6 +154,8 @@ data class EbayListing(
   val ambiguousLot: Boolean = false
 )
 
+data class AmazonCategoryRank(val categoryId: String, val category: String, val rank: Int)
+
 data class AmazonProduct(
   val title: String,
   val asin: String,
@@ -162,8 +164,8 @@ data class AmazonProduct(
   val imageUrl: String,
   val identifiers: List<String>,
   val model: String,
-  val rank: Int?,
-  val rankCategory: String,
+  val mainCategoryRanks: List<AmazonCategoryRank>,
+  val subcategoryRanks: List<AmazonCategoryRank>,
   val models: List<String> = emptyList(),
   val packQuantity: Int? = null,
   val pieceCount: Int? = null,
@@ -171,7 +173,10 @@ data class AmazonProduct(
   val size: String = "",
   val isParent: Boolean = false,
   val quantityEvidence: QuantityEvidence = QuantityEvidence(null)
-)
+) {
+  // Rank sorting uses the primary broad category rank, never a niche subcategory.
+  val rank: Int? get() = mainCategoryRanks.firstOrNull()?.rank
+}
 
 data class AmazonOffer(
   val fulfillment: String,
@@ -712,6 +717,30 @@ suspend fun searchAmazon(
   return searchAmazonPath("amazon-search?q=$encoded", stop, onWait)
 }
 
+// Amazon returns independent website display-group and classification ranks.
+// Preserve every valid US rank instead of replacing the broad rank with a subrank.
+private fun readAmazonCategoryRanks(
+  item: JSONObject, arrayKey: String, idKey: String
+): List<AmazonCategoryRank> {
+  val groups = item.optJSONArray("salesRanks") ?: return emptyList()
+  val ranks = mutableListOf<AmazonCategoryRank>()
+  for (i in 0 until groups.length()) {
+    val group = groups.optJSONObject(i) ?: continue
+    if (group.optString("marketplaceId", "") != "ATVPDKIKX0DER") continue
+    val entries = group.optJSONArray(arrayKey) ?: continue
+    for (j in 0 until entries.length()) {
+      val entry = entries.optJSONObject(j) ?: continue
+      val value = entry.optInt("rank", -1)
+      if (value <= 0) continue
+      val id = entry.optString(idKey, "").trim().takeUnless { it == "null" }.orEmpty()
+      val title = entry.optString("title", "").trim().takeUnless { it == "null" }.orEmpty()
+      val label = title.ifBlank { id.ifBlank { "Category name unavailable" } }
+      ranks.add(AmazonCategoryRank(id, label, value))
+    }
+  }
+  return ranks.distinctBy { it.categoryId.ifBlank { it.category.lowercase(Locale.US) } }
+}
+
 private suspend fun searchAmazonPath(
   path: String,
   stop: () -> Boolean,
@@ -756,34 +785,17 @@ private suspend fun searchAmazonPath(
         }
       }
     }
-    var rank: Int? = null
-    var rankCategory = ""
-    val salesRanks = item.optJSONArray("salesRanks") ?: JSONArray()
-    for (j in 0 until salesRanks.length()) {
-      val group = salesRanks.optJSONObject(j) ?: continue
-      val classification = group.optJSONArray("classificationRanks") ?: JSONArray()
-      if (classification.length() > 0) {
-        val rankItem = classification.optJSONObject(0)
-        val value = rankItem?.optInt("rank", -1) ?: -1
-        if (value > 0) {
-          rank = value
-          rankCategory = rankItem?.optString("title", "") ?: ""
-          break
-        }
-      }
-      val display = group.optJSONArray("displayGroupRanks") ?: JSONArray()
-      if (rank == null && display.length() > 0) {
-        val rankItem = display.optJSONObject(0)
-        val value = rankItem?.optInt("rank", -1) ?: -1
-        if (value > 0) {
-          rank = value
-          rankCategory = rankItem?.optString("title", "") ?: ""
-        }
-      }
+    val rankSummary = item.optJSONArray("summaries")?.let { summaries ->
+      (0 until summaries.length()).mapNotNull { summaries.optJSONObject(it) }
+        .firstOrNull { it.optString("marketplaceId") == "ATVPDKIKX0DER" }
     }
+    val primaryGroup = rankSummary?.optString("websiteDisplayGroup", "").orEmpty()
+    val mainRanks = readAmazonCategoryRanks(item, "displayGroupRanks", "websiteDisplayGroup")
+      .sortedBy { if (primaryGroup.isNotBlank() && it.categoryId == primaryGroup) 0 else 1 }
+    val subRanks = readAmazonCategoryRanks(item, "classificationRanks", "classificationId")
     products.add(
       AmazonProduct(title, asin, brand, "https://www.amazon.com/dp/$asin",
-        imageUrl, jsonIdentifiers(item), model, rank, rankCategory, models,
+        imageUrl, jsonIdentifiers(item), model, mainRanks, subRanks, models,
         quantity, pieces, attributeValues(item, "color").firstOrNull().orEmpty(),
         attributeValues(item, "size").firstOrNull().orEmpty(), amazonParent(item),
         resolveQuantityEvidence(title, attributeValues(item, "number_of_items", "item_package_quantity")
@@ -862,8 +874,35 @@ private fun ambiguousNestedCount(text: String): Boolean =
       (countToken(match.groupValues[2]) ?: 0) > 1
   } }
 
-private val mixedLot = Regex("""\b(?:assorted|variety|mixed|random|different|choose|selection)\b""",
+private val mixedLot = Regex("""\b(?:assorted|assortment|variety|mixed|random|different|choose|selection|various|not identical)\b""",
   RegexOption.IGNORE_CASE)
+private val joinedComponent = Regex(
+  """\b([a-z][a-z0-9-]*)\s*(?:&|\+|/|\band\b)\s*([a-z][a-z0-9-]*)\b""",
+  RegexOption.IGNORE_CASE)
+
+// A lot count does not establish that all units share the listed barcode/model.
+// An unverified joined product name can be a second model in the same listing.
+private fun knownMixedOrUncertainLot(ebay: EbayListing): Boolean {
+  val count = ebay.quantityEvidence.count ?: ebay.packQuantity ?: 1
+  return ebay.quantityEvidence.conflict ||
+    (count > 1 && (ebay.ambiguousLot || mixedLot.containsMatchIn(ebay.title)))
+}
+
+private fun unresolvedLotComponents(ebay: EbayListing, product: AmazonProduct): Boolean {
+  val count = ebay.quantityEvidence.count ?: ebay.packQuantity ?: 1
+  if (count < 2) return false
+  if (knownMixedOrUncertainLot(ebay)) return true
+  val productWords = titleWords(stripQuantity(product.title))
+  val nonIdentity = titleNoise + setOf("box", "boxed", "packaging", "ship", "shipped", "packs", "pack", "w", "wo", "without")
+  return joinedComponent.findAll(stripQuantity(ebay.title)).any { joined ->
+    val left = joined.groupValues[1].lowercase(Locale.US)
+    val right = joined.groupValues[2].lowercase(Locale.US)
+    // Ignore coordination of marketing terms, but require evidence for both named
+    // components when a real product name or feature is joined with & / + / and.
+    left !in nonIdentity && right !in nonIdentity &&
+      (titleWords(left).any { it !in productWords } || titleWords(right).any { it !in productWords })
+  }
+}
 private val leadingCount = Regex("""^\s*($QUANTITY_TOKEN)\s+(?=([a-z]+)\b)""", RegexOption.IGNORE_CASE)
 private val notQuantity = setOf("in", "inch", "inches", "foot", "feet", "oz", "ounce",
   "ounces", "lb", "lbs", "gb", "tb", "mb", "mm", "cm", "ml", "liter", "litre",
@@ -944,7 +983,8 @@ private fun pieceCountFromTitle(title: String): Int? =
 
 private fun variantConflict(ebay: EbayListing, product: AmazonProduct,
   allowQuantityDifference: Boolean = false): Boolean {
-  if (ebay.choiceListing || product.isParent || choiceListing(product.title)) return true
+  if (ebay.choiceListing || product.isParent || choiceListing(product.title) ||
+      unresolvedLotComponents(ebay, product)) return true
   val countA = ebay.quantityEvidence.count ?: ebay.packQuantity ?: packCount(ebay.title)
   val countB = product.quantityEvidence.count ?: product.packQuantity ?: packCount(product.title)
   if (!allowQuantityDifference) {
@@ -1149,7 +1189,7 @@ private suspend fun findScannerMatches(
 ): List<Match> {
   if (listing.choiceListing || listing.restricted || listing.alternativeListing ||
     alternativeListing(listing.title, listing.brand) ||
-    listing.identifiers.size > 1) return emptyList()
+    listing.identifiers.size > 1 || knownMixedOrUncertainLot(listing)) return emptyList()
   val lookForQuantities = includeQuantity && listing.detailed &&
     !listing.quantityEvidence.conflict && (listing.quantityEvidence.count ?: 0) > 1 &&
     !listing.ambiguousLot && !mixedLot.containsMatchIn(listing.title)
@@ -1430,7 +1470,6 @@ fun CategoryPicker(
     }
   }
 }
-
 @Composable
 fun StatusPicker(selected: String, onSelected: (String) -> Unit) =
   CategoryPicker(selected, onSelected, inventoryStatuses)
@@ -1467,6 +1506,32 @@ private fun ProductLink(label: String, url: String) {
 }
 
 @Composable
+private fun AmazonRankLines(product: AmazonProduct) {
+  if (product.mainCategoryRanks.isEmpty()) {
+    Text("Main category rank unavailable", style = MaterialTheme.typography.bodySmall)
+  } else {
+    product.mainCategoryRanks.forEach { rank ->
+      Text("Main category: #${String.format(Locale.US, "%,d", rank.rank)} in ${rank.category}",
+        style = MaterialTheme.typography.bodyMedium)
+    }
+  }
+  // A classification may duplicate a broad rank. Show each distinct classification,
+  // but avoid printing an identical category and number a second time.
+  val subRanks = product.subcategoryRanks.filterNot { sub ->
+    product.mainCategoryRanks.any { main ->
+      main.rank == sub.rank && main.category.equals(sub.category, true)
+    }
+  }
+  subRanks.forEach { rank ->
+    Text("Subcategory: #${String.format(Locale.US, "%,d", rank.rank)} in ${rank.category}",
+      style = MaterialTheme.typography.bodySmall)
+  }
+  if (product.subcategoryRanks.isEmpty()) {
+    Text("Subcategory ranks unavailable", style = MaterialTheme.typography.bodySmall)
+  }
+}
+
+@Composable
 fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Unit, onUse: () -> Unit) {
   Card(Modifier.fillMaxWidth()) {
     Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
@@ -1496,10 +1561,7 @@ fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Un
             Text("Manual packaging review required", color = MaterialTheme.colorScheme.error)
           }
           Text("Margin: ${percent(result.margin)} · ROI: ${percent(result.roi)}")
-          Text(if (result.amazon.rank != null)
-            "Amazon rank: ${result.amazon.rank}" +
-              if (result.amazon.rankCategory.isNotBlank()) " (${result.amazon.rankCategory})" else ""
-            else "Rank unavailable")
+          AmazonRankLines(result.amazon)
           Text(
             "${result.matchConfidence.label} match priority",
             color = when (result.matchConfidence) {
@@ -1835,7 +1897,7 @@ class MainActivity : ComponentActivity() {
             ScannerSort.PROFIT -> if (scannerSortDescending)
               results.sortedByDescending { it.profitPerSale } else results.sortedBy { it.profitPerSale }
             ScannerSort.RANK -> {
-              // Unknown ranks remain last in either direction.
+              // Sort on the primary main-category rank; missing ranks remain last.
               val ranked = results.filter { it.amazon.rank != null }
               val ordered = if (scannerSortDescending)
                 ranked.sortedByDescending { it.amazon.rank }
@@ -1958,7 +2020,7 @@ class MainActivity : ComponentActivity() {
           }
           Text("Compare bulk eBay lots against smaller Amazon packs. Explicit counts and " +
             "compatible product identities are required. Up to five alternative Amazon ASINs per eBay listing are checked. " +
-            "Always review actual retail packaging.")
+            "Mixed or uncertain lots are not treated as identical units. Always review actual retail packaging.")
           HorizontalDivider()
           Text("Profit filters", style = MaterialTheme.typography.titleMedium)
           Row(verticalAlignment = Alignment.CenterVertically) {
@@ -2158,7 +2220,8 @@ class MainActivity : ComponentActivity() {
                             wrongCurrency++
                             continue
                           }
-                          if (listing.choiceListing || listing.identifiers.size > 1) {
+                          if (listing.choiceListing || listing.identifiers.size > 1 ||
+                              knownMixedOrUncertainLot(listing)) {
                             ambiguousListings++
                             continue
                           }
@@ -2308,7 +2371,7 @@ class MainActivity : ComponentActivity() {
                         "${scannerResults.count { it.quantityPlan != null }} quantity-adjusted candidates, " +
                         "$noMatch unmatched, " +
                         "$notNew non-New or unknown condition, $noShipping unknown shipping, " +
-                        "$wrongCurrency non-USD, $ambiguousListings ambiguous variants, " +
+                        "$wrongCurrency non-USD, $ambiguousListings ambiguous variants or mixed/uncertain lots, " +
                         "$alternativeListings alternative/generic listings skipped, " +
                         "$restrictedListings restricted listings skipped. " +
                         "$detailSuccesses eBay details retrieved, $detailErrors eBay detail errors, " +
@@ -2366,7 +2429,7 @@ class MainActivity : ComponentActivity() {
                     DropdownMenuItem(text = {
                       Text(when (option) {
                         ScannerSort.PROFIT -> "Profit"
-                        ScannerSort.RANK -> "Amazon Rank"
+                        ScannerSort.RANK -> "Main Amazon Rank"
                         ScannerSort.NAME -> "Name"
                         ScannerSort.BUYING_PRICE -> "Buying Price"
                         ScannerSort.MARGIN -> "Profit Margin"
@@ -2406,7 +2469,8 @@ class MainActivity : ComponentActivity() {
             if (scannerSort == ScannerSort.PROFIT)
               Text("Quantity-adjusted results are sorted by profit per sellable Amazon pack.")
             if (scannerSort == ScannerSort.RANK) {
-              Text("Ranks from different Amazon categories are not directly comparable.")
+              Text("Sorted by main Amazon category rank; missing main ranks remain last. " +
+                "Ranks across different categories are not directly comparable.")
             }
 
             visibleScannerResults.take(resultDisplayLimit).forEach { result ->
@@ -2512,9 +2576,7 @@ class MainActivity : ComponentActivity() {
                     verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(product.title, style = MaterialTheme.typography.titleSmall)
                     Text("ASIN: ${product.asin}")
-                    Text(if (product.rank != null) "Rank: ${product.rank}" +
-                      if (product.rankCategory.isNotBlank()) " (${product.rankCategory})" else ""
-                      else "Rank unavailable")
+                    AmazonRankLines(product)
                     ProductLink("Open Amazon product", product.url)
                     OutlinedButton(onClick = {
                       dealName = product.title
@@ -2882,3 +2944,4 @@ class MainActivity : ComponentActivity() {
     }
   }
 }
+
