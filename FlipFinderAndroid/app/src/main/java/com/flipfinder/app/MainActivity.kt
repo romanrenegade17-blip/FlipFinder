@@ -12,6 +12,8 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.view.View
+import android.view.WindowInsetsController
 import android.os.Bundle
 import android.os.SystemClock
 import android.content.Context
@@ -1724,11 +1726,11 @@ fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Un
   var breakdownExpanded by remember { mutableStateOf(false) }
   val plan = result.quantityPlan
   val confidenceColor = when (result.matchConfidence) {
-    MatchConfidence.HIGH -> Color(0xFF16833B)
-    MatchConfidence.MEDIUM -> Color(0xFF9A5B00)
+    MatchConfidence.HIGH -> Color(0xFF4ADE80)
+    MatchConfidence.MEDIUM -> Color(0xFFFBBF24)
     MatchConfidence.LOW -> MaterialTheme.colorScheme.error
   }
-  val profitColor = if (result.profit >= 0) Color(0xFF16833B) else MaterialTheme.colorScheme.error
+  val profitColor = if (result.profit >= 0) Color(0xFF4ADE80) else MaterialTheme.colorScheme.error
   Card(Modifier.fillMaxWidth()) {
     Column(Modifier.padding(start = 12.dp, end = 12.dp, top = 5.dp, bottom = 9.dp),
       verticalArrangement = Arrangement.spacedBy(5.dp)) {
@@ -1788,7 +1790,7 @@ fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Un
       if (plan != null) {
         MetricLine("Sellable packs", "${plan.sellablePacks}" + (if (plan.leftovers > 0) " · ${plan.leftovers} leftover" else ""))
         MetricLine("Profit per pack", money(result.profitPerSale), color = if (result.profitPerSale < 0)
-          MaterialTheme.colorScheme.error else Color(0xFF16833B))
+          MaterialTheme.colorScheme.error else Color(0xFF4ADE80))
         if (plan.leftovers > 0) MetricLine("Cash after full lot cost", money(result.cashSurplus),
           color = if (result.cashSurplus < 0) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface)
       }
@@ -2458,13 +2460,76 @@ class ScanForegroundService : Service() {
   }
 }
 
+// Fixed, high-contrast dark appearance for the entire FlipFinder UI.
+private val HeaderColor = Color(0xFF1E293B)
+private val ScanButtonColor = Color(0xFF2563EB)
+private val FlipFinderDarkColors = darkColorScheme(
+  primary = Color(0xFF82B0FF),
+  onPrimary = Color(0xFF08172D),
+  primaryContainer = Color(0xFF234782),
+  onPrimaryContainer = Color(0xFFE2EDFF),
+  secondary = Color(0xFF96B5DD),
+  onSecondary = Color(0xFF0D2038),
+  secondaryContainer = Color(0xFF283B55),
+  onSecondaryContainer = Color(0xFFDCE9FC),
+  tertiary = Color(0xFF7AD9B0),
+  onTertiary = Color(0xFF09251B),
+  background = Color(0xFF111827),
+  onBackground = Color(0xFFF1F5F9),
+  surface = Color(0xFF172133),
+  onSurface = Color(0xFFF1F5F9),
+  surfaceVariant = Color(0xFF263346),
+  onSurfaceVariant = Color(0xFFBFCBDC),
+  surfaceContainerLowest = Color(0xFF0D1420),
+  surfaceContainerLow = Color(0xFF1A2536),
+  surfaceContainer = Color(0xFF202D40),
+  surfaceContainerHigh = Color(0xFF263448),
+  surfaceContainerHighest = Color(0xFF243244),
+  outline = Color(0xFF8293AB),
+  outlineVariant = Color(0xFF3F4E63),
+  error = Color(0xFFFF939A),
+  onError = Color(0xFF37080D),
+  errorContainer = Color(0xFF61232B),
+  onErrorContainer = Color(0xFFFFDADF),
+  surfaceTint = Color(0xFF82B0FF)
+)
+
+@Composable
+private fun FlipFinderHeader() {
+  Surface(color = HeaderColor, contentColor = MaterialTheme.colorScheme.onSurface,
+    modifier = Modifier.fillMaxWidth()) {
+    Column {
+      Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = 16.dp, vertical = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text("FlipFinder", color = Color(0xFFF8FAFC), style = MaterialTheme.typography.titleLarge,
+          fontWeight = FontWeight.Bold, maxLines = 1)
+        Text("- Online Arbitrage", color = Color(0xFFCBD5E1), style = MaterialTheme.typography.titleSmall,
+          maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+      }
+      HorizontalDivider(color = Color(0xFF3F4E63))
+    }
+  }
+}
+
 class MainActivity : ComponentActivity() {
+  @Suppress("DEPRECATION")
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
     val context = this
+    // On Android 15+ the edge-to-edge system bars are drawn over the dark root surface.
+    // On older Android versions these colors also avoid a bright system bar.
+    window.statusBarColor = android.graphics.Color.rgb(30, 41, 59)
+    window.navigationBarColor = android.graphics.Color.rgb(30, 41, 59)
+    if (Build.VERSION.SDK_INT >= 30) {
+      window.insetsController?.setSystemBarsAppearance(0,
+        WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS)
+    } else {
+      window.decorView.systemUiVisibility = window.decorView.systemUiVisibility and
+        (View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR).inv()
+    }
 
     setContent {
-      MaterialTheme {
+      MaterialTheme(colorScheme = FlipFinderDarkColors) {
         val scope = rememberCoroutineScope()
         val notificationPermissionLauncher = rememberLauncherForActivityResult(
           ActivityResultContracts.RequestPermission()) { /* optional; scanning still works if denied */ }
@@ -2517,6 +2582,8 @@ class MainActivity : ComponentActivity() {
         var sortMenuExpanded by remember { mutableStateOf(false) }
         var categoriesExpanded by remember { mutableStateOf(false) }
         var filtersExpanded by remember { mutableStateOf(true) }
+        var amazonSearchExpanded by remember { mutableStateOf(false) }
+        var calculatorExpanded by remember { mutableStateOf(false) }
         var bulkExpanded by remember { mutableStateOf(false) }
         var dashboardExpanded by remember { mutableStateOf(false) }
         var savedExpanded by remember { mutableStateOf(false) }
@@ -2723,655 +2790,670 @@ class MainActivity : ComponentActivity() {
 
         }
 
-        // Long-press displayed text, move the selection handles and use Copy.
-        SelectionContainer {
-        Column(
-          modifier = Modifier.fillMaxSize().safeDrawingPadding()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 14.dp, vertical = 10.dp),
-          verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-          Text("FlipFinder", style = MaterialTheme.typography.headlineLarge)
-          Text("eBay to Amazon resale research")
-          HorizontalDivider()
+        // Header is outside the scroll container and remains visible at all times.
+        Surface(Modifier.fillMaxSize(), color = HeaderColor, contentColor = MaterialTheme.colorScheme.onSurface) {
+          Column(Modifier.fillMaxSize().safeDrawingPadding()) {
+            FlipFinderHeader()
+            Surface(Modifier.weight(1f).fillMaxWidth(), color = MaterialTheme.colorScheme.background,
+              contentColor = MaterialTheme.colorScheme.onBackground) {
+              // All content below this point scrolls. Text still supports long-press to copy.
+              SelectionContainer {
+                Column(
+                  modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState())
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                  verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
 
-          // -----------------------------------------------------
-          // DEAL SCANNER
-          // -----------------------------------------------------
-          Text("Deal Scanner", style = MaterialTheme.typography.titleLarge)
-          Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-            RadioButton(automaticMode, { automaticMode = true }, enabled = !scanning)
-            Text("Automatic")
-            Spacer(Modifier.weight(1f))
-            RadioButton(!automaticMode, { automaticMode = false }, enabled = !scanning)
-            Text("Keyword")
-          }
-          if (!automaticMode) {
-            OutlinedTextField(productSearch, { productSearch = it },
-              label = { Text("Product name or keyword") }, singleLine = true,
-              modifier = Modifier.fillMaxWidth(), enabled = !scanning)
-          } else {
-            Card(Modifier.fillMaxWidth()) {
-              Column(Modifier.padding(horizontal = 10.dp, vertical = 3.dp), verticalArrangement = Arrangement.spacedBy(0.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                  CompactHeader("Choose categories", categoriesExpanded, { categoriesExpanded = !categoriesExpanded },
-                    "${selectedCategories.size}/${productCategories.size}", Modifier.weight(1f))
-                  HelpTip("Automatic search", "Automatic searches rotate product keywords within each selected category. Quantity matching prioritizes multipack and lot searches. Each scan explores a sample, not the entire catalog.")
-                }
-                if (categoriesExpanded) {
-                  HorizontalDivider()
-                  CompactCheck("Select all categories", selectedCategories.size == productCategories.size, {
-                    selectedCategories = if (it) productCategories.toSet() else emptySet()
-                  }, enabled = !scanning)
-                  productCategories.forEach { category ->
-                    CompactCheck(category, category in selectedCategories, { checked ->
-                      selectedCategories = if (checked) selectedCategories + category else selectedCategories - category
-                    }, enabled = !scanning)
+                  // -----------------------------------------------------
+                  // DEAL SCANNER
+                  // -----------------------------------------------------
+                  Text("Deal Scanner", style = MaterialTheme.typography.titleLarge)
+                  Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                    RadioButton(automaticMode, { automaticMode = true }, enabled = !scanning)
+                    Text("Automatic")
+                    Spacer(Modifier.weight(1f))
+                    RadioButton(!automaticMode, { automaticMode = false }, enabled = !scanning)
+                    Text("Keyword")
                   }
-                }
-              }
-            }
-          }
-          Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.Top) {
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(0.dp)) {
-              Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("Listings to Check", style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f))
-                HelpTip("Listings to Check", "Category searches share the scan limit. Unique listings are collected across pages. Large scans take longer; priced matches appear in groups.")
-              }
-              CompactDropdown(scanLimit.toString(), scanSizes.map { it.toString() }, { scanLimit = it.toInt() }, enabled = !scanning)
-            }
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(0.dp)) {
-              Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("Match Priority", style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f))
-                HelpTip("Match Priority", "High: matching barcode without known conflicts. Medium: exact brand and catalog model. Low: possible title or reference match. Primary model conflicts require manual review. Quantity-adjusted matches are governed separately by Quantity Matching and always require manual review.")
-              }
-              CompactDropdown(matchPriorityFilter, listOf("Medium and High", "High only", "All matches"),
-                { matchPriorityFilter = it }, label = { if (it == "Medium and High") "Medium & High" else it })
-            }
-          }
-          Card(Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(horizontal = 10.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-              CompactHeader("Scan Filters", filtersExpanded, { filtersExpanded = !filtersExpanded })
-              if (!filtersExpanded) {
-                Text(listOfNotNull(if (useBuyingPriceRange) "${money(ebayPriceRange.start.toDouble())}–${money(ebayPriceRange.endInclusive.toDouble())}" else "Any price",
-                  if (includeQuantityMatches) "Quantity on" else "Quantity off",
-                  if (useMinimumProfit) "Profit ≥ ${money(finiteNumber(minimumScannerProfit) ?: 0.0)}" else null,
-                  if (useMinimumMargin) "Margin ≥ ${percent(finiteNumber(minimumScannerMargin) ?: 0.0)}" else null).joinToString(" · "),
-                  style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(bottom = 4.dp))
-              } else {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                  CompactCheck("Buying Price", useBuyingPriceRange, { useBuyingPriceRange = it }, modifier = Modifier.weight(1f))
-                  HelpTip("Buying Price", "The range applies to the eBay item price before shipping. You can adjust the result filter without rerunning a scan.")
-                }
-                if (useBuyingPriceRange) {
-                  Text("${money(ebayPriceRange.start.toDouble())} – ${money(ebayPriceRange.endInclusive.toDouble())}",
-                    style = MaterialTheme.typography.labelMedium)
-                  RangeSlider(value = ebayPriceRange, onValueChange = { ebayPriceRange = it }, valueRange = 0f..500f, steps = 99)
-                }
-                HorizontalDivider()
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                  Text("Estimated Costs", style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
-                  HelpTip("Estimated Costs", "The default 15% is an estimate, not a fee quote. Enter additional expenses per Amazon sale. Only clearly New eBay items with known shipping and USD offers are checked.")
-                }
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                  CompactMoney("Amazon fee (%)", scannerFee, !scanning, Modifier.weight(1f)) { scannerFee = it }
-                  CompactMoney("Other costs (\$)", scannerOtherCosts, !scanning, Modifier.weight(1f)) { scannerOtherCosts = it }
-                }
-                HorizontalDivider()
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                  CompactCheck("Quantity Matching", includeQuantityMatches, { includeQuantityMatches = it }, !scanning, Modifier.weight(1f))
-                  HelpTip("Quantity Matching", "Compare bulk eBay lots against smaller Amazon packs. Explicit counts and compatible product identities are required. Up to five alternatives per listing are checked. Mixed or uncertain lots are excluded. Verify retail packaging.")
-                }
-                HorizontalDivider()
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                  Text("Profit Filters", style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
-                  HelpTip("Profit Filters", "If neither filter is enabled, no minimum threshold is applied. Quantity-adjusted minimum net profit is per Amazon pack, using its allocated buying cost. Cash surplus after the full lot cost is separate.")
-                }
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                  CompactCheck("Min. Net Profit (\$)", useMinimumProfit, { useMinimumProfit = it }, modifier = Modifier.weight(1f))
-                  CompactMoney("Amount", minimumScannerProfit, useMinimumProfit, Modifier.width(100.dp)) { minimumScannerProfit = it }
-                }
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                  CompactCheck("Min. Margin (%)", useMinimumMargin, { useMinimumMargin = it }, modifier = Modifier.weight(1f))
-                  CompactMoney("Percent", minimumScannerMargin, useMinimumMargin, Modifier.width(100.dp)) { minimumScannerMargin = it }
-                }
-                if (useMinimumProfit && useMinimumMargin) Row(verticalAlignment = Alignment.CenterVertically) {
-                  RadioButton(requireBothFilters, { requireBothFilters = true })
-                  Text("Both", style = MaterialTheme.typography.bodyMedium)
-                  Spacer(Modifier.weight(1f))
-                  RadioButton(!requireBothFilters, { requireBothFilters = false })
-                  Text("Either", style = MaterialTheme.typography.bodyMedium)
-                }
-              }
-            }
-          }
-
-          Button(
-            onClick = {
-              if (scanning) {
-                ScanRuntime.requestStop()
-              } else {
-                // Capture the selected settings so changes cannot affect a running scan.
-                val mode = automaticMode
-                val limit = scanLimit
-                val quantityMode = includeQuantityMatches
-                val queries = if (mode) automaticDiscovery(selectedCategories, limit, quantityMode)
-                  else listOf(DiscoveryQuery(productSearch.trim(), "Other"))
-                val feeRate = validFee(scannerFee)
-                val extraCosts = nonnegative(scannerOtherCosts)
-                if (queries.isEmpty() || queries.any { it.keyword.isBlank() }) {
-                  ScanRuntime.searchMessage = "Select at least one category or enter a keyword."
-                } else if (feeRate == null || extraCosts == null) {
-                  ScanRuntime.searchMessage = "Enter a fee from 0–100% and nonnegative other costs."
-                } else {
-                  if (ScanRuntime.start(context, ScanConfig(queries, limit, quantityMode, feeRate, extraCosts))) {
-                    if (Build.VERSION.SDK_INT >= 33 &&
-                      context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED &&
-                      !prefs.getBoolean("notificationPermissionAsked", false)) {
-                      prefs.edit().putBoolean("notificationPermissionAsked", true).apply()
-                      notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                  if (!automaticMode) {
+                    OutlinedTextField(productSearch, { productSearch = it },
+                      label = { Text("Product name or keyword") }, singleLine = true,
+                      modifier = Modifier.fillMaxWidth(), enabled = !scanning)
+                  } else {
+                    Card(Modifier.fillMaxWidth()) {
+                      Column(Modifier.padding(horizontal = 10.dp, vertical = 3.dp), verticalArrangement = Arrangement.spacedBy(0.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                          CompactHeader("Choose categories", categoriesExpanded, { categoriesExpanded = !categoriesExpanded },
+                            "${selectedCategories.size}/${productCategories.size}", Modifier.weight(1f))
+                          HelpTip("Automatic search", "Automatic searches rotate product keywords within each selected category. Quantity matching prioritizes multipack and lot searches. Each scan explores a sample, not the entire catalog.")
+                        }
+                        if (categoriesExpanded) {
+                          HorizontalDivider()
+                          CompactCheck("Select all categories", selectedCategories.size == productCategories.size, {
+                            selectedCategories = if (it) productCategories.toSet() else emptySet()
+                          }, enabled = !scanning)
+                          productCategories.forEach { category ->
+                            CompactCheck(category, category in selectedCategories, { checked ->
+                              selectedCategories = if (checked) selectedCategories + category else selectedCategories - category
+                            }, enabled = !scanning)
+                          }
+                        }
+                      }
                     }
                   }
-                }
-              }
-            },
-            enabled = if (scanning) !stopRequested else !amazonSearching && !amazonPriceLoading,
-            modifier = Modifier.fillMaxWidth()
-          ) {
-            Text(when {
-              stopRequested -> "Stopping..."
-              scanning -> "Stop Scanning"
-              else -> "Start Scanning"
-            })
-          }
-
-          if (scanning && networkPaused && !stopRequested) {
-            OutlinedButton(onClick = {
-              ScanRuntime.resume()
-            }, modifier = Modifier.fillMaxWidth()) {
-              Text("Resume scan")
-            }
-          }
-
-          if (scanning && !networkPaused) {
-            if (candidateCount > 0 && !pricingStage) {
-              LinearProgressIndicator(
-                progress = (scannedCount.toFloat() / candidateCount.toFloat()).coerceIn(0f, 1f),
-                modifier = Modifier.fillMaxWidth()
-              )
-            } else {
-              LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-            }
-          }
-          if (searchMessage.isNotBlank()) {
-            if (scanning || !searchMessage.startsWith("Scan ")) Text(searchMessage, style = MaterialTheme.typography.bodySmall)
-            else {
-              val statusTitle = when {
-                searchMessage.startsWith("Scan finished") -> "Scan finished · ${scannerResults.size} matches"
-                searchMessage.startsWith("Scan stopped") -> "Scan stopped · ${scannerResults.size} matches"
-                else -> "Scan ended · tap for details"
-              }
-              CompactHeader(statusTitle, scanSummaryExpanded, { scanSummaryExpanded = !scanSummaryExpanded })
-              if (scanSummaryExpanded || (!searchMessage.startsWith("Scan finished") && !searchMessage.startsWith("Scan stopped")))
-                Text(searchMessage, style = MaterialTheme.typography.bodySmall)
-            }
-          }
-
-          if (scannerResults.isNotEmpty()) {
-            HorizontalDivider()
-            Row(verticalAlignment = Alignment.CenterVertically,
-              horizontalArrangement = Arrangement.SpaceBetween,
-              modifier = Modifier.fillMaxWidth()) {
-              Text("SEARCH RESULTS (${visibleScannerResults.size})",
-                style = MaterialTheme.typography.titleLarge,
-                modifier = Modifier.weight(1f))
-              Box {
-                TextButton(onClick = { sortMenuExpanded = true }) { Text("Sort ▼") }
-                DropdownMenu(sortMenuExpanded, { sortMenuExpanded = false }) {
-                  ScannerSort.values().forEach { option ->
-                    DropdownMenuItem(text = {
-                      Text(when (option) {
-                        ScannerSort.PROFIT -> "Profit"
-                        ScannerSort.RANK -> "Main Amazon Rank"
-                        ScannerSort.NAME -> "Name"
-                        ScannerSort.BUYING_PRICE -> "Buying Price"
-                        ScannerSort.MARGIN -> "Profit Margin"
-                        ScannerSort.ROI -> "ROI"
-                        ScannerSort.MATCH_PRIORITY -> "Match Priority"
-                      })
-                    }, onClick = {
-                      if (scannerSort == option) {
-                        scannerSortDescending = !scannerSortDescending
-                      } else {
-                        scannerSort = option
-                        scannerSortDescending = option != ScannerSort.NAME &&
-                          option != ScannerSort.RANK
+                  Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.Top) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(0.dp)) {
+                      Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("Listings to Check", style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f))
+                        HelpTip("Listings to Check", "Category searches share the scan limit. Unique listings are collected across pages. Large scans take longer; priced matches appear in groups.")
                       }
-                      sortMenuExpanded = false
+                      CompactDropdown(scanLimit.toString(), scanSizes.map { it.toString() }, { scanLimit = it.toInt() }, enabled = !scanning)
+                    }
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(0.dp)) {
+                      Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("Match Priority", style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f))
+                        HelpTip("Match Priority", "High: matching barcode without known conflicts. Medium: exact brand and catalog model. Low: possible title or reference match. Primary model conflicts require manual review. Quantity-adjusted matches are governed separately by Quantity Matching and always require manual review.")
+                      }
+                      CompactDropdown(matchPriorityFilter, listOf("Medium and High", "High only", "All matches"),
+                        { matchPriorityFilter = it }, label = { if (it == "Medium and High") "Medium & High" else it })
+                    }
+                  }
+                  Card(Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(horizontal = 10.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                      CompactHeader("Scan Filters", filtersExpanded, { filtersExpanded = !filtersExpanded })
+                      if (!filtersExpanded) {
+                        Text(listOfNotNull(if (useBuyingPriceRange) "${money(ebayPriceRange.start.toDouble())}–${money(ebayPriceRange.endInclusive.toDouble())}" else "Any price",
+                          if (includeQuantityMatches) "Quantity on" else "Quantity off",
+                          if (useMinimumProfit) "Profit ≥ ${money(finiteNumber(minimumScannerProfit) ?: 0.0)}" else null,
+                          if (useMinimumMargin) "Margin ≥ ${percent(finiteNumber(minimumScannerMargin) ?: 0.0)}" else null).joinToString(" · "),
+                          style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(bottom = 4.dp))
+                      } else {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                          CompactCheck("Buying Price", useBuyingPriceRange, { useBuyingPriceRange = it }, modifier = Modifier.weight(1f))
+                          HelpTip("Buying Price", "The range applies to the eBay item price before shipping. You can adjust the result filter without rerunning a scan.")
+                        }
+                        if (useBuyingPriceRange) {
+                          Text("${money(ebayPriceRange.start.toDouble())} – ${money(ebayPriceRange.endInclusive.toDouble())}",
+                            style = MaterialTheme.typography.labelMedium)
+                          RangeSlider(value = ebayPriceRange, onValueChange = { ebayPriceRange = it }, valueRange = 0f..500f, steps = 99)
+                        }
+                        HorizontalDivider()
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                          Text("Estimated Costs", style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+                          HelpTip("Estimated Costs", "The default 15% is an estimate, not a fee quote. Enter additional expenses per Amazon sale. Only clearly New eBay items with known shipping and USD offers are checked.")
+                        }
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                          CompactMoney("Amazon fee (%)", scannerFee, !scanning, Modifier.weight(1f)) { scannerFee = it }
+                          CompactMoney("Other costs (\$)", scannerOtherCosts, !scanning, Modifier.weight(1f)) { scannerOtherCosts = it }
+                        }
+                        HorizontalDivider()
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                          CompactCheck("Quantity Matching", includeQuantityMatches, { includeQuantityMatches = it }, !scanning, Modifier.weight(1f))
+                          HelpTip("Quantity Matching", "Compare bulk eBay lots against smaller Amazon packs. Explicit counts and compatible product identities are required. Up to five alternatives per listing are checked. Mixed or uncertain lots are excluded. Verify retail packaging.")
+                        }
+                        HorizontalDivider()
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                          Text("Profit Filters", style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+                          HelpTip("Profit Filters", "If neither filter is enabled, no minimum threshold is applied. Quantity-adjusted minimum net profit is per Amazon pack, using its allocated buying cost. Cash surplus after the full lot cost is separate.")
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                          CompactCheck("Min. Net Profit (\$)", useMinimumProfit, { useMinimumProfit = it }, modifier = Modifier.weight(1f))
+                          CompactMoney("Amount", minimumScannerProfit, useMinimumProfit, Modifier.width(100.dp)) { minimumScannerProfit = it }
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                          CompactCheck("Min. Margin (%)", useMinimumMargin, { useMinimumMargin = it }, modifier = Modifier.weight(1f))
+                          CompactMoney("Percent", minimumScannerMargin, useMinimumMargin, Modifier.width(100.dp)) { minimumScannerMargin = it }
+                        }
+                        if (useMinimumProfit && useMinimumMargin) Row(verticalAlignment = Alignment.CenterVertically) {
+                          RadioButton(requireBothFilters, { requireBothFilters = true })
+                          Text("Both", style = MaterialTheme.typography.bodyMedium)
+                          Spacer(Modifier.weight(1f))
+                          RadioButton(!requireBothFilters, { requireBothFilters = false })
+                          Text("Either", style = MaterialTheme.typography.bodyMedium)
+                        }
+                      }
+                    }
+                  }
+
+                  Button(
+                    onClick = {
+                      if (scanning) {
+                        ScanRuntime.requestStop()
+                      } else {
+                        // Capture the selected settings so changes cannot affect a running scan.
+                        val mode = automaticMode
+                        val limit = scanLimit
+                        val quantityMode = includeQuantityMatches
+                        val queries = if (mode) automaticDiscovery(selectedCategories, limit, quantityMode)
+                          else listOf(DiscoveryQuery(productSearch.trim(), "Other"))
+                        val feeRate = validFee(scannerFee)
+                        val extraCosts = nonnegative(scannerOtherCosts)
+                        if (queries.isEmpty() || queries.any { it.keyword.isBlank() }) {
+                          ScanRuntime.searchMessage = "Select at least one category or enter a keyword."
+                        } else if (feeRate == null || extraCosts == null) {
+                          ScanRuntime.searchMessage = "Enter a fee from 0–100% and nonnegative other costs."
+                        } else {
+                          if (ScanRuntime.start(context, ScanConfig(queries, limit, quantityMode, feeRate, extraCosts))) {
+                            if (Build.VERSION.SDK_INT >= 33 &&
+                              context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED &&
+                              !prefs.getBoolean("notificationPermissionAsked", false)) {
+                              prefs.edit().putBoolean("notificationPermissionAsked", true).apply()
+                              notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                            }
+                          }
+                        }
+                      }
+                    },
+                    enabled = if (scanning) !stopRequested else !amazonSearching && !amazonPriceLoading,
+                    colors = ButtonDefaults.buttonColors(containerColor = ScanButtonColor, contentColor = Color.White),
+                    modifier = Modifier.fillMaxWidth()
+                  ) {
+                    Text(when {
+                      stopRequested -> "Stopping..."
+                      scanning -> "Stop Scanning"
+                      else -> "Start Scanning"
                     })
                   }
-                  HorizontalDivider()
-                  DropdownMenuItem(text = {
-                    Text(if (scannerSortDescending) "Current direction: High to low"
-                      else "Current direction: Low to high")
-                  }, onClick = {
-                    scannerSortDescending = !scannerSortDescending
-                    sortMenuExpanded = false
-                  })
-                }
-              }
-            }
 
-            Row(verticalAlignment = Alignment.CenterVertically) {
-              Text("${visibleScannerResults.size}/${scannerResults.size} matches · showing ${minOf(resultDisplayLimit, visibleScannerResults.size)}",
-                style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
-              HelpTip("Result sorting", "Sorting and filtering do not rerun the scan. Quantity-adjusted profit sorts by profit per sellable pack. Rank sorts by primary Amazon category rank, with missing ranks last. Ranks in different categories are not directly comparable.")
-            }
-
-            visibleScannerResults.take(resultDisplayLimit).forEach { result ->
-              val resultKey = listingKey(result.ebay) + "|" + result.amazon.asin
-              key(resultKey) {
-                ScannerResultCard(
-                  result = result,
-                  expanded = expandedResults[resultKey] == true,
-                  onExpand = { expandedResults[resultKey] = expandedResults[resultKey] != true },
-                  onUse = {
-                    val plan = result.quantityPlan
-                    dealName = result.amazon.title + (plan?.let { " — per ${it.amazonUnits}-pack (allocated cost)" } ?: "")
-                    val costShare = plan?.let { it.amazonUnits.toDouble() / it.ebayUnits } ?: 1.0
-                    ebayPrice = (result.ebay.price * costShare).toString()
-                    amazonPrice = (result.sellingPrice / result.sales).toString()
-                    shipping = ((result.ebay.shipping ?: 0.0) * costShare).toString()
-                    feePercent = result.feePercent.toString()
-                    otherCosts = (result.otherCosts / result.sales).toString()
-                    ebayUrl = result.ebay.url
-                    amazonUrl = result.amazon.url
-                    selectedAmazonAsin = result.amazon.asin
-                    amazonPriceResult = result.pricing
-                    dealCategory = result.category
-                    if (plan != null) {
-                      notes = "Quantity-adjusted estimate per Amazon pack: one eBay lot of ${plan.ebayUnits} units " +
-                        "costs ${money(result.buyingTotal)} including shipping, " +
-                        "${plan.amazonUnits} units per Amazon pack, ${plan.sellablePacks} complete packs, " +
-                        "${plan.leftovers} leftover units retain ${money(result.leftoverInventoryCost)} of the cost. " +
-                        "Cash surplus after full lot cost: ${money(result.cashSurplus)}. No additional lot assumed. " +
-                        "Verify retail packaging."
-                      amazonPriceMessage = "Hypothetical per-pack selling price and allocated costs copied to calculator."
-                    } else {
-                      if (notes.startsWith("Quantity-adjusted estimate")) notes = ""
-                      amazonPriceMessage = "Scanner offer price copied to calculator."
-                    }
-                    saveMessage = if (plan != null) "Quantity-adjusted per-pack estimate copied. Verify the " +
-                      "unit, count, packaging and applicable costs before relying on it."
-                      else "Selected ${result.matchConfidence.label.lowercase(Locale.US)} priority result. Verify the exact product before relying on the estimate."
-                  }
-                )
-              }
-            }
-            if (visibleScannerResults.size > resultDisplayLimit) {
-              OutlinedButton(onClick = { resultDisplayLimit += RESULT_DISPLAY_STEP },
-                modifier = Modifier.fillMaxWidth()) {
-                Text("Show more (+${minOf(RESULT_DISPLAY_STEP, visibleScannerResults.size - resultDisplayLimit)})")
-              }
-            }
-            if (visibleScannerResults.isEmpty()) {
-              Text("Matches were found, but none meet all active filters.")
-            }
-          }
-
-          // -----------------------------------------------------
-          // AMAZON CATALOG SEARCH
-          // -----------------------------------------------------
-          HorizontalDivider()
-          Text("AMAZON PRODUCT SEARCH", style = MaterialTheme.typography.titleLarge)
-          Text("Search Amazon's catalog manually.")
-          OutlinedTextField(amazonSearchQuery, { amazonSearchQuery = it },
-            label = { Text("Amazon product name or keyword") },
-            modifier = Modifier.fillMaxWidth(), singleLine = true)
-          Button(
-            onClick = {
-              val query = amazonSearchQuery.trim()
-              if (query.isBlank()) {
-                amazonSearchMessage = "Enter a product name or keyword."
-              } else {
-                amazonSearching = true
-                amazonProducts = emptyList()
-                amazonSearchMessage = "Searching Amazon catalog..."
-                scope.launch {
-                  try {
-                    amazonProducts = searchAmazon(query, onWait = { amazonSearchMessage = it })
-                    amazonSearchMessage = if (amazonProducts.isEmpty())
-                      "No Amazon products found."
-                      else "${amazonProducts.size} Amazon products found."
-                  } catch (e: CancellationException) {
-                    throw e
-                  } catch (e: Exception) {
-                    amazonSearchMessage = "Amazon search failed: ${e.message}"
-                  } finally {
-                    amazonSearching = false
-                  }
-                }
-              }
-            },
-            enabled = !amazonSearching && !scanning && !amazonPriceLoading,
-            modifier = Modifier.fillMaxWidth()
-          ) {
-            Text(if (amazonSearching) "Searching..." else "Search Amazon")
-          }
-          if (amazonSearchMessage.isNotBlank()) Text(amazonSearchMessage)
-          amazonProducts.forEach { product ->
-            key(product.asin) {
-              Card {
-                Row(Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                  if (product.imageUrl.isNotBlank()) {
-                    AsyncImage(model = product.imageUrl, contentDescription = product.title,
-                      modifier = Modifier.size(75.dp))
-                  }
-                  Column(Modifier.weight(1f).padding(start = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(product.title, style = MaterialTheme.typography.titleSmall)
-                    Text("ASIN: ${product.asin}")
-                    AmazonRankLines(product)
-                    ProductLink("Open Amazon product", product.url)
+                  if (scanning && networkPaused && !stopRequested) {
                     OutlinedButton(onClick = {
-                      dealName = product.title
-                      amazonUrl = product.url
-                      selectedAmazonAsin = product.asin
-                      amazonPrice = ""
-                      amazonPriceResult = null
-                      amazonPriceMessage = "Product selected. Tap Get Amazon Prices."
-                      amazonSearchMessage = "Amazon product selected."
-                    }, enabled = !amazonPriceLoading) {
-                      Text("Use This Amazon Product")
+                      ScanRuntime.resume()
+                    }, modifier = Modifier.fillMaxWidth()) {
+                      Text("Resume scan")
                     }
                   }
-                }
-              }
-            }
-          }
 
-          // -----------------------------------------------------
-          // PROFIT CALCULATOR
-          // -----------------------------------------------------
-          HorizontalDivider()
-          Text("PROFIT CALCULATOR", style = MaterialTheme.typography.titleLarge)
-          OutlinedTextField(dealName, { dealName = it },
-            label = { Text("Product name") }, modifier = Modifier.fillMaxWidth())
-          Text("Product category")
-          CategoryPicker(dealCategory, { dealCategory = it })
-          MoneyInput("eBay buying price (\$)", ebayPrice) { ebayPrice = it }
-          MoneyInput("Amazon selling price (\$)", amazonPrice) { amazonPrice = it }
+                  if (scanning && !networkPaused) {
+                    if (candidateCount > 0 && !pricingStage) {
+                      LinearProgressIndicator(
+                        progress = (scannedCount.toFloat() / candidateCount.toFloat()).coerceIn(0f, 1f),
+                        modifier = Modifier.fillMaxWidth()
+                      )
+                    } else {
+                      LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    }
+                  }
+                  if (searchMessage.isNotBlank()) {
+                    if (scanning || !searchMessage.startsWith("Scan ")) Text(searchMessage, style = MaterialTheme.typography.bodySmall)
+                    else {
+                      val statusTitle = when {
+                        searchMessage.startsWith("Scan finished") -> "Scan finished · ${scannerResults.size} matches"
+                        searchMessage.startsWith("Scan stopped") -> "Scan stopped · ${scannerResults.size} matches"
+                        else -> "Scan ended · tap for details"
+                      }
+                      CompactHeader(statusTitle, scanSummaryExpanded, { scanSummaryExpanded = !scanSummaryExpanded })
+                      if (scanSummaryExpanded || (!searchMessage.startsWith("Scan finished") && !searchMessage.startsWith("Scan stopped")))
+                        Text(searchMessage, style = MaterialTheme.typography.bodySmall)
+                    }
+                  }
 
-          if (selectedAmazonAsin.isNotBlank()) {
-            Text("Selected Amazon ASIN: $selectedAmazonAsin")
-            Button(
-              onClick = {
-                val requestedAsin = selectedAmazonAsin
-                amazonPriceLoading = true
-                amazonPriceMessage = "Checking Amazon New offers..."
-                scope.launch {
-                  try {
-                    val result = fetchAmazonPrice(requestedAsin) { amazonPriceMessage = it }
-                    if (selectedAmazonAsin == requestedAsin) {
-                      amazonPriceResult = result
-                      val lowest = result.lowestOffer
-                        ?: throw IllegalStateException("No lowest offer returned.")
-                      amazonPrice = "%.2f".format(Locale.US, lowest.totalPrice)
-                      amazonPriceMessage = "Amazon pricing loaded. Select an offer below."
-                    }
-                  } catch (e: CancellationException) {
-                    throw e
-                  } catch (e: Exception) {
-                    if (selectedAmazonAsin == requestedAsin) {
-                      amazonPriceMessage = "Amazon price lookup failed: ${e.message}"
-                    }
-                  } finally {
-                    amazonPriceLoading = false
-                  }
-                }
-              },
-              enabled = !amazonPriceLoading && !scanning && !amazonSearching,
-              modifier = Modifier.fillMaxWidth()
-            ) {
-              Text(if (amazonPriceLoading) "Getting Amazon Prices..." else "Get Amazon Prices")
-            }
-            if (amazonPriceMessage.isNotBlank()) Text(amazonPriceMessage)
-            amazonPriceResult?.let { result ->
-              Card {
-                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                  Text("AMAZON OFFER OPTIONS", style = MaterialTheme.typography.titleMedium)
-                  val lowest = result.lowestOffer
-                  if (lowest != null) {
-                    Text("Lowest New Offer — ${lowest.fulfillment}",
-                      style = MaterialTheme.typography.titleSmall)
-                    Text("Item: ${money(lowest.listingPrice)}")
-                    Text("Shipping: ${money(lowest.shipping)}")
-                    Text("Total: ${money(lowest.totalPrice)}")
-                    Button(onClick = {
-                      amazonPrice = "%.2f".format(Locale.US, lowest.totalPrice)
-                      amazonPriceMessage = "Calculator set to Lowest New Offer (${lowest.fulfillment})."
-                    }, modifier = Modifier.fillMaxWidth()) { Text("Use Lowest New Offer") }
-                  }
-                  val fba = result.nextLowestFba
-                  if (fba != null) {
+                  if (scannerResults.isNotEmpty()) {
                     HorizontalDivider()
-                    Text("Next Lowest FBA Offer", style = MaterialTheme.typography.titleSmall)
-                    Text("Item: ${money(fba.listingPrice)}")
-                    Text("Shipping: ${money(fba.shipping)}")
-                    Text("Total: ${money(fba.totalPrice)}")
-                    Button(onClick = {
-                      amazonPrice = "%.2f".format(Locale.US, fba.totalPrice)
-                      amazonPriceMessage = "Calculator set to Next Lowest FBA Offer."
-                    }, modifier = Modifier.fillMaxWidth()) { Text("Use Next Lowest FBA Offer") }
-                  } else if (lowest?.fulfillment == "FBA") {
-                    Text("The lowest New offer is already FBA. No additional FBA offer is needed.")
+                    Row(verticalAlignment = Alignment.CenterVertically,
+                      horizontalArrangement = Arrangement.SpaceBetween,
+                      modifier = Modifier.fillMaxWidth()) {
+                      Text("SEARCH RESULTS (${visibleScannerResults.size})",
+                        style = MaterialTheme.typography.titleLarge,
+                        modifier = Modifier.weight(1f))
+                      Box {
+                        TextButton(onClick = { sortMenuExpanded = true }) { Text("Sort ▼") }
+                        DropdownMenu(sortMenuExpanded, { sortMenuExpanded = false }) {
+                          ScannerSort.values().forEach { option ->
+                            DropdownMenuItem(text = {
+                              Text(when (option) {
+                                ScannerSort.PROFIT -> "Profit"
+                                ScannerSort.RANK -> "Main Amazon Rank"
+                                ScannerSort.NAME -> "Name"
+                                ScannerSort.BUYING_PRICE -> "Buying Price"
+                                ScannerSort.MARGIN -> "Profit Margin"
+                                ScannerSort.ROI -> "ROI"
+                                ScannerSort.MATCH_PRIORITY -> "Match Priority"
+                              })
+                            }, onClick = {
+                              if (scannerSort == option) {
+                                scannerSortDescending = !scannerSortDescending
+                              } else {
+                                scannerSort = option
+                                scannerSortDescending = option != ScannerSort.NAME &&
+                                  option != ScannerSort.RANK
+                              }
+                              sortMenuExpanded = false
+                            })
+                          }
+                          HorizontalDivider()
+                          DropdownMenuItem(text = {
+                            Text(if (scannerSortDescending) "Current direction: High to low"
+                              else "Current direction: Low to high")
+                          }, onClick = {
+                            scannerSortDescending = !scannerSortDescending
+                            sortMenuExpanded = false
+                          })
+                        }
+                      }
+                    }
+
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                      Text("${visibleScannerResults.size}/${scannerResults.size} matches · showing ${minOf(resultDisplayLimit, visibleScannerResults.size)}",
+                        style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                      HelpTip("Result sorting", "Sorting and filtering do not rerun the scan. Quantity-adjusted profit sorts by profit per sellable pack. Rank sorts by primary Amazon category rank, with missing ranks last. Ranks in different categories are not directly comparable.")
+                    }
+
+                    visibleScannerResults.take(resultDisplayLimit).forEach { result ->
+                      val resultKey = listingKey(result.ebay) + "|" + result.amazon.asin
+                      key(resultKey) {
+                        ScannerResultCard(
+                          result = result,
+                          expanded = expandedResults[resultKey] == true,
+                          onExpand = { expandedResults[resultKey] = expandedResults[resultKey] != true },
+                          onUse = {
+                            calculatorExpanded = true
+                            val plan = result.quantityPlan
+                            dealName = result.amazon.title + (plan?.let { " — per ${it.amazonUnits}-pack (allocated cost)" } ?: "")
+                            val costShare = plan?.let { it.amazonUnits.toDouble() / it.ebayUnits } ?: 1.0
+                            ebayPrice = (result.ebay.price * costShare).toString()
+                            amazonPrice = (result.sellingPrice / result.sales).toString()
+                            shipping = ((result.ebay.shipping ?: 0.0) * costShare).toString()
+                            feePercent = result.feePercent.toString()
+                            otherCosts = (result.otherCosts / result.sales).toString()
+                            ebayUrl = result.ebay.url
+                            amazonUrl = result.amazon.url
+                            selectedAmazonAsin = result.amazon.asin
+                            amazonPriceResult = result.pricing
+                            dealCategory = result.category
+                            if (plan != null) {
+                              notes = "Quantity-adjusted estimate per Amazon pack: one eBay lot of ${plan.ebayUnits} units " +
+                                "costs ${money(result.buyingTotal)} including shipping, " +
+                                "${plan.amazonUnits} units per Amazon pack, ${plan.sellablePacks} complete packs, " +
+                                "${plan.leftovers} leftover units retain ${money(result.leftoverInventoryCost)} of the cost. " +
+                                "Cash surplus after full lot cost: ${money(result.cashSurplus)}. No additional lot assumed. " +
+                                "Verify retail packaging."
+                              amazonPriceMessage = "Hypothetical per-pack selling price and allocated costs copied to calculator."
+                            } else {
+                              if (notes.startsWith("Quantity-adjusted estimate")) notes = ""
+                              amazonPriceMessage = "Scanner offer price copied to calculator."
+                            }
+                            saveMessage = if (plan != null) "Quantity-adjusted per-pack estimate copied. Verify the " +
+                              "unit, count, packaging and applicable costs before relying on it."
+                              else "Selected ${result.matchConfidence.label.lowercase(Locale.US)} priority result. Verify the exact product before relying on the estimate."
+                          }
+                        )
+                      }
+                    }
+                    if (visibleScannerResults.size > resultDisplayLimit) {
+                      OutlinedButton(onClick = { resultDisplayLimit += RESULT_DISPLAY_STEP },
+                        modifier = Modifier.fillMaxWidth()) {
+                        Text("Show more (+${minOf(RESULT_DISPLAY_STEP, visibleScannerResults.size - resultDisplayLimit)})")
+                      }
+                    }
+                    if (visibleScannerResults.isEmpty()) {
+                      Text("Matches were found, but none meet all active filters.")
+                    }
                   }
-                  result.featuredPrice?.let { Text("Featured offer reference: ${money(it)}") }
-                  Text("Offers returned: ${result.offerCount}")
-                  Text("Amazon offer prices can change and may vary by customer, location, and availability.")
-                }
-              }
-            }
-          } else {
-            Text("Select an Amazon catalog product to enable live pricing.")
-          }
 
-          MoneyInput("Shipping cost (\$)", shipping) { shipping = it }
-          MoneyInput("Amazon fee (%)", feePercent) { feePercent = it }
-          MoneyInput("Other costs (\$)", otherCosts) { otherCosts = it }
-          OutlinedTextField(ebayUrl, { ebayUrl = it },
-            label = { Text("eBay listing URL (optional)") }, modifier = Modifier.fillMaxWidth())
-          OutlinedTextField(amazonUrl, { amazonUrl = it },
-            label = { Text("Amazon product URL (optional)") }, modifier = Modifier.fillMaxWidth())
-          OutlinedTextField(notes, { notes = it },
-            label = { Text("Deal notes (optional)") }, modifier = Modifier.fillMaxWidth())
-          Text("Inventory status")
-          StatusPicker(dealStatus, { dealStatus = it })
-
-          if (calculatorValid) {
-            Card {
-              Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                Text("Estimated profit: ${money(calculatorDeal.profit)}")
-                Text("Profit margin: ${percent(calculatorDeal.margin)}")
-                Text("ROI: ${percent(calculatorDeal.roi)}")
-                Text("Opportunity score: ${calculatorDeal.score}/100")
-                MoneyInput("Desired profit target (\$)", targetProfit) { targetProfit = it }
-                if (currentTarget != null) {
-                  Text("Maximum eBay buying price: " +
-                    money(calculatorDeal.maximumBuyingPrice(currentTarget)))
-                }
-                Text("Scores are estimates and do not guarantee a sale or profit.")
-              }
-            }
-          }
-          Button(onClick = {
-            if (dealName.isBlank() || !calculatorValid) {
-              saveMessage = "Enter a product name, valid nonnegative prices and costs, and a fee of 0–100%."
-            } else if (isDuplicate(calculatorDeal)) {
-              saveMessage = "This deal already exists. Duplicate not added."
-            } else {
-              persist(savedDeals + calculatorDeal)
-              saveMessage = "Deal saved."
-            }
-          }, modifier = Modifier.fillMaxWidth()) { Text("Save Deal") }
-          if (saveMessage.isNotBlank()) Text(saveMessage)
-
-          // -----------------------------------------------------
-          // BULK DEAL ENTRY
-          // -----------------------------------------------------
-          HorizontalDivider()
-          CompactHeader("Bulk Deal Entry", bulkExpanded, { bulkExpanded = !bulkExpanded })
-          if (bulkExpanded) {
-          Text("One deal per line:\nName | Category | eBay price | Amazon price | Shipping | Fee % | Other costs")
-          OutlinedTextField(bulkText, { bulkText = it },
-            label = { Text("Paste multiple deals here") },
-            modifier = Modifier.fillMaxWidth(), minLines = 4)
-          Button(onClick = {
-            var added = 0
-            var skipped = 0
-            val newDeals = savedDeals.toMutableList()
-            bulkText.lines().filter { it.isNotBlank() }.forEach { line ->
-              val parts = line.split("|").map { it.trim() }
-              if (parts.size >= 7) {
-                val category = productCategories.firstOrNull { it.equals(parts[1], true) } ?: "Other"
-                val buy = nonnegative(parts[2])
-                val sale = nonnegative(parts[3])
-                val ship = nonnegative(parts[4].ifBlank { "0" })
-                val fee = validFee(parts[5].ifBlank { "15" })
-                val extra = nonnegative(parts[6].ifBlank { "0" })
-                if (parts[0].isNotBlank() && buy != null && sale != null &&
-                  ship != null && fee != null && extra != null) {
-                  val candidate = Deal(parts[0], buy, sale, ship, fee, extra, category)
-                  val duplicate = newDeals.any {
-                    it.name.trim().equals(candidate.name.trim(), true) &&
-                      it.ebayPrice == candidate.ebayPrice &&
-                      it.amazonPrice == candidate.amazonPrice
+                  // -----------------------------------------------------
+                  // AMAZON CATALOG SEARCH
+                  // -----------------------------------------------------
+                  HorizontalDivider()
+                  CompactHeader("Amazon Product Search", amazonSearchExpanded,
+                    { amazonSearchExpanded = !amazonSearchExpanded },
+                    if (amazonSearching) "Searching…" else if (amazonProducts.isNotEmpty()) "${amazonProducts.size} results" else "")
+                  if (amazonSearchExpanded) {
+                  Text("Search Amazon's catalog manually.")
+                  OutlinedTextField(amazonSearchQuery, { amazonSearchQuery = it },
+                    label = { Text("Amazon product name or keyword") },
+                    modifier = Modifier.fillMaxWidth(), singleLine = true)
+                  Button(
+                    onClick = {
+                      val query = amazonSearchQuery.trim()
+                      if (query.isBlank()) {
+                        amazonSearchMessage = "Enter a product name or keyword."
+                      } else {
+                        amazonSearching = true
+                        amazonProducts = emptyList()
+                        amazonSearchMessage = "Searching Amazon catalog..."
+                        scope.launch {
+                          try {
+                            amazonProducts = searchAmazon(query, onWait = { amazonSearchMessage = it })
+                            amazonSearchMessage = if (amazonProducts.isEmpty())
+                              "No Amazon products found."
+                              else "${amazonProducts.size} Amazon products found."
+                          } catch (e: CancellationException) {
+                            throw e
+                          } catch (e: Exception) {
+                            amazonSearchMessage = "Amazon search failed: ${e.message}"
+                          } finally {
+                            amazonSearching = false
+                          }
+                        }
+                      }
+                    },
+                    enabled = !amazonSearching && !scanning && !amazonPriceLoading,
+                    modifier = Modifier.fillMaxWidth()
+                  ) {
+                    Text(if (amazonSearching) "Searching..." else "Search Amazon")
                   }
-                  if (!duplicate) {
-                    newDeals.add(candidate)
-                    added++
-                  } else skipped++
-                } else skipped++
-              } else skipped++
-            }
-            persist(newDeals)
-            bulkMessage = "$added deals added. $skipped lines skipped."
-            bulkText = ""
-          }, modifier = Modifier.fillMaxWidth()) { Text("Add Bulk Deals") }
-          if (bulkMessage.isNotBlank()) Text(bulkMessage)
-          }
-
-          // -----------------------------------------------------
-          // DASHBOARD AND CSV EXPORT
-          // -----------------------------------------------------
-          HorizontalDivider()
-          CompactHeader("Dashboard", dashboardExpanded, { dashboardExpanded = !dashboardExpanded }, "${savedDeals.size} deals")
-          if (dashboardExpanded) {
-          val totalProfit = savedDeals.sumOf { it.profit }
-          val averageProfit = if (savedDeals.isNotEmpty()) totalProfit / savedDeals.size else 0.0
-          val bestDeal = savedDeals.maxByOrNull { it.profit }
-          Card {
-            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-              Text("Saved deals: ${savedDeals.size}")
-              Text("Average estimated profit: ${money(averageProfit)}")
-              Text("Potential total profit: ${money(totalProfit)}")
-              Text("Best deal: ${bestDeal?.name ?: "None"}")
-              if (bestDeal != null) Text("Best deal profit: ${money(bestDeal.profit)}")
-              Text("Potential profit is an estimate, not money already earned.")
-              HorizontalDivider()
-              Text("Inventory by status", style = MaterialTheme.typography.titleMedium)
-              inventoryStatuses.forEach { status ->
-                Text("$status: ${savedDeals.count { it.status == status }}")
-              }
-            }
-          }
-          Button(onClick = {
-            val header = listOf("Name", "Category", "eBay Price", "Amazon Price",
-              "Shipping", "Fee Percent", "Other Costs", "Profit", "Margin", "ROI",
-              "Score", "Status", "eBay URL", "Amazon URL", "Notes")
-              .joinToString(",") { csvCell(it) }
-            val rows = savedDeals.joinToString("\n") { d ->
-              listOf(d.name, d.category, d.ebayPrice.toString(), d.amazonPrice.toString(),
-                d.shipping.toString(), d.feePercent.toString(), d.otherCosts.toString(),
-                "%.2f".format(Locale.US, d.profit), "%.2f".format(Locale.US, d.margin),
-                "%.2f".format(Locale.US, d.roi), d.score.toString(), d.status,
-                d.ebayUrl, d.amazonUrl, d.notes).joinToString(",") { csvCell(it) }
-            }
-            csvContent = header + "\n" + rows
-            csvLauncher.launch("FlipFinder_Deals.csv")
-          }, modifier = Modifier.fillMaxWidth()) { Text("Export Deals to CSV Spreadsheet") }
-          if (exportMessage.isNotBlank()) Text(exportMessage)
-          }
-
-          // -----------------------------------------------------
-          // SAVED DEALS
-          // -----------------------------------------------------
-          HorizontalDivider()
-          CompactHeader("Saved Deals", savedExpanded, { savedExpanded = !savedExpanded }, "${savedDeals.size} deals")
-          if (savedExpanded) {
-          MoneyInput("Minimum profit filter (\$)", filterMinimumProfit) { filterMinimumProfit = it }
-          MoneyInput("Minimum ROI filter (%)", filterMinimumROI) { filterMinimumROI = it }
-          Text("Category filter")
-          CategoryPicker(filterCategory, { filterCategory = it }, listOf("All Categories") + productCategories)
-          Button(onClick = { sortDescending = !sortDescending },
-            modifier = Modifier.fillMaxWidth()) {
-            Text(if (sortDescending) "Sort: Highest Profit First" else "Sort: Lowest Profit First")
-          }
-          Text("Showing ${filteredDeals.size} of ${savedDeals.size} deals")
-          filteredDeals.forEach { deal ->
-            Card {
-              Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                Text(deal.name, style = MaterialTheme.typography.titleMedium)
-                Text("Category: ${deal.category}")
-                Text("Status: ${deal.status}")
-                Text("Estimated profit: ${money(deal.profit)}")
-                Text("Margin: ${percent(deal.margin)}")
-                Text("ROI: ${percent(deal.roi)}")
-                Text("Opportunity score: ${deal.score}/100")
-                val meetsTargets = deal.profit >= (finiteNumber(minimumScannerProfit) ?: 10.0) &&
-                  deal.roi >= (finiteNumber(filterMinimumROI) ?: 0.0)
-                Text(if (meetsTargets) "Meets your scanner profit and ROI targets"
-                  else "Below your scanner profit or ROI target")
-                ProductLink("Open eBay listing", deal.ebayUrl)
-                ProductLink("Open Amazon product", deal.amazonUrl)
-                if (deal.notes.isNotBlank()) Text("Notes: ${deal.notes}")
-                Text("Update inventory status")
-                StatusPicker(deal.status) { newStatus ->
-                  val index = savedDeals.indexOf(deal)
-                  if (index >= 0) {
-                    val updated = savedDeals.toMutableList()
-                    updated[index] = deal.copy(status = newStatus)
-                    persist(updated)
+                  if (amazonSearchMessage.isNotBlank()) Text(amazonSearchMessage)
+                  amazonProducts.forEach { product ->
+                    key(product.asin) {
+                      Card {
+                        Row(Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                          if (product.imageUrl.isNotBlank()) {
+                            AsyncImage(model = product.imageUrl, contentDescription = product.title,
+                              modifier = Modifier.size(75.dp))
+                          }
+                          Column(Modifier.weight(1f).padding(start = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(product.title, style = MaterialTheme.typography.titleSmall)
+                            Text("ASIN: ${product.asin}")
+                            AmazonRankLines(product)
+                            ProductLink("Open Amazon product", product.url)
+                            OutlinedButton(onClick = {
+                              calculatorExpanded = true
+                              dealName = product.title
+                              amazonUrl = product.url
+                              selectedAmazonAsin = product.asin
+                              amazonPrice = ""
+                              amazonPriceResult = null
+                              amazonPriceMessage = "Product selected. Tap Get Amazon Prices."
+                              amazonSearchMessage = "Amazon product selected."
+                            }, enabled = !amazonPriceLoading) {
+                              Text("Use This Amazon Product")
+                            }
+                          }
+                        }
+                      }
+                    }
                   }
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                  }
+
+                  // -----------------------------------------------------
+                  // PROFIT CALCULATOR
+                  // -----------------------------------------------------
+                  HorizontalDivider()
+                  CompactHeader("Profit Calculator", calculatorExpanded,
+                    { calculatorExpanded = !calculatorExpanded }, if (amazonPriceLoading) "Loading price…" else "")
+                  if (calculatorExpanded) {
+                  OutlinedTextField(dealName, { dealName = it },
+                    label = { Text("Product name") }, modifier = Modifier.fillMaxWidth())
+                  Text("Product category")
+                  CategoryPicker(dealCategory, { dealCategory = it })
+                  MoneyInput("eBay buying price (\$)", ebayPrice) { ebayPrice = it }
+                  MoneyInput("Amazon selling price (\$)", amazonPrice) { amazonPrice = it }
+
+                  if (selectedAmazonAsin.isNotBlank()) {
+                    Text("Selected Amazon ASIN: $selectedAmazonAsin")
+                    Button(
+                      onClick = {
+                        val requestedAsin = selectedAmazonAsin
+                        amazonPriceLoading = true
+                        amazonPriceMessage = "Checking Amazon New offers..."
+                        scope.launch {
+                          try {
+                            val result = fetchAmazonPrice(requestedAsin) { amazonPriceMessage = it }
+                            if (selectedAmazonAsin == requestedAsin) {
+                              amazonPriceResult = result
+                              val lowest = result.lowestOffer
+                                ?: throw IllegalStateException("No lowest offer returned.")
+                              amazonPrice = "%.2f".format(Locale.US, lowest.totalPrice)
+                              amazonPriceMessage = "Amazon pricing loaded. Select an offer below."
+                            }
+                          } catch (e: CancellationException) {
+                            throw e
+                          } catch (e: Exception) {
+                            if (selectedAmazonAsin == requestedAsin) {
+                              amazonPriceMessage = "Amazon price lookup failed: ${e.message}"
+                            }
+                          } finally {
+                            amazonPriceLoading = false
+                          }
+                        }
+                      },
+                      enabled = !amazonPriceLoading && !scanning && !amazonSearching,
+                      modifier = Modifier.fillMaxWidth()
+                    ) {
+                      Text(if (amazonPriceLoading) "Getting Amazon Prices..." else "Get Amazon Prices")
+                    }
+                    if (amazonPriceMessage.isNotBlank()) Text(amazonPriceMessage)
+                    amazonPriceResult?.let { result ->
+                      Card {
+                        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                          Text("AMAZON OFFER OPTIONS", style = MaterialTheme.typography.titleMedium)
+                          val lowest = result.lowestOffer
+                          if (lowest != null) {
+                            Text("Lowest New Offer — ${lowest.fulfillment}",
+                              style = MaterialTheme.typography.titleSmall)
+                            Text("Item: ${money(lowest.listingPrice)}")
+                            Text("Shipping: ${money(lowest.shipping)}")
+                            Text("Total: ${money(lowest.totalPrice)}")
+                            Button(onClick = {
+                              amazonPrice = "%.2f".format(Locale.US, lowest.totalPrice)
+                              amazonPriceMessage = "Calculator set to Lowest New Offer (${lowest.fulfillment})."
+                            }, modifier = Modifier.fillMaxWidth()) { Text("Use Lowest New Offer") }
+                          }
+                          val fba = result.nextLowestFba
+                          if (fba != null) {
+                            HorizontalDivider()
+                            Text("Next Lowest FBA Offer", style = MaterialTheme.typography.titleSmall)
+                            Text("Item: ${money(fba.listingPrice)}")
+                            Text("Shipping: ${money(fba.shipping)}")
+                            Text("Total: ${money(fba.totalPrice)}")
+                            Button(onClick = {
+                              amazonPrice = "%.2f".format(Locale.US, fba.totalPrice)
+                              amazonPriceMessage = "Calculator set to Next Lowest FBA Offer."
+                            }, modifier = Modifier.fillMaxWidth()) { Text("Use Next Lowest FBA Offer") }
+                          } else if (lowest?.fulfillment == "FBA") {
+                            Text("The lowest New offer is already FBA. No additional FBA offer is needed.")
+                          }
+                          result.featuredPrice?.let { Text("Featured offer reference: ${money(it)}") }
+                          Text("Offers returned: ${result.offerCount}")
+                          Text("Amazon offer prices can change and may vary by customer, location, and availability.")
+                        }
+                      }
+                    }
+                  } else {
+                    Text("Select an Amazon catalog product to enable live pricing.")
+                  }
+
+                  MoneyInput("Shipping cost (\$)", shipping) { shipping = it }
+                  MoneyInput("Amazon fee (%)", feePercent) { feePercent = it }
+                  MoneyInput("Other costs (\$)", otherCosts) { otherCosts = it }
+                  OutlinedTextField(ebayUrl, { ebayUrl = it },
+                    label = { Text("eBay listing URL (optional)") }, modifier = Modifier.fillMaxWidth())
+                  OutlinedTextField(amazonUrl, { amazonUrl = it },
+                    label = { Text("Amazon product URL (optional)") }, modifier = Modifier.fillMaxWidth())
+                  OutlinedTextField(notes, { notes = it },
+                    label = { Text("Deal notes (optional)") }, modifier = Modifier.fillMaxWidth())
+                  Text("Inventory status")
+                  StatusPicker(dealStatus, { dealStatus = it })
+
+                  if (calculatorValid) {
+                    Card {
+                      Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                        Text("Estimated profit: ${money(calculatorDeal.profit)}")
+                        Text("Profit margin: ${percent(calculatorDeal.margin)}")
+                        Text("ROI: ${percent(calculatorDeal.roi)}")
+                        Text("Opportunity score: ${calculatorDeal.score}/100")
+                        MoneyInput("Desired profit target (\$)", targetProfit) { targetProfit = it }
+                        if (currentTarget != null) {
+                          Text("Maximum eBay buying price: " +
+                            money(calculatorDeal.maximumBuyingPrice(currentTarget)))
+                        }
+                        Text("Scores are estimates and do not guarantee a sale or profit.")
+                      }
+                    }
+                  }
                   Button(onClick = {
-                    editingDeal = deal
-                    editName = deal.name
-                    editCategory = deal.category
-                    editEbay = deal.ebayPrice.toString()
-                    editAmazon = deal.amazonPrice.toString()
-                    editShipping = deal.shipping.toString()
-                    editFee = deal.feePercent.toString()
-                    editOther = deal.otherCosts.toString()
-                    editEbayUrl = deal.ebayUrl
-                    editAmazonUrl = deal.amazonUrl
-                    editNotes = deal.notes
-                    editStatus = deal.status
-                    editMessage = ""
-                  }) { Text("Edit") }
-                  OutlinedButton(onClick = { deleteDeal = deal }) { Text("Delete") }
-                }
-              }
-            }
-          }
-          if (savedDeals.isEmpty()) {
-            Text("No saved deals yet. Use the calculator to add your first deal.")
-          }
-          }
-        }
-        } // SelectionContainer
+                    if (dealName.isBlank() || !calculatorValid) {
+                      saveMessage = "Enter a product name, valid nonnegative prices and costs, and a fee of 0–100%."
+                    } else if (isDuplicate(calculatorDeal)) {
+                      saveMessage = "This deal already exists. Duplicate not added."
+                    } else {
+                      persist(savedDeals + calculatorDeal)
+                      saveMessage = "Deal saved."
+                    }
+                  }, modifier = Modifier.fillMaxWidth()) { Text("Save Deal") }
+                  if (saveMessage.isNotBlank()) Text(saveMessage)
+                  }
+
+                  // -----------------------------------------------------
+                  // BULK DEAL ENTRY
+                  // -----------------------------------------------------
+                  HorizontalDivider()
+                  CompactHeader("Bulk Deal Entry", bulkExpanded, { bulkExpanded = !bulkExpanded })
+                  if (bulkExpanded) {
+                  Text("One deal per line:\nName | Category | eBay price | Amazon price | Shipping | Fee % | Other costs")
+                  OutlinedTextField(bulkText, { bulkText = it },
+                    label = { Text("Paste multiple deals here") },
+                    modifier = Modifier.fillMaxWidth(), minLines = 4)
+                  Button(onClick = {
+                    var added = 0
+                    var skipped = 0
+                    val newDeals = savedDeals.toMutableList()
+                    bulkText.lines().filter { it.isNotBlank() }.forEach { line ->
+                      val parts = line.split("|").map { it.trim() }
+                      if (parts.size >= 7) {
+                        val category = productCategories.firstOrNull { it.equals(parts[1], true) } ?: "Other"
+                        val buy = nonnegative(parts[2])
+                        val sale = nonnegative(parts[3])
+                        val ship = nonnegative(parts[4].ifBlank { "0" })
+                        val fee = validFee(parts[5].ifBlank { "15" })
+                        val extra = nonnegative(parts[6].ifBlank { "0" })
+                        if (parts[0].isNotBlank() && buy != null && sale != null &&
+                          ship != null && fee != null && extra != null) {
+                          val candidate = Deal(parts[0], buy, sale, ship, fee, extra, category)
+                          val duplicate = newDeals.any {
+                            it.name.trim().equals(candidate.name.trim(), true) &&
+                              it.ebayPrice == candidate.ebayPrice &&
+                              it.amazonPrice == candidate.amazonPrice
+                          }
+                          if (!duplicate) {
+                            newDeals.add(candidate)
+                            added++
+                          } else skipped++
+                        } else skipped++
+                      } else skipped++
+                    }
+                    persist(newDeals)
+                    bulkMessage = "$added deals added. $skipped lines skipped."
+                    bulkText = ""
+                  }, modifier = Modifier.fillMaxWidth()) { Text("Add Bulk Deals") }
+                  if (bulkMessage.isNotBlank()) Text(bulkMessage)
+                  }
+
+                  // -----------------------------------------------------
+                  // DASHBOARD AND CSV EXPORT
+                  // -----------------------------------------------------
+                  HorizontalDivider()
+                  CompactHeader("Dashboard", dashboardExpanded, { dashboardExpanded = !dashboardExpanded }, "${savedDeals.size} deals")
+                  if (dashboardExpanded) {
+                  val totalProfit = savedDeals.sumOf { it.profit }
+                  val averageProfit = if (savedDeals.isNotEmpty()) totalProfit / savedDeals.size else 0.0
+                  val bestDeal = savedDeals.maxByOrNull { it.profit }
+                  Card {
+                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                      Text("Saved deals: ${savedDeals.size}")
+                      Text("Average estimated profit: ${money(averageProfit)}")
+                      Text("Potential total profit: ${money(totalProfit)}")
+                      Text("Best deal: ${bestDeal?.name ?: "None"}")
+                      if (bestDeal != null) Text("Best deal profit: ${money(bestDeal.profit)}")
+                      Text("Potential profit is an estimate, not money already earned.")
+                      HorizontalDivider()
+                      Text("Inventory by status", style = MaterialTheme.typography.titleMedium)
+                      inventoryStatuses.forEach { status ->
+                        Text("$status: ${savedDeals.count { it.status == status }}")
+                      }
+                    }
+                  }
+                  Button(onClick = {
+                    val header = listOf("Name", "Category", "eBay Price", "Amazon Price",
+                      "Shipping", "Fee Percent", "Other Costs", "Profit", "Margin", "ROI",
+                      "Score", "Status", "eBay URL", "Amazon URL", "Notes")
+                      .joinToString(",") { csvCell(it) }
+                    val rows = savedDeals.joinToString("\n") { d ->
+                      listOf(d.name, d.category, d.ebayPrice.toString(), d.amazonPrice.toString(),
+                        d.shipping.toString(), d.feePercent.toString(), d.otherCosts.toString(),
+                        "%.2f".format(Locale.US, d.profit), "%.2f".format(Locale.US, d.margin),
+                        "%.2f".format(Locale.US, d.roi), d.score.toString(), d.status,
+                        d.ebayUrl, d.amazonUrl, d.notes).joinToString(",") { csvCell(it) }
+                    }
+                    csvContent = header + "\n" + rows
+                    csvLauncher.launch("FlipFinder_Deals.csv")
+                  }, modifier = Modifier.fillMaxWidth()) { Text("Export Deals to CSV Spreadsheet") }
+                  if (exportMessage.isNotBlank()) Text(exportMessage)
+                  }
+
+                  // -----------------------------------------------------
+                  // SAVED DEALS
+                  // -----------------------------------------------------
+                  HorizontalDivider()
+                  CompactHeader("Saved Deals", savedExpanded, { savedExpanded = !savedExpanded }, "${savedDeals.size} deals")
+                  if (savedExpanded) {
+                  MoneyInput("Minimum profit filter (\$)", filterMinimumProfit) { filterMinimumProfit = it }
+                  MoneyInput("Minimum ROI filter (%)", filterMinimumROI) { filterMinimumROI = it }
+                  Text("Category filter")
+                  CategoryPicker(filterCategory, { filterCategory = it }, listOf("All Categories") + productCategories)
+                  Button(onClick = { sortDescending = !sortDescending },
+                    modifier = Modifier.fillMaxWidth()) {
+                    Text(if (sortDescending) "Sort: Highest Profit First" else "Sort: Lowest Profit First")
+                  }
+                  Text("Showing ${filteredDeals.size} of ${savedDeals.size} deals")
+                  filteredDeals.forEach { deal ->
+                    Card {
+                      Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                        Text(deal.name, style = MaterialTheme.typography.titleMedium)
+                        Text("Category: ${deal.category}")
+                        Text("Status: ${deal.status}")
+                        Text("Estimated profit: ${money(deal.profit)}")
+                        Text("Margin: ${percent(deal.margin)}")
+                        Text("ROI: ${percent(deal.roi)}")
+                        Text("Opportunity score: ${deal.score}/100")
+                        val meetsTargets = deal.profit >= (finiteNumber(minimumScannerProfit) ?: 10.0) &&
+                          deal.roi >= (finiteNumber(filterMinimumROI) ?: 0.0)
+                        Text(if (meetsTargets) "Meets your scanner profit and ROI targets"
+                          else "Below your scanner profit or ROI target")
+                        ProductLink("Open eBay listing", deal.ebayUrl)
+                        ProductLink("Open Amazon product", deal.amazonUrl)
+                        if (deal.notes.isNotBlank()) Text("Notes: ${deal.notes}")
+                        Text("Update inventory status")
+                        StatusPicker(deal.status) { newStatus ->
+                          val index = savedDeals.indexOf(deal)
+                          if (index >= 0) {
+                            val updated = savedDeals.toMutableList()
+                            updated[index] = deal.copy(status = newStatus)
+                            persist(updated)
+                          }
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                          Button(onClick = {
+                            editingDeal = deal
+                            editName = deal.name
+                            editCategory = deal.category
+                            editEbay = deal.ebayPrice.toString()
+                            editAmazon = deal.amazonPrice.toString()
+                            editShipping = deal.shipping.toString()
+                            editFee = deal.feePercent.toString()
+                            editOther = deal.otherCosts.toString()
+                            editEbayUrl = deal.ebayUrl
+                            editAmazonUrl = deal.amazonUrl
+                            editNotes = deal.notes
+                            editStatus = deal.status
+                            editMessage = ""
+                          }) { Text("Edit") }
+                          OutlinedButton(onClick = { deleteDeal = deal }) { Text("Delete") }
+                        }
+                      }
+                    }
+                  }
+                  if (savedDeals.isEmpty()) {
+                    Text("No saved deals yet. Use the calculator to add your first deal.")
+                  }
+                  }
+                } // Scrollable content
+              } // SelectionContainer
+            } // Content surface
+          } // Fixed header + content
+        } // Full-screen surface
 
         // -----------------------------------------------------
         // EDIT DEAL DIALOG
