@@ -30,6 +30,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.IOException
+import java.net.ProtocolException
+import javax.net.ssl.SSLException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
@@ -423,6 +426,58 @@ private class WorkerRequestException(
 ) : IllegalStateException(message)
 
 private class ScanStoppedException : Exception("Scan stopped")
+
+// Recover only transient transport failures. HTTP responses (including quota,
+// validation and unavailable-offer errors) keep their existing handling.
+// Never retry a certificate/TLS or protocol error as if it were an outage.
+private fun retryableConnectionFailure(error: Exception): Boolean =
+  error is IOException && error !is SSLException && error !is ProtocolException
+
+private class ScanConnectionRecovery(
+  private val stop: () -> Boolean,
+  private val onStatus: (String) -> Unit,
+  private val onRetry: () -> Unit,
+  private val awaitResume: suspend (String) -> Unit
+) {
+  suspend fun <T> request(label: String, block: suspend () -> T): T {
+    var failures = 0
+    while (true) {
+      if (stop()) throw ScanStoppedException()
+      try {
+        return block()
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        if (!retryableConnectionFailure(e)) throw e
+        if (stop()) throw ScanStoppedException()
+        failures++
+        if (failures > 2) {
+          // After the original attempt and two automatic retries, wait for a
+          // user-directed resume. Keep the active coroutine, offsets and caches.
+          awaitResume("$label — connection unavailable after 2 retries. " +
+            "Check your connection, then tap Resume scan. Results and progress are retained while the app stays open.")
+          failures = 0
+        } else {
+          onRetry()
+          val waitMs = if (failures == 1) 2_000L else 5_000L
+          val deadline = SystemClock.elapsedRealtime() + waitMs
+          var lastSeconds = -1L
+          while (true) {
+            if (stop()) throw ScanStoppedException()
+            val remaining = deadline - SystemClock.elapsedRealtime()
+            if (remaining <= 0L) break
+            val seconds = (remaining + 999L) / 1000L
+            if (seconds != lastSeconds) {
+              onStatus("$label — connection interrupted. Retrying in ${seconds}s (retry $failures/2).")
+              lastSeconds = seconds
+            }
+            delay(minOf(remaining, 250L))
+          }
+        }
+      }
+    }
+  }
+}
 
 private fun workerError(path: String, code: Int, response: String): WorkerRequestException {
   val json = runCatching { JSONObject(response) }.getOrNull()
@@ -837,6 +892,16 @@ private fun modelValue(value: String): String {
     it.any { c -> c != '0' } } ?: ""
 }
 
+private fun primaryModelConflict(ebay: EbayListing, product: AmazonProduct): Boolean {
+  val a = modelValue(ebay.model)
+  val b = modelValue(product.model)
+  return a.isNotBlank() && b.isNotBlank() && a != b
+}
+
+private fun otherModelReferences(primary: String, models: List<String>): List<String> =
+  models.filter { modelValue(it).isNotBlank() && modelValue(it) != modelValue(primary) }
+    .distinctBy { modelValue(it) }
+
 private fun modelCodes(title: String): Set<String> =
   titleWords(title).filter { token ->
     token.length >= 4 && token.count { it.isDigit() } >= 2 &&
@@ -1037,6 +1102,7 @@ private fun findConfidentMatch(ebay: EbayListing, products: List<AmazonProduct>)
     val sameGtin = ebayIds.intersect(productIds).isNotEmpty()
     val exactBrand = ebayBrand.isNotBlank() && brand.isNotBlank() && ebayBrand == brand
     val explicitModel = ebayModels.intersect(models).isNotEmpty()
+    val primaryConflict = primaryModelConflict(ebay, product)
 
     if (ebayIds.isNotEmpty() && productIds.isNotEmpty() && !sameGtin)
       return@mapNotNull null
@@ -1064,6 +1130,12 @@ private fun findConfidentMatch(ebay: EbayListing, products: List<AmazonProduct>)
       (if (sameGtin) 3.0 else 0.0)
 
     val match = when {
+      // A shared secondary reference can establish a candidate, but must not
+      // hide disagreement between the explicitly displayed primary models.
+      primaryConflict && (sameGtin || (exactBrand && explicitModel && shared >= 2 && coverage >= 0.30)) ->
+        Match(product, "Primary model numbers differ; shared catalog evidence requires manual verification",
+          MatchConfidence.LOW, score)
+      primaryConflict -> null
       sameGtin -> Match(product, "Exact UPC/EAN/GTIN; no known conflicts",
         MatchConfidence.HIGH, score)
       exactBrand && explicitModel && shared >= 2 && coverage >= 0.30 ->
@@ -1093,7 +1165,7 @@ private fun findConfidentMatch(ebay: EbayListing, products: List<AmazonProduct>)
   if (second != null && best.confidence == second.confidence &&
     (best.confidence != MatchConfidence.LOW || best.score - second.score < 0.10)) {
     return best.copy(confidence = MatchConfidence.LOW,
-      reason = "Multiple similar Amazon products; verify exact ASIN")
+      reason = "${best.reason}; multiple similar Amazon products, verify exact ASIN")
   }
   return best
 }
@@ -1136,10 +1208,14 @@ private fun findQuantityMatches(ebay: EbayListing, products: List<AmazonProduct>
     val strongIdentity = exactBrand && (sameModel || sameBarcode) && shared >= 2 && coverage >= 0.50
     val titleIdentity = shared >= 3 && coverage >= 0.70 && similarity >= 0.55
     if (!strongIdentity && !titleIdentity) return@mapNotNull null
-    val explanation = if (strongIdentity) "Brand and model/barcode evidence match"
-      else "Similar quantity-neutral title and brand"
+    val primaryConflict = primaryModelConflict(ebay, p)
+    val explanation = when {
+      primaryConflict -> "Primary model numbers differ; shared catalog evidence requires manual verification"
+      strongIdentity -> "Brand and model/barcode evidence match"
+      else -> "Similar quantity-neutral title and brand"
+    }
     Match(p, "$explanation; verify identical units and retail packaging",
-      if (strongIdentity) MatchConfidence.MEDIUM else MatchConfidence.LOW,
+      if (strongIdentity && !primaryConflict) MatchConfidence.MEDIUM else MatchConfidence.LOW,
       similarity + coverage + (if (strongIdentity) 3.0 else 0.0), QuantityPlan(units, pack))
   }.sortedWith(compareByDescending<Match> { it.confidence.priority }.thenByDescending { it.score })
   // Price distinct ASINs even if they share a pack size. Prefer diversity first,
@@ -1153,7 +1229,7 @@ private fun findQuantityMatches(ebay: EbayListing, products: List<AmazonProduct>
       it.confidence == candidate.confidence &&
       kotlin.math.abs(it.score - candidate.score) < 0.10 }
     if (peers.isNotEmpty()) candidate.copy(confidence = MatchConfidence.LOW,
-      reason = "Several similar ASINs for this pack size; verify product and packaging")
+      reason = "${candidate.reason}; several similar ASINs for this pack size")
     else candidate
   }
 }
@@ -1183,6 +1259,7 @@ private suspend fun findScannerMatches(
   listing: EbayListing,
   includeQuantity: Boolean,
   cache: MutableMap<String, List<AmazonProduct>>,
+  recovery: ScanConnectionRecovery,
   stop: () -> Boolean,
   onStage: (String) -> Unit,
   onError: (String) -> Unit
@@ -1200,8 +1277,11 @@ private suspend fun findScannerMatches(
     if (!attempted.add(path)) return
     onStage(label)
     try {
-      val products = cache[path] ?: searchAmazonPath(path, stop) { onStage("$label — $it") }
-        .also { cache[path] = it }
+      // Wrap pacedAmazonGet from the outside so every network retry still
+      // respects the shared Amazon request allowance and throttle policy.
+      val products = cache[path] ?: recovery.request(label) {
+        searchAmazonPath(path, stop) { onStage("$label — $it") }
+      }.also { cache[path] = it }
       for (product in products) all[product.asin] = product
     } catch (e: ScanStoppedException) {
       throw e
@@ -1583,6 +1663,8 @@ fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Un
         Text("Condition: ${result.ebay.condition}")
         if (result.ebay.brand.isNotBlank()) Text("Brand: ${result.ebay.brand}")
         if (result.ebay.model.isNotBlank()) Text("Model / MPN: ${result.ebay.model}")
+        val ebayModelRefs = otherModelReferences(result.ebay.model, result.ebay.models)
+        if (ebayModelRefs.isNotEmpty()) Text("Other model references: ${ebayModelRefs.joinToString(", ")}")
         if (result.ebay.identifiers.isNotEmpty())
           Text("GTIN: ${result.ebay.identifiers.joinToString(", ")}")
         (result.ebay.quantityEvidence.count ?: result.ebay.packQuantity)?.let {
@@ -1605,6 +1687,12 @@ fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Un
         Text("ASIN: ${result.amazon.asin}")
         if (result.amazon.brand.isNotBlank()) Text("Brand: ${result.amazon.brand}")
         if (result.amazon.model.isNotBlank()) Text("Model: ${result.amazon.model}")
+        val amazonModelRefs = otherModelReferences(result.amazon.model, result.amazon.models)
+        if (amazonModelRefs.isNotEmpty()) Text("Other model references: ${amazonModelRefs.joinToString(", ")}")
+        if (primaryModelConflict(result.ebay, result.amazon)) {
+          Text("Model number mismatch — manual identity review required, even if a barcode or another reference matches.",
+            color = MaterialTheme.colorScheme.error)
+        }
         if (result.amazon.identifiers.isNotEmpty())
           Text("GTIN: ${result.amazon.identifiers.joinToString(", ")}")
         (result.amazon.quantityEvidence.count ?: result.amazon.packQuantity)?.let {
@@ -1694,6 +1782,7 @@ class MainActivity : ComponentActivity() {
         }
         var scanning by remember { mutableStateOf(false) }
         var stopRequested by remember { mutableStateOf(false) }
+        var networkPaused by remember { mutableStateOf(false) }
         var searchMessage by remember { mutableStateOf("") }
         var scannerResults by remember { mutableStateOf(listOf<ScannerDeal>()) }
         var resultDisplayLimit by remember { mutableStateOf(RESULT_DISPLAY_STEP) }
@@ -2058,7 +2147,7 @@ class MainActivity : ComponentActivity() {
             { matchPriorityFilter = it },
             listOf("Medium and High", "High only", "All matches")
           )
-          Text("High priority requires a matching barcode. Medium priority requires an exact brand and catalog model. Low priority results need manual review. Conflicting variants and explicitly labeled substitutes are skipped. Quantity-adjusted candidates are controlled separately by their checkbox and always require review.")
+          Text("High priority requires a matching barcode without known conflicts. Medium priority requires an exact brand and catalog model. Different primary model numbers require manual review even when a barcode or another reference matches. Conflicting variants and explicitly labeled substitutes are skipped. Quantity-adjusted candidates always require review.")
 
           Button(
             onClick = {
@@ -2081,6 +2170,7 @@ class MainActivity : ComponentActivity() {
                 } else {
                   scanning = true
                   stopRequested = false
+                  networkPaused = false
                   scannerResults = emptyList()
                   resultDisplayLimit = RESULT_DISPLAY_STEP
                   expandedResults.clear()
@@ -2106,6 +2196,24 @@ class MainActivity : ComponentActivity() {
                     var lastError = ""
                     var haltReason = ""
                     var searchPages = 0
+                    var connectionRetries = 0
+                    var connectionPauses = 0
+                    val recovery = ScanConnectionRecovery(
+                      stop = { stopRequested },
+                      onStatus = { searchMessage = it },
+                      onRetry = { connectionRetries++ },
+                      awaitResume = { reason ->
+                        connectionPauses++
+                        networkPaused = true
+                        searchMessage = reason
+                        try {
+                          while (networkPaused && !stopRequested) delay(250L)
+                          if (stopRequested) throw ScanStoppedException()
+                        } finally {
+                          networkPaused = false
+                        }
+                      }
+                    )
                     try {
                       // Each query retains its own offset and fixed page size.
                       // Revisit queries round-robin; deduplicate globally before checking.
@@ -2128,7 +2236,9 @@ class MainActivity : ComponentActivity() {
                           searchMessage = "Discovering eBay: ${query.category} · ${query.keyword} · page ${offset / pageSize + 1} · $uniqueCandidates/$limit unique"
                           try {
                             searchPages++
-                            val page = searchEbayPage(query, pageSize, offset)
+                            val page = recovery.request("Discovering eBay — ${query.keyword}") {
+                              searchEbayPage(query, pageSize, offset)
+                            }
                             if (stopRequested) break
                             if (page.fingerprint.isNotBlank() && !fingerprints[index].add(page.fingerprint)) {
                               categoryErrors++
@@ -2141,6 +2251,8 @@ class MainActivity : ComponentActivity() {
                             active[index] = page.hasMore && offsets[index] < 10000
                             uniqueCandidates = balancedCandidates(groups, limit).size
                             candidateCount = uniqueCandidates
+                          } catch (e: ScanStoppedException) {
+                            break
                           } catch (e: CancellationException) {
                             throw e
                           } catch (e: Exception) {
@@ -2192,8 +2304,12 @@ class MainActivity : ComponentActivity() {
                           }
                           try {
                             searchMessage = "$checking — fetching eBay product details"
-                            listing = fetchEbayDetails(listing)
+                            listing = recovery.request("Retrieving eBay details ($checked/${candidates.size})") {
+                              fetchEbayDetails(listing)
+                            }
                             detailSuccesses++
+                          } catch (e: ScanStoppedException) {
+                            break
                           } catch (e: CancellationException) {
                             throw e
                           } catch (e: Exception) {
@@ -2232,7 +2348,7 @@ class MainActivity : ComponentActivity() {
                           }
                           try {
                             val matches = findScannerMatches(
-                              listing, quantityMode, catalogCache,
+                              listing, quantityMode, catalogCache, recovery,
                               stop = { stopRequested },
                               onStage = { searchMessage = "$checking — $it" },
                               onError = {
@@ -2319,8 +2435,10 @@ class MainActivity : ComponentActivity() {
                           val batchLabel = "Group ${waveIndex + 1}: pricing ${batchIndex + 1}/${batches.size} (${asins.size} products)"
                           searchMessage = batchLabel
                           try {
-                            val batch = fetchAmazonPriceBatch(asins, stop = { stopRequested },
-                              onWait = { searchMessage = "$batchLabel — $it" })
+                            val batch = recovery.request(batchLabel) {
+                              fetchAmazonPriceBatch(asins, stop = { stopRequested },
+                                onWait = { searchMessage = "$batchLabel — $it" })
+                            }
                             if (stopRequested) break
                             for (asin in asins) {
                               val pricing = batch.prices[asin]
@@ -2378,6 +2496,8 @@ class MainActivity : ComponentActivity() {
                         "$detailSuccesses eBay details retrieved, $detailErrors eBay detail errors, " +
                         "$catalogErrors Amazon catalog errors, " +
                         "$pricingErrors Amazon pricing errors, $categoryErrors eBay search errors." +
+                        (if (connectionRetries > 0 || connectionPauses > 0)
+                          " $connectionRetries automatic connection retries, $connectionPauses connection pauses." else "") +
                         (if (unpricedOnStop > 0) " $unpricedOnStop discovered matches not priced before scan ended." else "") +
                         (if (lastError.isNotBlank()) " Last error: $lastError" else "")
                     } catch (e: CancellationException) {
@@ -2387,6 +2507,7 @@ class MainActivity : ComponentActivity() {
                     } finally {
                       scanning = false
                       stopRequested = false
+                      networkPaused = false
                       pricingStage = false
                     }
                   }
@@ -2403,7 +2524,16 @@ class MainActivity : ComponentActivity() {
             })
           }
 
-          if (scanning) {
+          if (scanning && networkPaused && !stopRequested) {
+            OutlinedButton(onClick = {
+              networkPaused = false
+              searchMessage = "Resuming the interrupted request..."
+            }, modifier = Modifier.fillMaxWidth()) {
+              Text("Resume scan")
+            }
+          }
+
+          if (scanning && !networkPaused) {
             if (candidateCount > 0 && !pricingStage) {
               LinearProgressIndicator(
                 progress = scannedCount.toFloat() / candidateCount.toFloat(),
