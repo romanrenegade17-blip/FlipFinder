@@ -2071,8 +2071,8 @@ private fun connectedEvents(a: MarketEvent, b: MarketEvent): Boolean =
 private fun observedDrops(events: List<MarketEvent>): Int =
   events.zipWithNext().count { (a,b) -> a.category.isNotBlank() && connectedEvents(a,b) && b.value!! < a.value!! }
 
-// Read-only historical market data. The credential and returned series stay
-// in this process; no automatic recording, server proxy, or disk persistence.
+// Read-only historical market data. The credential is encrypted in private
+// local storage; returned series stay in memory, with no automatic recording.
 private data class KeepaHistory(
   val events: List<MarketEvent>,
   val updatedAt: Long?,
@@ -2192,6 +2192,98 @@ private suspend fun requestKeepaHistory(asin: String, key: String): KeepaHistory
     } finally { connection.disconnect() }
   }
 
+// Encrypt the credential with an app-specific, non-exportable Android
+// Keystore key. Only the ciphertext is stored, outside Android Auto Backup.
+// All access is serialized by the session's storageBusy guard on the main thread.
+private object KeepaCredentialStore {
+  private const val ALIAS = "FlipFinder.Keepa.Credential.v1"
+  private const val FILE_NAME = "keepa_credential_v1.enc"
+  private const val IV_LENGTH = 12
+  private const val FORMAT = 1
+  private fun store(): java.security.KeyStore =
+    java.security.KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+  private fun file(context: Context): android.util.AtomicFile =
+    android.util.AtomicFile(context.noBackupFilesDir.resolve(FILE_NAME))
+
+  private fun createKey(): javax.crypto.SecretKey {
+    val generator = javax.crypto.KeyGenerator.getInstance("AES", "AndroidKeyStore")
+    generator.init(android.security.keystore.KeyGenParameterSpec.Builder(
+      ALIAS, android.security.keystore.KeyProperties.PURPOSE_ENCRYPT or
+        android.security.keystore.KeyProperties.PURPOSE_DECRYPT)
+      .setKeySize(256)
+      .setBlockModes(android.security.keystore.KeyProperties.BLOCK_MODE_GCM)
+      .setEncryptionPaddings(android.security.keystore.KeyProperties.ENCRYPTION_PADDING_NONE)
+      .setRandomizedEncryptionRequired(true)
+      .build())
+    return generator.generateKey()
+  }
+
+  fun read(context: Context): String? {
+    val encrypted = try { file(context).readFully() }
+      catch (e: java.io.FileNotFoundException) { return null }
+    require(encrypted.size in (1 + IV_LENGTH + 16)..4096 &&
+      encrypted[0].toInt() == FORMAT)
+    val key = store().getKey(ALIAS, null) as? javax.crypto.SecretKey
+      ?: throw IllegalStateException("Credential encryption key unavailable")
+    val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+    cipher.init(javax.crypto.Cipher.DECRYPT_MODE, key,
+      javax.crypto.spec.GCMParameterSpec(128, encrypted.copyOfRange(1, 1 + IV_LENGTH)))
+    val plain = cipher.doFinal(encrypted, 1 + IV_LENGTH, encrypted.size - 1 - IV_LENGTH)
+    return try { plain.toString(Charsets.UTF_8).takeIf { it.isNotBlank() } }
+      finally { plain.fill(0) }
+  }
+
+  fun write(context: Context, value: String) {
+    require(value.isNotBlank() && value.length <= 512)
+    val keyStore = store()
+    val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+    try {
+      val key = (keyStore.getKey(ALIAS, null) as? javax.crypto.SecretKey) ?: createKey()
+      cipher.init(javax.crypto.Cipher.ENCRYPT_MODE, key)
+    } catch (e: java.security.InvalidKeyException) {
+      // The user has explicitly provided a replacement credential; recover
+      // from an invalidated Keystore key by creating a new encryption key.
+      keyStore.deleteEntry(ALIAS)
+      cipher.init(javax.crypto.Cipher.ENCRYPT_MODE, createKey())
+    } catch (e: java.security.UnrecoverableKeyException) {
+      keyStore.deleteEntry(ALIAS)
+      cipher.init(javax.crypto.Cipher.ENCRYPT_MODE, createKey())
+    }
+    val iv = cipher.iv
+    require(iv.size == IV_LENGTH)
+    val plain = value.toByteArray(Charsets.UTF_8)
+    val encrypted = try { cipher.doFinal(plain) } finally { plain.fill(0) }
+    val payload = byteArrayOf(FORMAT.toByte()) + iv + encrypted
+    val target = file(context)
+    val stream = target.startWrite()
+    try {
+      stream.write(payload)
+      target.finishWrite(stream)
+    } catch (e: Exception) {
+      target.failWrite(stream)
+      throw e
+    }
+    // An atomic write may report an I/O problem without throwing. Verify that
+    // the stored ciphertext actually decrypts before claiming the key is saved.
+    check(read(context) == value) { "Credential save could not be verified" }
+  }
+
+  fun forget(context: Context) {
+    val target = file(context)
+    target.delete()
+    val base = target.baseFile
+    val filesRemain = listOf(base, java.io.File(base.path + ".bak"),
+      java.io.File(base.path + ".new")).any { it.exists() }
+    // Remove the Keystore key too, rendering any leftover ciphertext useless.
+    val keyRemoved = runCatching {
+      val keyStore = store()
+      keyStore.deleteEntry(ALIAS)
+      !keyStore.containsAlias(ALIAS)
+    }.getOrDefault(false)
+    check(!filesRemain || keyRemoved) { "Credential could not be removed" }
+  }
+}
+
 // Finish a manually started request if the panel is collapsed. Reopening it
 // or changing the period uses the same session result, without another charge.
 private object KeepaHistorySession {
@@ -2210,7 +2302,72 @@ private object KeepaHistorySession {
   private val jobs = mutableMapOf<String, Job>()
   private val order = mutableListOf<String>()
   private var retryAfter = 0L
-  fun setKey(value: String) {
+  var storageInitialized by mutableStateOf(false)
+    private set
+  var storageBusy by mutableStateOf(false)
+    private set
+  var storageMessage by mutableStateOf("")
+    private set
+
+  // Restore only when a history panel is opened. This neither blocks app
+  // startup nor starts any background requests for unseen products.
+  fun restore(context: Context) {
+    if (storageInitialized || storageBusy) return
+    storageBusy = true
+    val appContext = context.applicationContext
+    scope.launch {
+      try {
+        val saved = withContext(Dispatchers.IO) { KeepaCredentialStore.read(appContext) }
+        if (!saved.isNullOrBlank()) setKey(saved)
+      } catch (e: CancellationException) { throw e }
+      catch (e: Exception) {
+        storageMessage = "Saved Keepa key could not be unlocked. Enter it again to reconnect."
+      } finally {
+        storageInitialized = true
+        storageBusy = false
+      }
+    }
+  }
+
+  fun save(context: Context, value: String) {
+    if (!storageInitialized || storageBusy) return
+    val trimmed = value.trim()
+    if (trimmed.isEmpty() || trimmed.length > 512) return
+    storageBusy = true
+    storageMessage = ""
+    val appContext = context.applicationContext
+    scope.launch {
+      try {
+        withContext(Dispatchers.IO) { KeepaCredentialStore.write(appContext, trimmed) }
+        setKey(trimmed)
+      } catch (e: CancellationException) { throw e }
+      catch (e: Exception) {
+        storageMessage = "Unable to securely save the key. Try again."
+      } finally {
+        storageBusy = false
+      }
+    }
+  }
+
+  fun disconnect(context: Context) {
+    if (!storageInitialized || storageBusy) return
+    storageBusy = true
+    storageMessage = ""
+    val appContext = context.applicationContext
+    scope.launch {
+      try {
+        withContext(Dispatchers.IO) { KeepaCredentialStore.forget(appContext) }
+        setKey("")
+      } catch (e: CancellationException) { throw e }
+      catch (e: Exception) {
+        storageMessage = "Unable to remove the saved key. Try Disconnect again."
+      } finally {
+        storageBusy = false
+      }
+    }
+  }
+
+  private fun setKey(value: String) {
     version++
     jobs.values.toList().forEach { it.cancel() }
     jobs.clear()
@@ -2273,18 +2430,28 @@ private object KeepaHistorySession {
 @Composable
 private fun KeepaHistoryPanel(product: AmazonProduct, period: HistoryPeriod) {
   val asin = product.asin.uppercase(Locale.US)
+  val context = LocalContext.current
   var keyDialog by remember { mutableStateOf(false) }
   var draftKey by remember { mutableStateOf("") }
   val generation = KeepaHistorySession.version
   val history = KeepaHistorySession.histories[asin]
   val loading = KeepaHistorySession.loading[asin] == true
   val error = KeepaHistorySession.errors[asin]
+  LaunchedEffect(Unit) { KeepaHistorySession.restore(context) }
   LaunchedEffect(asin, generation) { KeepaHistorySession.load(asin) }
   DisableSelection {
-    if (!KeepaHistorySession.connected) {
+    if (KeepaHistorySession.storageMessage.isNotBlank()) {
+      Text(KeepaHistorySession.storageMessage, color = MaterialTheme.colorScheme.error,
+        style = MaterialTheme.typography.labelSmall)
+    }
+    if (!KeepaHistorySession.storageInitialized || KeepaHistorySession.storageBusy) {
+      LinearProgressIndicator(Modifier.fillMaxWidth())
+      Text(if (KeepaHistorySession.storageInitialized) "Updating saved Keepa key…"
+        else "Checking saved Keepa key…", style = MaterialTheme.typography.labelSmall)
+    } else if (!KeepaHistorySession.connected) {
       Text("Connect an existing Keepa API key to load actual historical prices and rank.",
         style = MaterialTheme.typography.bodySmall)
-      Text("Key and data stay in app memory; no automatic local price recording. The key is sent only to Keepa.",
+      Text("The key is encrypted and saved on this device for future sessions. Historical data is not recorded locally.",
         style = MaterialTheme.typography.labelSmall)
       OutlinedButton(onClick = { draftKey = ""; keyDialog = true }) { Text("Connect Keepa") }
     } else {
@@ -2292,7 +2459,7 @@ private fun KeepaHistoryPanel(product: AmazonProduct, period: HistoryPeriod) {
         Text("Keepa" + (KeepaHistorySession.tokensLeft?.let { " · $it tokens left" } ?: ""),
           style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f))
         TextButton(onClick = { draftKey = ""; keyDialog = true }) { Text("Change key") }
-        TextButton(onClick = { KeepaHistorySession.setKey("") }) { Text("Disconnect") }
+        TextButton(onClick = { KeepaHistorySession.disconnect(context) }) { Text("Disconnect") }
       }
       if (loading) {
         LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -2317,7 +2484,7 @@ private fun KeepaHistoryPanel(product: AmazonProduct, period: HistoryPeriod) {
         title = { Text("Connect Keepa") },
         text = {
           Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text("Enter your existing key privately on this device. Do not share it in screenshots or messages.")
+            Text("Enter your existing key once. It will be encrypted and remembered on this device. Disconnect removes the saved key. Do not share it in screenshots or messages.")
             OutlinedTextField(value = draftKey, onValueChange = { draftKey = it },
               label = { Text("API key") }, singleLine = true, modifier = Modifier.fillMaxWidth(),
               visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
@@ -2326,9 +2493,9 @@ private fun KeepaHistoryPanel(product: AmazonProduct, period: HistoryPeriod) {
         },
         confirmButton = {
           TextButton(onClick = {
-            KeepaHistorySession.setKey(draftKey)
+            KeepaHistorySession.save(context, draftKey)
             draftKey = ""; keyDialog = false
-          }, enabled = draftKey.trim().isNotEmpty()) { Text("Connect") }
+          }, enabled = draftKey.trim().length in 1..512 && !KeepaHistorySession.storageBusy) { Text("Connect") }
         },
         dismissButton = { TextButton(onClick = { draftKey = ""; keyDialog = false }) { Text("Cancel") } })
     }
