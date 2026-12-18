@@ -41,7 +41,7 @@ private const val AMAZON_FEE_PERCENT = 15.0
 private val scanSizes = listOf(10, 20, 30, 50, 100, 200, 300, 500)
 private const val EBAY_PAGE_MAX = 50
 private const val SCAN_WAVE_SIZE = 50
-private const val RESULT_DISPLAY_STEP = 50
+private const val RESULT_DISPLAY_STEP = 10
 
 val productCategories = listOf(
   "Electronics", "Toys & Games", "Tools & Home Improvement",
@@ -1470,6 +1470,7 @@ fun CategoryPicker(
     }
   }
 }
+
 @Composable
 fun StatusPicker(selected: String, onSelected: (String) -> Unit) =
   CategoryPicker(selected, onSelected, inventoryStatuses)
@@ -2461,7 +2462,7 @@ class MainActivity : ComponentActivity() {
 
             Text("${visibleScannerResults.size} of ${scannerResults.size} priced matches pass current filters.")
             if (visibleScannerResults.size > resultDisplayLimit)
-              Text("Showing the first $resultDisplayLimit matching results; use Show more below.")
+              Text("Showing $resultDisplayLimit of ${visibleScannerResults.size} matching results.")
             if (visibleScannerResults.size < scannerResults.size) {
               Text("${scannerResults.size - visibleScannerResults.size} hidden by current filters. Change filters without rescanning.")
             }
@@ -2516,7 +2517,7 @@ class MainActivity : ComponentActivity() {
             if (visibleScannerResults.size > resultDisplayLimit) {
               OutlinedButton(onClick = { resultDisplayLimit += RESULT_DISPLAY_STEP },
                 modifier = Modifier.fillMaxWidth()) {
-                Text("Show ${minOf(RESULT_DISPLAY_STEP, visibleScannerResults.size - resultDisplayLimit)} more (no rescan)")
+                Text("Show more (+${minOf(RESULT_DISPLAY_STEP, visibleScannerResults.size - resultDisplayLimit)})")
               }
             }
             if (visibleScannerResults.isEmpty()) {
@@ -2944,4 +2945,3 @@ class MainActivity : ComponentActivity() {
     }
   }
 }
-
