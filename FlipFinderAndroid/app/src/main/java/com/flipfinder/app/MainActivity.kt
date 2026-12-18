@@ -131,7 +131,17 @@ data class ScannerDeal(
   val matchReason: String,
   val matchConfidence: MatchConfidence,
   val quantityPlan: QuantityPlan? = null
-)
+) {
+  // The whole listing is purchased once. Only the cost of the units in
+  // complete sellable packs is allocated to their estimated profit.
+  val sales: Int get() = quantityPlan?.sellablePacks ?: 1
+  val allocatedBuyingTotal: Double
+    get() = quantityPlan?.let { buyingTotal * ((it.sellablePacks * it.amazonUnits).toDouble() / it.ebayUnits) }
+      ?: buyingTotal
+  val leftoverInventoryCost: Double get() = buyingTotal - allocatedBuyingTotal
+  val profitPerSale: Double get() = profit / sales
+  val cashSurplus: Double get() = sellingPrice - buyingTotal - estimatedFee - otherCosts
+}
 
 enum class MatchConfidence(val label: String, val priority: Int) {
   HIGH("High", 3), MEDIUM("Medium", 2), LOW("Low", 1)
@@ -508,7 +518,8 @@ private fun ebayQuantityEvidence(item: JSONObject, title: String): QuantityEvide
   val describedCounts = countPatterns.flatMap { pattern ->
     pattern.findAll(shortDescription).mapNotNull { countToken(it.groupValues[1]) }.toList()
   }
-  val described = resolveQuantityEvidence("", describedCounts)
+  val described = if (ambiguousNestedCount(shortDescription)) QuantityEvidence(null, true)
+    else resolveQuantityEvidence("", describedCounts)
   return mergeQuantityEvidence(base, described)
 }
 
@@ -724,37 +735,36 @@ private fun modelCodes(title: String): Set<String> =
       !token.matches(Regex("[0-9]+(gb|tb|mb|hz|khz|mhz|ghz|mm|cm|ml|oz|w|v|mah|in|p|k)"))
   }.toSet()
 
-private fun packCount(title: String): Int? {
-  val lower = title.lowercase(Locale.US)
-  val before = Regex("\\b([0-9]{1,3})\\s*[- ]?\\s*(?:pack|count|ct|pk)\\b")
-  val after = Regex("\\b(?:pack|lot)\\s+of\\s+([0-9]{1,3})\\b")
-  val declared = (before.find(lower) ?: after.find(lower))
-    ?.groupValues?.getOrNull(1)?.toIntOrNull()
-  if (declared != null) return declared
-
-  // Example: “2 Crunchy Squishy Stress Balls” is explicitly a pair.
-  // Avoid treating measurements or “3 in 1” as package quantities.
-  val leading = Regex("^\\s*([2-9]|[1-9][0-9])\\s+([a-z]+)\\b").find(lower)
-  val nextWord = leading?.groupValues?.getOrNull(2)
-  val units = setOf("in", "inch", "inches", "foot", "feet", "oz", "ounce", "ounces",
-    "lb", "lbs", "gb", "tb", "mb", "mm", "cm", "ml", "liter", "litre", "w",
-    "volt", "volts", "amp", "amps", "year", "years", "day", "days", "speed",
-    "channel", "channels", "way", "ways", "door", "doors")
-  return if (nextWord != null && nextWord !in units)
-    leading?.groupValues?.getOrNull(1)?.toIntOrNull() else null
-}
+private fun packCount(title: String): Int? =
+  resolveQuantityEvidence(title, emptyList()).count
 
 // Only explicit count signals; never use stock available or arbitrary model numerals.
 private val countWords = mapOf("one" to 1, "two" to 2, "three" to 3, "four" to 4,
   "five" to 5, "six" to 6, "seven" to 7, "eight" to 8, "nine" to 9, "ten" to 10,
-  "twelve" to 12)
+  "twelve" to 12, "single" to 1, "twin" to 2, "double" to 2,
+  "duo" to 2, "triple" to 3, "quadruple" to 4)
 private const val QUANTITY_TOKEN = """[0-9]{1,3}|one|two|three|four|five|six|seven|eight|nine|ten|twelve"""
+private const val PACK_ALIAS = """single|twin|double|duo|triple|quadruple"""
 private val countPatterns = listOf(
-  Regex("""\b($QUANTITY_TOKEN)\s*[- ]?\s*(?:packs?|counts?|ct|pks?)\b""", RegexOption.IGNORE_CASE),
+  Regex("""\b($PACK_ALIAS)\s*[-‐‑– ]?\s*(?:packs?|pks?)\b""", RegexOption.IGNORE_CASE),
+  Regex("""\b($QUANTITY_TOKEN)\s*[-‐‑– ]?\s*(?:packs?|counts?|ct|pks?)\b""", RegexOption.IGNORE_CASE),
   Regex("""\b(?:pack|lot|set|bundle|case)\s+of\s+($QUANTITY_TOKEN)\b""", RegexOption.IGNORE_CASE),
   Regex("""\b($QUANTITY_TOKEN)\s*[x×]\s*(?=[a-z])""", RegexOption.IGNORE_CASE),
   Regex("""\b($QUANTITY_TOKEN)\s+(?:units|tubs|tins|jars|bottles|containers|cans|rolls|bars)\b""", RegexOption.IGNORE_CASE)
 )
+// Explicit nested packs can have two separate quantity levels. Do not mistake
+// "2 x twin pack" or "2 packs of 2" for just two individual items.
+private val nestedCountPatterns = listOf(
+  Regex("""\b($QUANTITY_TOKEN)\s*[x×]\s*($QUANTITY_TOKEN|$PACK_ALIAS)\s*[-‐‑– ]?\s*(?:packs?|pks?|counts?)\b""", RegexOption.IGNORE_CASE),
+  Regex("""\b($QUANTITY_TOKEN)\s+($PACK_ALIAS)\s*[-‐‑– ]?\s*packs?\b""", RegexOption.IGNORE_CASE),
+  Regex("""\b($QUANTITY_TOKEN)\s+(?:packs?|boxes|sets|cases)\s+of\s+($QUANTITY_TOKEN)\b""", RegexOption.IGNORE_CASE)
+)
+private fun ambiguousNestedCount(text: String): Boolean =
+  nestedCountPatterns.any { regex -> regex.findAll(text).any { match ->
+    (countToken(match.groupValues[1]) ?: 0) > 1 &&
+      (countToken(match.groupValues[2]) ?: 0) > 1
+  } }
+
 private val mixedLot = Regex("""\b(?:assorted|variety|mixed|random|different|choose|selection)\b""",
   RegexOption.IGNORE_CASE)
 private val leadingCount = Regex("""^\s*($QUANTITY_TOKEN)\s+(?=([a-z]+)\b)""", RegexOption.IGNORE_CASE)
@@ -779,6 +789,8 @@ private fun explicitCounts(title: String): Set<Int> {
 }
 private fun resolveQuantityEvidence(title: String, structured: List<Int>,
   size: String = ""): QuantityEvidence {
+  if (ambiguousNestedCount(title) || ambiguousNestedCount(size))
+    return QuantityEvidence(null, true)
   val named = explicitCounts(title) + countPatterns.flatMap { pattern ->
     pattern.findAll(size).mapNotNull { countToken(it.groupValues[1]) }.toList()
   }
@@ -802,6 +814,10 @@ private fun stripQuantity(title: String, removeLeading: Boolean = true): String 
   return cleaned.replace(Regex("""\(\s*\)"""), " ")
     .replace(Regex("""\s+"""), " ").trim(' ', '-', ',', ':', '(', ')')
 }
+private fun AmazonProduct.quantityPlanTitleCount(): Int? =
+  countPatterns.first().findAll(title).mapNotNull { countToken(it.groupValues[1]) }
+    .distinct().toList().singleOrNull()
+
 private fun quantityWords(title: String): Set<String> =
   meaningfulTitle(stripQuantity(title)).filterNot {
     it in setOf("pack", "packs", "lot", "lots", "count", "ct", "pk", "set", "sets", "bulk", "bundle")
@@ -989,15 +1005,20 @@ private fun findQuantityMatches(ebay: EbayListing, products: List<AmazonProduct>
       if (strongIdentity) MatchConfidence.MEDIUM else MatchConfidence.LOW,
       similarity + coverage + (if (strongIdentity) 3.0 else 0.0), QuantityPlan(units, pack))
   }.sortedWith(compareByDescending<Match> { it.confidence.priority }.thenByDescending { it.score })
-  // Keep the strongest ASIN for each alternative pack size, up to five sizes per listing.
-  return candidates.groupBy { it.quantityPlan!!.amazonUnits }.values.map { samePack ->
-    val best = samePack.first()
-    if (samePack.size > 1 && samePack[1].confidence == best.confidence &&
-        best.score - samePack[1].score < 0.10)
-      best.copy(confidence = MatchConfidence.LOW,
-        reason = "Several similar ASINs for this pack size; verify product and packaging")
-    else best
-  }.take(5)
+  // Price distinct ASINs even if they share a pack size. Prefer diversity first,
+  // then the next-best identity candidates, bounded to five alternatives per eBay lot.
+  val groups = candidates.groupBy { it.quantityPlan!!.amazonUnits }.values
+  val prioritized = groups.map { it.first() } + groups.flatMap { it.drop(1) }
+    .sortedWith(compareByDescending<Match> { it.confidence.priority }.thenByDescending { it.score })
+  return prioritized.take(5).map { candidate ->
+    val peers = candidates.filter { it.product.asin != candidate.product.asin &&
+      it.quantityPlan?.amazonUnits == candidate.quantityPlan?.amazonUnits &&
+      it.confidence == candidate.confidence &&
+      kotlin.math.abs(it.score - candidate.score) < 0.10 }
+    if (peers.isNotEmpty()) candidate.copy(confidence = MatchConfidence.LOW,
+      reason = "Several similar ASINs for this pack size; verify product and packaging")
+    else candidate
+  }
 }
 
 // Canonical GTINs compare across UPC/EAN/GTIN formats. Prefer the shorter
@@ -1336,14 +1357,20 @@ fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Un
         Column(Modifier.weight(1f)) {
           Text(result.amazon.title, style = MaterialTheme.typography.titleSmall)
           Text(
-            (if (result.quantityPlan != null) "Hypothetical total lot profit: "
+            (if (result.quantityPlan != null) "Hypothetical profit per Amazon pack: "
             else if (result.matchConfidence == MatchConfidence.LOW)
-              "Hypothetical profit: " else "Estimated net profit: ") + money(result.profit),
-            color = if (result.profit >= 0) Color(0xFF16833B)
+              "Hypothetical profit: " else "Estimated net profit: ") + money(result.profitPerSale),
+            color = if (result.profitPerSale >= 0) Color(0xFF16833B)
               else MaterialTheme.colorScheme.error)
           result.quantityPlan?.let { plan ->
             Text("Quantity-adjusted · ${plan.ebayUnits} units → ${plan.sellablePacks} × ${plan.amazonUnits}-pack")
-            Text("Per Amazon pack: ${money(result.profit / plan.sellablePacks)}")
+            Text("Estimated profit on ${plan.sellablePacks} complete pack(s): ${money(result.profit)}")
+            if (plan.leftovers > 0) {
+              Text("${plan.leftovers} leftover unit(s) · inventory cost ${money(result.leftoverInventoryCost)}")
+              Text("Cash after full lot cost: ${money(result.cashSurplus)}",
+                color = if (result.cashSurplus < 0) MaterialTheme.colorScheme.error
+                  else MaterialTheme.colorScheme.onSurface)
+            }
             Text("Manual packaging review required", color = MaterialTheme.colorScheme.error)
           }
           Text("Margin: ${percent(result.margin)} · ROI: ${percent(result.roi)}")
@@ -1373,7 +1400,9 @@ fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Un
         if (result.ebay.model.isNotBlank()) Text("Model / MPN: ${result.ebay.model}")
         if (result.ebay.identifiers.isNotEmpty())
           Text("GTIN: ${result.ebay.identifiers.joinToString(", ")}")
-        result.ebay.packQuantity?.let { Text("Pack quantity: $it") }
+        (result.ebay.quantityEvidence.count ?: result.ebay.packQuantity)?.let {
+          Text("eBay units per listing: $it")
+        }
         result.ebay.pieceCount?.let { Text("Piece count: $it") }
         if (!result.ebay.detailed) Text("Listing detail lookup unavailable.")
         Text("Search category: ${result.category}")
@@ -1393,7 +1422,13 @@ fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Un
         if (result.amazon.model.isNotBlank()) Text("Model: ${result.amazon.model}")
         if (result.amazon.identifiers.isNotEmpty())
           Text("GTIN: ${result.amazon.identifiers.joinToString(", ")}")
-        result.amazon.packQuantity?.let { Text("Pack quantity: $it") }
+        (result.amazon.quantityEvidence.count ?: result.amazon.packQuantity)?.let {
+          Text("Amazon units per sellable pack: $it")
+        }
+        if (result.amazon.quantityPlanTitleCount() != null &&
+            result.amazon.quantityEvidence.count == result.amazon.quantityPlanTitleCount()) {
+          Text("Pack size inferred from quantity wording in the title.")
+        }
         result.amazon.pieceCount?.let { Text("Piece count: $it") }
         ProductLink("Open Amazon product", result.amazon.url)
         result.pricing.lowestOffer?.let { lowest ->
@@ -1413,21 +1448,31 @@ fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Un
           Text("eBay units: ${plan.ebayUnits} · Amazon units per pack: ${plan.amazonUnits}")
           Text("Complete Amazon packs: ${plan.sellablePacks} · Unsold units: ${plan.leftovers}")
           Text("Per Amazon pack selling price: ${money(result.sellingPrice / plan.sellablePacks)}")
-          Text("Effective cost per sellable pack: ${money(result.buyingTotal / plan.sellablePacks)}")
-          Text("Per pack estimated net profit: ${money(result.profit / plan.sellablePacks)}")
-          Text("Entire eBay lot cost is included; leftover units are valued at zero.")
+          Text("Buying cost per individual unit: ${money(result.buyingTotal / plan.ebayUnits)}")
+          Text("Allocated buying cost per sellable pack: ${money(result.allocatedBuyingTotal / plan.sellablePacks)}")
+          Text("Per pack estimated net profit: ${money(result.profitPerSale)}")
+          Text("Cost allocated to complete packs: ${money(result.allocatedBuyingTotal)}")
+          Text("Cost of leftover inventory: ${money(result.leftoverInventoryCost)}")
+          Text("Only one eBay lot is assumed. Leftovers retain their original allocated cost, " +
+            "but no future sales or resale value are assumed.")
           Text("Alternatives for the same eBay listing cannot be added together. Verify that each " +
             "pack is the exact product, in the correct condition and packaging for the ASIN.",
             color = MaterialTheme.colorScheme.error)
         }
         Text(if (plan != null) "Total hypothetical revenue: ${money(result.sellingPrice)}"
           else "Amazon selling price: ${money(result.sellingPrice)}")
-        Text("eBay item and shipping: ${money(result.buyingTotal)}")
+        Text("Full eBay lot item and shipping: ${money(result.buyingTotal)}")
         Text("Estimated Amazon fee (${percent(result.feePercent)}): ${money(result.estimatedFee)}")
         Text(if (plan != null) "Other estimated costs for all packs: ${money(result.otherCosts)}"
           else "Other estimated costs: ${money(result.otherCosts)}")
-        Text(if (plan != null) "Estimated net profit for lot: ${money(result.profit)}"
+        Text(if (plan != null) "Estimated profit on complete packs (allocated cost): ${money(result.profit)}"
           else "Estimated net profit: ${money(result.profit)}")
+        if (plan != null) {
+          Text("Cash surplus after paying for entire lot: ${money(result.cashSurplus)}",
+            color = if (result.cashSurplus < 0) MaterialTheme.colorScheme.error
+              else MaterialTheme.colorScheme.onSurface)
+          Text("Profit margin and ROI below use the cost of the units in complete packs.")
+        }
         Text("Estimated profit margin: ${percent(result.margin)}")
         Text("Estimated ROI: ${percent(result.roi)}")
         Text("Offers returned: ${result.pricing.offerCount}")
@@ -1435,7 +1480,7 @@ fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Un
           "on a match. Offer prices and actual fees can change. Include applicable taxes, fulfillment " +
           "and other costs in your estimate.")
         Button(onClick = onUse, modifier = Modifier.fillMaxWidth()) {
-          Text(if (result.quantityPlan != null) "Use Total Lot in Calculator" else "Use This Deal in Calculator")
+          Text(if (result.quantityPlan != null) "Use Per-Pack Estimate in Calculator" else "Use This Deal in Calculator")
         }
       }
     }
@@ -1646,7 +1691,7 @@ class MainActivity : ComponentActivity() {
           val pricePass = !useBuyingPriceRange ||
             (result.ebay.price >= ebayPriceRange.start &&
               result.ebay.price <= ebayPriceRange.endInclusive)
-          val profitPass = result.profit >= (finiteNumber(minimumScannerProfit) ?: 0.0)
+          val profitPass = result.profitPerSale >= (finiteNumber(minimumScannerProfit) ?: 0.0)
           val marginPass = result.margin >= (finiteNumber(minimumScannerMargin) ?: 0.0)
           val filterPass = when {
             useMinimumProfit && useMinimumMargin ->
@@ -1665,7 +1710,7 @@ class MainActivity : ComponentActivity() {
         }.let { results ->
           when (scannerSort) {
             ScannerSort.PROFIT -> if (scannerSortDescending)
-              results.sortedByDescending { it.profit } else results.sortedBy { it.profit }
+              results.sortedByDescending { it.profitPerSale } else results.sortedBy { it.profitPerSale }
             ScannerSort.RANK -> {
               // Unknown ranks remain last in either direction.
               val ranked = results.filter { it.amazon.rank != null }
@@ -1686,9 +1731,9 @@ class MainActivity : ComponentActivity() {
               results.sortedByDescending { it.roi } else results.sortedBy { it.roi }
             ScannerSort.MATCH_PRIORITY -> if (scannerSortDescending)
               results.sortedWith(compareByDescending<ScannerDeal> { it.matchConfidence.priority }
-                .thenByDescending { it.profit })
+                .thenByDescending { it.profitPerSale })
               else results.sortedWith(compareBy<ScannerDeal> { it.matchConfidence.priority }
-                .thenByDescending { it.profit })
+                .thenByDescending { it.profitPerSale })
           }
         }
 
@@ -1786,7 +1831,7 @@ class MainActivity : ComponentActivity() {
             Text("Include quantity-adjusted matches")
           }
           Text("Compare bulk eBay lots against smaller Amazon packs. Explicit counts and " +
-            "compatible product identities are required. Up to five alternative pack sizes per eBay listing are checked. " +
+            "compatible product identities are required. Up to five alternative Amazon ASINs per eBay listing are checked. " +
             "Always review actual retail packaging.")
           HorizontalDivider()
           Text("Profit filters", style = MaterialTheme.typography.titleMedium)
@@ -1815,7 +1860,8 @@ class MainActivity : ComponentActivity() {
             }
           }
           Text("If neither filter is enabled, no minimum profit or margin threshold is applied. " +
-            "For quantity-adjusted matches, net profit is the total for the full eBay lot.")
+            "For quantity-adjusted matches, minimum net profit applies per Amazon sellable pack, " +
+            "using its allocated share of the eBay lot cost. Cash surplus for the full lot is shown separately.")
           HorizontalDivider()
           Text("Standard match priority filter", style = MaterialTheme.typography.titleMedium)
           CategoryPicker(
@@ -2017,10 +2063,13 @@ class MainActivity : ComponentActivity() {
                               val sellingPrice = offer.totalPrice * sales
                               val fee = sellingPrice * feeRate / 100.0
                               val allExtraCosts = extraCosts * sales
-                              val profit = sellingPrice - buyingTotal - fee - allExtraCosts
+                              val allocatedBuyingCost = if (plan != null)
+                                buyingTotal * ((plan.sellablePacks * plan.amazonUnits).toDouble() / plan.ebayUnits)
+                                else buyingTotal
+                              val profit = sellingPrice - allocatedBuyingCost - fee - allExtraCosts
                               val margin = if (sellingPrice > 0.0)
                                 profit / sellingPrice * 100.0 else 0.0
-                              val investment = buyingTotal + fee + allExtraCosts
+                              val investment = allocatedBuyingCost + fee + allExtraCosts
                               val roi = if (investment > 0.0)
                                 profit / investment * 100.0 else 0.0
                               val deal = ScannerDeal(
@@ -2146,6 +2195,8 @@ class MainActivity : ComponentActivity() {
               Text("${scannerResults.size - visibleScannerResults.size} hidden by current filters. Change filters without rescanning.")
             }
             Text("Sorted by ${scannerSort.name.lowercase(Locale.US)}. Sorting does not rerun the scan.")
+            if (scannerSort == ScannerSort.PROFIT)
+              Text("Quantity-adjusted results are sorted by profit per sellable Amazon pack.")
             if (scannerSort == ScannerSort.RANK) {
               Text("Ranks from different Amazon categories are not directly comparable.")
             }
@@ -2159,27 +2210,31 @@ class MainActivity : ComponentActivity() {
                   onExpand = { expandedResults[resultKey] = expandedResults[resultKey] != true },
                   onUse = {
                     val plan = result.quantityPlan
-                    dealName = result.amazon.title + (plan?.let { " — lot of ${it.sellablePacks} sellable packs" } ?: "")
-                    ebayPrice = result.ebay.price.toString()
-                    amazonPrice = result.sellingPrice.toString()
-                    shipping = result.ebay.shipping?.toString() ?: "0"
+                    dealName = result.amazon.title + (plan?.let { " — per ${it.amazonUnits}-pack (allocated cost)" } ?: "")
+                    val costShare = plan?.let { it.amazonUnits.toDouble() / it.ebayUnits } ?: 1.0
+                    ebayPrice = (result.ebay.price * costShare).toString()
+                    amazonPrice = (result.sellingPrice / result.sales).toString()
+                    shipping = ((result.ebay.shipping ?: 0.0) * costShare).toString()
                     feePercent = result.feePercent.toString()
-                    otherCosts = result.otherCosts.toString()
+                    otherCosts = (result.otherCosts / result.sales).toString()
                     ebayUrl = result.ebay.url
                     amazonUrl = result.amazon.url
                     selectedAmazonAsin = result.amazon.asin
                     amazonPriceResult = result.pricing
                     dealCategory = result.category
                     if (plan != null) {
-                      notes = "Quantity-adjusted estimate: ${plan.ebayUnits} eBay units, " +
+                      notes = "Quantity-adjusted estimate per Amazon pack: one eBay lot of ${plan.ebayUnits} units " +
+                        "costs ${money(result.buyingTotal)} including shipping, " +
                         "${plan.amazonUnits} units per Amazon pack, ${plan.sellablePacks} complete packs, " +
-                        "${plan.leftovers} leftover units assigned zero revenue. Verify retail packaging."
-                      amazonPriceMessage = "Total hypothetical revenue for all complete packs copied to calculator."
+                        "${plan.leftovers} leftover units retain ${money(result.leftoverInventoryCost)} of the cost. " +
+                        "Cash surplus after full lot cost: ${money(result.cashSurplus)}. No additional lot assumed. " +
+                        "Verify retail packaging."
+                      amazonPriceMessage = "Hypothetical per-pack selling price and allocated costs copied to calculator."
                     } else {
                       if (notes.startsWith("Quantity-adjusted estimate:")) notes = ""
                       amazonPriceMessage = "Scanner offer price copied to calculator."
                     }
-                    saveMessage = if (plan != null) "Quantity-adjusted lot estimate copied. Verify the " +
+                    saveMessage = if (plan != null) "Quantity-adjusted per-pack estimate copied. Verify the " +
                       "unit, count, packaging and applicable costs before relying on it."
                       else "Selected ${result.matchConfidence.label.lowercase(Locale.US)} priority result. Verify the exact product before relying on the estimate."
                   }
