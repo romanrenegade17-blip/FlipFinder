@@ -50,6 +50,12 @@ val inventoryStatuses = listOf(
   "Watching", "Purchased", "Listed on Amazon", "Sold", "Not Profitable"
 )
 
+data class QuantityEvidence(val count: Int?, val conflict: Boolean = false)
+data class QuantityPlan(val ebayUnits: Int, val amazonUnits: Int) {
+  val sellablePacks: Int get() = ebayUnits / amazonUnits
+  val leftovers: Int get() = ebayUnits % amazonUnits
+}
+
 data class EbayListing(
   val title: String,
   val price: Double,
@@ -70,7 +76,9 @@ data class EbayListing(
   val choiceListing: Boolean = false,
   val alternativeListing: Boolean = false,
   val detailed: Boolean = false,
-  val restricted: Boolean = false
+  val restricted: Boolean = false,
+  val quantityEvidence: QuantityEvidence = QuantityEvidence(null),
+  val ambiguousLot: Boolean = false
 )
 
 data class AmazonProduct(
@@ -88,7 +96,8 @@ data class AmazonProduct(
   val pieceCount: Int? = null,
   val color: String = "",
   val size: String = "",
-  val isParent: Boolean = false
+  val isParent: Boolean = false,
+  val quantityEvidence: QuantityEvidence = QuantityEvidence(null)
 )
 
 data class AmazonOffer(
@@ -120,7 +129,8 @@ data class ScannerDeal(
   val roi: Double,
   val category: String,
   val matchReason: String,
-  val matchConfidence: MatchConfidence
+  val matchConfidence: MatchConfidence,
+  val quantityPlan: QuantityPlan? = null
 )
 
 enum class MatchConfidence(val label: String, val priority: Int) {
@@ -131,7 +141,8 @@ private data class Match(
   val product: AmazonProduct,
   val reason: String,
   val confidence: MatchConfidence,
-  val score: Double
+  val score: Double,
+  val quantityPlan: QuantityPlan? = null
 )
 private data class ScanCandidate(val listing: EbayListing, val category: String)
 private data class PendingMatch(val candidate: ScanCandidate, val match: Match)
@@ -463,7 +474,9 @@ suspend fun searchEbay(query: String, limit: Int = 10): List<EbayListing> {
         alternativeListing = alternativeListing(title,
           item.optString("brand", "").takeIf { knownValue(it).isNotBlank() }
             ?: ebayAspect(item, "Brand")),
-        restricted = item.optBoolean("adultOnly", false)
+        restricted = item.optBoolean("adultOnly", false),
+        quantityEvidence = ebayQuantityEvidence(item, title),
+        ambiguousLot = mixedLot.containsMatchIn(title)
       )
     )
   }
@@ -484,6 +497,20 @@ private fun ebayPackQuantity(item: JSONObject, title: String): Int? =
     item.optInt("lotSize", 0).takeIf { it > 0 },
     packCount(title)
   ).maxOrNull()
+
+private fun ebayQuantityEvidence(item: JSONObject, title: String): QuantityEvidence {
+  val fields = listOf("Number in Pack", "Pack Quantity", "Package Quantity",
+    "Number of Items", "Unit Quantity")
+  val counts = fields.mapNotNull { positiveInteger(ebayAspect(item, it)) } +
+    listOfNotNull(item.optInt("lotSize", 0).takeIf { it > 0 })
+  val base = resolveQuantityEvidence(title, counts, firstAspect(item, "Size"))
+  val shortDescription = item.optString("shortDescription", "")
+  val describedCounts = countPatterns.flatMap { pattern ->
+    pattern.findAll(shortDescription).mapNotNull { countToken(it.groupValues[1]) }.toList()
+  }
+  val described = resolveQuantityEvidence("", describedCounts)
+  return mergeQuantityEvidence(base, described)
+}
 
 private suspend fun fetchEbayDetails(listing: EbayListing): EbayListing {
   if (!listing.listingId.matches(Regex("v1\\|[0-9]+\\|[0-9]+")))
@@ -533,7 +560,10 @@ private suspend fun fetchEbayDetails(listing: EbayListing): EbayListing {
     alternativeListing = listing.alternativeListing || alternativeListing(title, brand) ||
       alternativeListing(root.optString("shortDescription", ""), brand),
     detailed = true,
-    restricted = listing.restricted || root.optBoolean("adultOnly", false)
+    restricted = listing.restricted || root.optBoolean("adultOnly", false),
+    quantityEvidence = mergeQuantityEvidence(listing.quantityEvidence, ebayQuantityEvidence(root, title)),
+    ambiguousLot = listing.ambiguousLot || mixedLot.containsMatchIn(title) ||
+      mixedLot.containsMatchIn(root.optString("shortDescription", ""))
   )
 }
 
@@ -647,7 +677,9 @@ private suspend fun searchAmazonPath(
       AmazonProduct(title, asin, brand, "https://www.amazon.com/dp/$asin",
         imageUrl, jsonIdentifiers(item), model, rank, rankCategory, models,
         quantity, pieces, attributeValues(item, "color").firstOrNull().orEmpty(),
-        attributeValues(item, "size").firstOrNull().orEmpty(), amazonParent(item))
+        attributeValues(item, "size").firstOrNull().orEmpty(), amazonParent(item),
+        resolveQuantityEvidence(title, attributeValues(item, "number_of_items", "item_package_quantity")
+          .mapNotNull { positiveInteger(it) }, attributeValues(item, "size").firstOrNull().orEmpty()))
     )
   }
   return products.distinctBy { it.asin }
@@ -712,6 +744,81 @@ private fun packCount(title: String): Int? {
     leading?.groupValues?.getOrNull(1)?.toIntOrNull() else null
 }
 
+// Only explicit count signals; never use stock available or arbitrary model numerals.
+private val countWords = mapOf("one" to 1, "two" to 2, "three" to 3, "four" to 4,
+  "five" to 5, "six" to 6, "seven" to 7, "eight" to 8, "nine" to 9, "ten" to 10,
+  "twelve" to 12)
+private const val QUANTITY_TOKEN = """[0-9]{1,3}|one|two|three|four|five|six|seven|eight|nine|ten|twelve"""
+private val countPatterns = listOf(
+  Regex("""\b($QUANTITY_TOKEN)\s*[- ]?\s*(?:packs?|counts?|ct|pks?)\b""", RegexOption.IGNORE_CASE),
+  Regex("""\b(?:pack|lot|set|bundle|case)\s+of\s+($QUANTITY_TOKEN)\b""", RegexOption.IGNORE_CASE),
+  Regex("""\b($QUANTITY_TOKEN)\s*[x×]\s*(?=[a-z])""", RegexOption.IGNORE_CASE),
+  Regex("""\b($QUANTITY_TOKEN)\s+(?:units|tubs|tins|jars|bottles|containers|cans|rolls|bars)\b""", RegexOption.IGNORE_CASE)
+)
+private val mixedLot = Regex("""\b(?:assorted|variety|mixed|random|different|choose|selection)\b""",
+  RegexOption.IGNORE_CASE)
+private val leadingCount = Regex("""^\s*($QUANTITY_TOKEN)\s+(?=([a-z]+)\b)""", RegexOption.IGNORE_CASE)
+private val notQuantity = setOf("in", "inch", "inches", "foot", "feet", "oz", "ounce",
+  "ounces", "lb", "lbs", "gb", "tb", "mb", "mm", "cm", "ml", "liter", "litre",
+  "w", "v", "volt", "volts", "amp", "amps", "year", "years", "day", "days",
+  "speed", "channel", "channels", "way", "ways", "door", "doors", "piece",
+  "pieces", "pcs", "gen", "generation", "series", "model", "size", "ply",
+  "color", "colors", "hour", "hours", "gram", "grams", "g", "kg", "mg", "percent")
+private fun countToken(s: String): Int? =
+  (s.toIntOrNull() ?: countWords[s.lowercase(Locale.US)])?.takeIf { it in 1..999 }
+private fun leadingQuantity(title: String): MatchResult? {
+  val m = leadingCount.find(title) ?: return null
+  return m.takeIf { it.groupValues[2].lowercase(Locale.US) !in notQuantity }
+}
+private fun explicitCounts(title: String): Set<Int> {
+  val values = countPatterns.flatMap { pattern ->
+    pattern.findAll(title).mapNotNull { countToken(it.groupValues[1]) }.toList()
+  }.toMutableSet()
+  leadingQuantity(title)?.let { countToken(it.groupValues[1])?.let { count -> values.add(count) } }
+  return values
+}
+private fun resolveQuantityEvidence(title: String, structured: List<Int>,
+  size: String = ""): QuantityEvidence {
+  val named = explicitCounts(title) + countPatterns.flatMap { pattern ->
+    pattern.findAll(size).mapNotNull { countToken(it.groupValues[1]) }.toList()
+  }
+  val fields = structured.filter { it in 1..999 }.toSet()
+  val multi = (named + fields).filter { it > 1 }.toSet()
+  // Structured 1 may refer to one outer package; conflicting multi-unit counts block conversion.
+  if (multi.size > 1 || structured.any { it > 999 })
+    return QuantityEvidence(null, true)
+  return QuantityEvidence(multi.singleOrNull() ?: (named + fields).singleOrNull())
+}
+private fun mergeQuantityEvidence(a: QuantityEvidence, b: QuantityEvidence): QuantityEvidence {
+  if (a.conflict || b.conflict) return QuantityEvidence(null, true)
+  val values = listOfNotNull(a.count, b.count).filter { it > 1 }.toSet()
+  return if (values.size > 1) QuantityEvidence(null, true)
+    else QuantityEvidence(values.singleOrNull() ?: b.count ?: a.count)
+}
+private fun stripQuantity(title: String, removeLeading: Boolean = true): String {
+  var cleaned = title
+  for (pattern in countPatterns) cleaned = pattern.replace(cleaned, " ")
+  if (removeLeading) leadingQuantity(cleaned)?.let { cleaned = cleaned.removeRange(it.range) }
+  return cleaned.replace(Regex("""\(\s*\)"""), " ")
+    .replace(Regex("""\s+"""), " ").trim(' ', '-', ',', ':', '(', ')')
+}
+private fun quantityWords(title: String): Set<String> =
+  meaningfulTitle(stripQuantity(title)).filterNot {
+    it in setOf("pack", "packs", "lot", "lots", "count", "ct", "pk", "set", "sets", "bulk", "bundle")
+  }.toSet()
+private fun measurementTokens(title: String): Set<String> =
+  Regex("""\b([0-9]+(?:\.[0-9]+)?)\s*(oz|ounces?|ml|g|grams?|kg|mg|lb|lbs|mm|cm|inches?|gb|tb)\b""",
+    RegexOption.IGNORE_CASE).findAll(title).map {
+      val unit = when (val u = it.groupValues[2].lowercase(Locale.US)) {
+        "ounce", "ounces" -> "oz"
+        "gram", "grams" -> "g"
+        "lbs" -> "lb"
+        "inches" -> "inch"
+        else -> u
+      }
+      (it.groupValues[1].toDoubleOrNull()?.toString() ?: it.groupValues[1]) + unit
+    }.toSet()
+
 private fun accessoryOrBundle(title: String): Set<String> {
   val words = titleWords(title)
   return words.intersect(setOf("replacement", "compatible", "accessory", "adapter",
@@ -722,14 +829,17 @@ private fun pieceCountFromTitle(title: String): Int? =
   Regex("\\b([0-9][0-9,]{0,6})\\s*[- ]?\\s*(?:pieces|pcs)\\b", RegexOption.IGNORE_CASE)
     .find(title)?.groupValues?.getOrNull(1)?.let { positiveInteger(it) }
 
-private fun variantConflict(ebay: EbayListing, product: AmazonProduct): Boolean {
+private fun variantConflict(ebay: EbayListing, product: AmazonProduct,
+  allowQuantityDifference: Boolean = false): Boolean {
   if (ebay.choiceListing || product.isParent || choiceListing(product.title)) return true
-  val countA = ebay.packQuantity ?: packCount(ebay.title)
-  val countB = product.packQuantity ?: packCount(product.title)
-  if (countA != null && countB != null && countA != countB) return true
-  // A barcode can identify a single unit even when the listing is a lot.
-  if (((countA ?: 1) > 1 && countB == null) ||
-      ((countB ?: 1) > 1 && countA == null)) return true
+  val countA = ebay.quantityEvidence.count ?: ebay.packQuantity ?: packCount(ebay.title)
+  val countB = product.quantityEvidence.count ?: product.packQuantity ?: packCount(product.title)
+  if (!allowQuantityDifference) {
+    if (ebay.quantityEvidence.conflict || product.quantityEvidence.conflict) return true
+    if (countA != null && countB != null && countA != countB) return true
+    if (((countA ?: 1) > 1 && countB == null) ||
+        ((countB ?: 1) > 1 && countA == null)) return true
+  }
 
   val piecesA = ebay.pieceCount ?: pieceCountFromTitle(ebay.title)
   val piecesB = product.pieceCount ?: pieceCountFromTitle(product.title)
@@ -738,8 +848,12 @@ private fun variantConflict(ebay: EbayListing, product: AmazonProduct): Boolean 
   fun conflict(a: String, b: String): Boolean =
     knownValue(a).isNotBlank() && knownValue(b).isNotBlank() &&
       knownValue(a) != knownValue(b)
-  if (conflict(ebay.color, product.color) || conflict(ebay.size, product.size)) return true
-  if (accessoryOrBundle(ebay.title) != accessoryOrBundle(product.title)) return true
+  val sizeA = if (allowQuantityDifference) stripQuantity(ebay.size, removeLeading = false) else ebay.size
+  val sizeB = if (allowQuantityDifference) stripQuantity(product.size, removeLeading = false) else product.size
+  if (conflict(ebay.color, product.color) || conflict(sizeA, sizeB)) return true
+  val a = if (allowQuantityDifference) stripQuantity(ebay.title) else ebay.title
+  val b = if (allowQuantityDifference) stripQuantity(product.title) else product.title
+  if (accessoryOrBundle(a) != accessoryOrBundle(b)) return true
 
   val colorWords = setOf("black", "white", "red", "blue", "green", "pink",
     "purple", "yellow", "orange", "gray", "grey", "brown", "silver", "gold")
@@ -831,6 +945,61 @@ private fun findConfidentMatch(ebay: EbayListing, products: List<AmazonProduct>)
   return best
 }
 
+// A distinct, review-only match path: never weaken normal barcode/variant matching.
+private fun findQuantityMatches(ebay: EbayListing, products: List<AmazonProduct>): List<Match> {
+  val units = ebay.quantityEvidence.count ?: return emptyList()
+  if (units < 2 || ebay.quantityEvidence.conflict || !ebay.detailed ||
+      ebay.restricted || ebay.choiceListing || ebay.alternativeListing ||
+      alternativeListing(ebay.title, ebay.brand) ||
+      ebay.identifiers.size > 1 || ebay.ambiguousLot || mixedLot.containsMatchIn(ebay.title)) return emptyList()
+  val brandA = knownValue(ebay.brand)
+  val wordsA = quantityWords(ebay.title)
+  val modelsA = (ebay.models + ebay.model).map { modelValue(it) }.filter { it.isNotBlank() }.toSet()
+  val sizesA = measurementTokens(ebay.title)
+  val candidates = products.distinctBy { it.asin }.mapNotNull { p ->
+    val pack = p.quantityEvidence.count ?: return@mapNotNull null
+    val brandB = knownValue(p.brand)
+    val exactBrand = brandA.isNotBlank() && brandA == brandB
+    val titleBrand = brandA.isBlank() && brandB.isNotBlank() && containsPhrase(ebay.title, p.brand)
+    if (p.quantityEvidence.conflict || pack >= units || pack < 1 ||
+        (!exactBrand && !titleBrand) || alternativeListing(p.title, p.brand) ||
+        mixedLot.containsMatchIn(p.title) ||
+        variantConflict(ebay, p, allowQuantityDifference = true)) return@mapNotNull null
+    val sizesB = measurementTokens(p.title)
+    if (sizesA.isNotEmpty() && sizesB.isNotEmpty() && sizesA != sizesB) return@mapNotNull null
+    val modelsB = (p.models + p.model).map { modelValue(it) }.filter { it.isNotBlank() }.toSet()
+    val sameModel = modelsA.intersect(modelsB).isNotEmpty()
+    if (modelsA.isNotEmpty() && modelsB.isNotEmpty() && !sameModel) return@mapNotNull null
+    val sameBarcode = ebay.identifiers.intersect(p.identifiers.toSet()).isNotEmpty()
+    val wordsB = quantityWords(p.title)
+    val shared = wordsA.intersect(wordsB).size
+    val shorter = minOf(wordsA.size, wordsB.size)
+    val coverage = if (shorter > 0) shared.toDouble() / shorter else 0.0
+    val similarity = if (wordsA.size + wordsB.size > 0) 2.0 * shared / (wordsA.size + wordsB.size) else 0.0
+    val codesA = modelCodes(stripQuantity(ebay.title))
+    val codesB = modelCodes(stripQuantity(p.title))
+    if (!sameModel && !sameBarcode && codesA.isNotEmpty() && codesB.isNotEmpty() &&
+        codesA.intersect(codesB).isEmpty()) return@mapNotNull null
+    val strongIdentity = exactBrand && (sameModel || sameBarcode) && shared >= 2 && coverage >= 0.50
+    val titleIdentity = shared >= 3 && coverage >= 0.70 && similarity >= 0.55
+    if (!strongIdentity && !titleIdentity) return@mapNotNull null
+    val explanation = if (strongIdentity) "Brand and model/barcode evidence match"
+      else "Similar quantity-neutral title and brand"
+    Match(p, "$explanation; verify identical units and retail packaging",
+      if (strongIdentity) MatchConfidence.MEDIUM else MatchConfidence.LOW,
+      similarity + coverage + (if (strongIdentity) 3.0 else 0.0), QuantityPlan(units, pack))
+  }.sortedWith(compareByDescending<Match> { it.confidence.priority }.thenByDescending { it.score })
+  // Keep the strongest ASIN for each alternative pack size, up to five sizes per listing.
+  return candidates.groupBy { it.quantityPlan!!.amazonUnits }.values.map { samePack ->
+    val best = samePack.first()
+    if (samePack.size > 1 && samePack[1].confidence == best.confidence &&
+        best.score - samePack[1].score < 0.10)
+      best.copy(confidence = MatchConfidence.LOW,
+        reason = "Several similar ASINs for this pack size; verify product and packaging")
+    else best
+  }.take(5)
+}
+
 // Canonical GTINs compare across UPC/EAN/GTIN formats. Prefer the shorter
 // conventional query encoding for zero-padded UPC/EAN and a GTIN otherwise.
 private fun identifierPath(gtin: String): String {
@@ -843,16 +1012,20 @@ private fun identifierPath(gtin: String): String {
   return "amazon-search?identifier=$identifier&identifierType=$type&details=1&limit=20"
 }
 
-private suspend fun findScannerMatch(
+private suspend fun findScannerMatches(
   listing: EbayListing,
+  includeQuantity: Boolean,
   cache: MutableMap<String, List<AmazonProduct>>,
   stop: () -> Boolean,
   onStage: (String) -> Unit,
   onError: (String) -> Unit
-): Match? {
+): List<Match> {
   if (listing.choiceListing || listing.restricted || listing.alternativeListing ||
     alternativeListing(listing.title, listing.brand) ||
-    listing.identifiers.size > 1) return null
+    listing.identifiers.size > 1) return emptyList()
+  val lookForQuantities = includeQuantity && listing.detailed &&
+    !listing.quantityEvidence.conflict && (listing.quantityEvidence.count ?: 0) > 1 &&
+    !listing.ambiguousLot && !mixedLot.containsMatchIn(listing.title)
   val all = linkedMapOf<String, AmazonProduct>()
   suspend fun lookup(path: String, label: String) {
     if (stop()) throw ScanStoppedException()
@@ -876,7 +1049,7 @@ private suspend fun findScannerMatch(
   if (gtin != null) {
     lookup(identifierPath(gtin), "Checking exact barcode")
     val barcodeMatch = findConfidentMatch(listing, all.values.toList())
-    if (barcodeMatch?.confidence == MatchConfidence.HIGH) return barcodeMatch
+    if (!lookForQuantities && barcodeMatch?.confidence == MatchConfidence.HIGH) return listOf(barcodeMatch)
   }
   val brand = listing.brand.takeIf { knownValue(it).isNotBlank() }
   val model = (listing.models + listing.model).firstOrNull { modelValue(it).isNotBlank() }
@@ -885,12 +1058,23 @@ private suspend fun findScannerMatch(
     val b = URLEncoder.encode(brand, "UTF-8")
     lookup("amazon-search?q=$q&brand=$b&details=1&limit=20", "Checking brand and model")
     val modelMatch = findConfidentMatch(listing, all.values.toList())
-    if (modelMatch != null && modelMatch.confidence != MatchConfidence.LOW) return modelMatch
+    if (!lookForQuantities && modelMatch != null && modelMatch.confidence != MatchConfidence.LOW)
+      return listOf(modelMatch)
   }
   val title = URLEncoder.encode(listing.title, "UTF-8")
   // Title fallback searches a full result page, not just the first candidate.
   lookup("amazon-search?q=$title&details=1&limit=20", "Checking title candidates")
-  return findConfidentMatch(listing, all.values.toList())
+  if (lookForQuantities) {
+    val baseTitle = stripQuantity(listing.title)
+    if (baseTitle.isNotBlank() && baseTitle != listing.title) {
+      val q = URLEncoder.encode(baseTitle, "UTF-8")
+      lookup("amazon-search?q=$q&details=1&limit=20", "Checking other package sizes")
+    }
+  }
+  val products = all.values.toList()
+  val regular = listOfNotNull(findConfidentMatch(listing, products))
+  return if (lookForQuantities) (regular + findQuantityMatches(listing, products))
+    .distinctBy { it.product.asin } else regular
 }
 
 // Round-robin selection: one result from each query before moving on.
@@ -1152,10 +1336,16 @@ fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Un
         Column(Modifier.weight(1f)) {
           Text(result.amazon.title, style = MaterialTheme.typography.titleSmall)
           Text(
-            (if (result.matchConfidence == MatchConfidence.LOW)
+            (if (result.quantityPlan != null) "Hypothetical total lot profit: "
+            else if (result.matchConfidence == MatchConfidence.LOW)
               "Hypothetical profit: " else "Estimated net profit: ") + money(result.profit),
             color = if (result.profit >= 0) Color(0xFF16833B)
               else MaterialTheme.colorScheme.error)
+          result.quantityPlan?.let { plan ->
+            Text("Quantity-adjusted · ${plan.ebayUnits} units → ${plan.sellablePacks} × ${plan.amazonUnits}-pack")
+            Text("Per Amazon pack: ${money(result.profit / plan.sellablePacks)}")
+            Text("Manual packaging review required", color = MaterialTheme.colorScheme.error)
+          }
           Text("Margin: ${percent(result.margin)} · ROI: ${percent(result.roi)}")
           Text(if (result.amazon.rank != null)
             "Amazon rank: ${result.amazon.rank}" +
@@ -1217,11 +1407,27 @@ fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Un
         }
         HorizontalDivider()
         Text("ESTIMATED PROFIT BREAKDOWN", style = MaterialTheme.typography.titleSmall)
-        Text("Amazon selling price: ${money(result.sellingPrice)}")
+        val plan = result.quantityPlan
+        if (plan != null) {
+          Text("QUANTITY-ADJUSTED MATCH", style = MaterialTheme.typography.titleSmall)
+          Text("eBay units: ${plan.ebayUnits} · Amazon units per pack: ${plan.amazonUnits}")
+          Text("Complete Amazon packs: ${plan.sellablePacks} · Unsold units: ${plan.leftovers}")
+          Text("Per Amazon pack selling price: ${money(result.sellingPrice / plan.sellablePacks)}")
+          Text("Effective cost per sellable pack: ${money(result.buyingTotal / plan.sellablePacks)}")
+          Text("Per pack estimated net profit: ${money(result.profit / plan.sellablePacks)}")
+          Text("Entire eBay lot cost is included; leftover units are valued at zero.")
+          Text("Alternatives for the same eBay listing cannot be added together. Verify that each " +
+            "pack is the exact product, in the correct condition and packaging for the ASIN.",
+            color = MaterialTheme.colorScheme.error)
+        }
+        Text(if (plan != null) "Total hypothetical revenue: ${money(result.sellingPrice)}"
+          else "Amazon selling price: ${money(result.sellingPrice)}")
         Text("eBay item and shipping: ${money(result.buyingTotal)}")
         Text("Estimated Amazon fee (${percent(result.feePercent)}): ${money(result.estimatedFee)}")
-        Text("Other estimated costs: ${money(result.otherCosts)}")
-        Text("Estimated net profit: ${money(result.profit)}")
+        Text(if (plan != null) "Other estimated costs for all packs: ${money(result.otherCosts)}"
+          else "Other estimated costs: ${money(result.otherCosts)}")
+        Text(if (plan != null) "Estimated net profit for lot: ${money(result.profit)}"
+          else "Estimated net profit: ${money(result.profit)}")
         Text("Estimated profit margin: ${percent(result.margin)}")
         Text("Estimated ROI: ${percent(result.roi)}")
         Text("Offers returned: ${result.pricing.offerCount}")
@@ -1229,7 +1435,7 @@ fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Un
           "on a match. Offer prices and actual fees can change. Include applicable taxes, fulfillment " +
           "and other costs in your estimate.")
         Button(onClick = onUse, modifier = Modifier.fillMaxWidth()) {
-          Text("Use This Deal in Calculator")
+          Text(if (result.quantityPlan != null) "Use Total Lot in Calculator" else "Use This Deal in Calculator")
         }
       }
     }
@@ -1246,34 +1452,48 @@ class MainActivity : ComponentActivity() {
         val scope = rememberCoroutineScope()
         var savedDeals by remember { mutableStateOf(loadDeals(context).toList()) }
 
+        val prefs = remember { context.getSharedPreferences("FlipFinderSettings", Context.MODE_PRIVATE) }
+        fun setting(key: String, default: String): String = prefs.getString(key, default) ?: default
+
         // Scanner controls
-        var automaticMode by remember { mutableStateOf(true) }
-        var productSearch by remember { mutableStateOf("") }
-        var selectedCategories by remember { mutableStateOf(productCategories.toSet()) }
+        var automaticMode by remember { mutableStateOf(prefs.getBoolean("automaticMode", true)) }
+        var productSearch by remember { mutableStateOf(setting("productSearch", "")) }
+        var selectedCategories by remember {
+          mutableStateOf((prefs.getStringSet("selectedCategories", productCategories.toSet())
+            ?: productCategories.toSet()).intersect(productCategories.toSet()))
+        }
         var scanning by remember { mutableStateOf(false) }
         var stopRequested by remember { mutableStateOf(false) }
         var searchMessage by remember { mutableStateOf("") }
         var scannerResults by remember { mutableStateOf(listOf<ScannerDeal>()) }
         val expandedResults = remember { mutableStateMapOf<String, Boolean>() }
-        var scanLimit by remember { mutableStateOf(10) }
+        var scanLimit by remember { mutableStateOf(prefs.getInt("scanLimit", 10).takeIf { it in scanSizes } ?: 10) }
         var scanSizeMenu by remember { mutableStateOf(false) }
         var scannedCount by remember { mutableStateOf(0) }
         var candidateCount by remember { mutableStateOf(0) }
         var pricingStage by remember { mutableStateOf(false) }
-        var matchPriorityFilter by remember { mutableStateOf("Medium and High") }
-        var scannerFee by remember { mutableStateOf(AMAZON_FEE_PERCENT.toString()) }
-        var scannerOtherCosts by remember { mutableStateOf("0") }
+        var matchPriorityFilter by remember { mutableStateOf(setting("matchPriorityFilter", "Medium and High")) }
+        var scannerFee by remember { mutableStateOf(setting("scannerFee", AMAZON_FEE_PERCENT.toString())) }
+        var scannerOtherCosts by remember { mutableStateOf(setting("scannerOtherCosts", "0")) }
 
-        var useBuyingPriceRange by remember { mutableStateOf(false) }
-        var ebayPriceRange by remember { mutableStateOf(0f..500f) }
-        var useMinimumProfit by remember { mutableStateOf(false) }
-        var minimumScannerProfit by remember { mutableStateOf("10") }
-        var useMinimumMargin by remember { mutableStateOf(false) }
-        var minimumScannerMargin by remember { mutableStateOf("20") }
-        var requireBothFilters by remember { mutableStateOf(true) }
+        var useBuyingPriceRange by remember { mutableStateOf(prefs.getBoolean("useBuyingPriceRange", false)) }
+        var ebayPriceRange by remember {
+          val low = prefs.getFloat("buyingPriceLow", 0f).coerceIn(0f, 500f)
+          val high = prefs.getFloat("buyingPriceHigh", 500f).coerceIn(low, 500f)
+          mutableStateOf(low..high)
+        }
+        var useMinimumProfit by remember { mutableStateOf(prefs.getBoolean("useMinimumProfit", false)) }
+        var minimumScannerProfit by remember { mutableStateOf(setting("minimumScannerProfit", "10")) }
+        var useMinimumMargin by remember { mutableStateOf(prefs.getBoolean("useMinimumMargin", false)) }
+        var minimumScannerMargin by remember { mutableStateOf(setting("minimumScannerMargin", "20")) }
+        var requireBothFilters by remember { mutableStateOf(prefs.getBoolean("requireBothFilters", true)) }
 
-        var scannerSort by remember { mutableStateOf(ScannerSort.PROFIT) }
-        var scannerSortDescending by remember { mutableStateOf(true) }
+        var includeQuantityMatches by remember { mutableStateOf(prefs.getBoolean("includeQuantityMatches", true)) }
+        var scannerSort by remember {
+          mutableStateOf(ScannerSort.values().firstOrNull { it.name == setting("scannerSort", "PROFIT") }
+            ?: ScannerSort.PROFIT)
+        }
+        var scannerSortDescending by remember { mutableStateOf(prefs.getBoolean("scannerSortDescending", true)) }
         var sortMenuExpanded by remember { mutableStateOf(false) }
 
         // Manual Amazon search and price lookup
@@ -1301,11 +1521,53 @@ class MainActivity : ComponentActivity() {
         var saveMessage by remember { mutableStateOf("") }
 
         // Saved-deal filters
-        var filterMinimumProfit by remember { mutableStateOf("0") }
-        var filterMinimumROI by remember { mutableStateOf("0") }
-        var filterCategory by remember { mutableStateOf("All Categories") }
-        var sortDescending by remember { mutableStateOf(true) }
-        var targetProfit by remember { mutableStateOf("10") }
+        var filterMinimumProfit by remember { mutableStateOf(setting("filterMinimumProfit", "0")) }
+        var filterMinimumROI by remember { mutableStateOf(setting("filterMinimumROI", "0")) }
+        var filterCategory by remember { mutableStateOf(setting("filterCategory", "All Categories")) }
+        var sortDescending by remember { mutableStateOf(prefs.getBoolean("savedSortDescending", true)) }
+        var targetProfit by remember { mutableStateOf(setting("targetProfit", "10")) }
+
+        // Persist preferences after successful composition, including values for disabled filters.
+        // Live scans and result cards are not restored as settings.
+        val settingsSnapshot: List<Any> = listOf(
+          automaticMode, productSearch, selectedCategories, scanLimit, matchPriorityFilter,
+          scannerFee, scannerOtherCosts, useBuyingPriceRange, ebayPriceRange.start,
+          ebayPriceRange.endInclusive, useMinimumProfit, minimumScannerProfit,
+          useMinimumMargin, minimumScannerMargin, requireBothFilters, includeQuantityMatches,
+          scannerSort, scannerSortDescending, filterMinimumProfit, filterMinimumROI,
+          filterCategory, sortDescending, targetProfit
+        )
+        val lastSavedSnapshot = remember { arrayOfNulls<List<Any>>(1) }
+        SideEffect {
+          if (lastSavedSnapshot[0] != settingsSnapshot) {
+            prefs.edit()
+              .putBoolean("automaticMode", automaticMode)
+              .putString("productSearch", productSearch)
+              .putStringSet("selectedCategories", selectedCategories.toSet())
+              .putInt("scanLimit", scanLimit)
+              .putString("matchPriorityFilter", matchPriorityFilter)
+              .putString("scannerFee", scannerFee)
+              .putString("scannerOtherCosts", scannerOtherCosts)
+              .putBoolean("useBuyingPriceRange", useBuyingPriceRange)
+              .putFloat("buyingPriceLow", ebayPriceRange.start)
+              .putFloat("buyingPriceHigh", ebayPriceRange.endInclusive)
+              .putBoolean("useMinimumProfit", useMinimumProfit)
+              .putString("minimumScannerProfit", minimumScannerProfit)
+              .putBoolean("useMinimumMargin", useMinimumMargin)
+              .putString("minimumScannerMargin", minimumScannerMargin)
+              .putBoolean("requireBothFilters", requireBothFilters)
+              .putBoolean("includeQuantityMatches", includeQuantityMatches)
+              .putString("scannerSort", scannerSort.name)
+              .putBoolean("scannerSortDescending", scannerSortDescending)
+              .putString("filterMinimumProfit", filterMinimumProfit)
+              .putString("filterMinimumROI", filterMinimumROI)
+              .putString("filterCategory", filterCategory)
+              .putBoolean("savedSortDescending", sortDescending)
+              .putString("targetProfit", targetProfit)
+              .apply()
+            lastSavedSnapshot[0] = settingsSnapshot
+          }
+        }
 
         // Bulk entry
         var bulkText by remember { mutableStateOf("") }
@@ -1398,7 +1660,8 @@ class MainActivity : ComponentActivity() {
             "Medium and High" -> result.matchConfidence != MatchConfidence.LOW
             else -> true
           }
-          pricePass && filterPass && confidencePass
+          pricePass && filterPass && (if (result.quantityPlan != null)
+            includeQuantityMatches else confidencePass)
         }.let { results ->
           when (scannerSort) {
             ScannerSort.PROFIT -> if (scannerSortDescending)
@@ -1510,12 +1773,21 @@ class MainActivity : ComponentActivity() {
           HorizontalDivider()
           Text("Scanner cost estimates", style = MaterialTheme.typography.titleMedium)
           MoneyInput("Estimated Amazon fee (%)", scannerFee, !scanning) { scannerFee = it }
-          MoneyInput("Other estimated costs per item (\$)", scannerOtherCosts, !scanning) {
+          MoneyInput("Other estimated costs per Amazon sale (\$)", scannerOtherCosts, !scanning) {
             scannerOtherCosts = it
           }
           Text("The default 15% is an estimate, not an actual fee quote. Enter any additional costs. " +
             "Only clearly New eBay items with known shipping and USD offers are checked.")
 
+          HorizontalDivider()
+          Text("Quantity-adjusted matching", style = MaterialTheme.typography.titleMedium)
+          Row(verticalAlignment = Alignment.CenterVertically) {
+            Checkbox(includeQuantityMatches, { includeQuantityMatches = it }, enabled = !scanning)
+            Text("Include quantity-adjusted matches")
+          }
+          Text("Compare bulk eBay lots against smaller Amazon packs. Explicit counts and " +
+            "compatible product identities are required. Up to five alternative pack sizes per eBay listing are checked. " +
+            "Always review actual retail packaging.")
           HorizontalDivider()
           Text("Profit filters", style = MaterialTheme.typography.titleMedium)
           Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1542,15 +1814,16 @@ class MainActivity : ComponentActivity() {
               Text("Require either")
             }
           }
-          Text("If neither filter is enabled, no minimum profit or margin threshold is applied.")
+          Text("If neither filter is enabled, no minimum profit or margin threshold is applied. " +
+            "For quantity-adjusted matches, net profit is the total for the full eBay lot.")
           HorizontalDivider()
-          Text("Match priority filter", style = MaterialTheme.typography.titleMedium)
+          Text("Standard match priority filter", style = MaterialTheme.typography.titleMedium)
           CategoryPicker(
             matchPriorityFilter,
             { matchPriorityFilter = it },
             listOf("Medium and High", "High only", "All matches")
           )
-          Text("High priority requires a matching barcode. Medium priority requires an exact brand and catalog model. Low priority results need manual review. Conflicting variants and explicitly labeled substitutes are skipped.")
+          Text("High priority requires a matching barcode. Medium priority requires an exact brand and catalog model. Low priority results need manual review. Conflicting variants and explicitly labeled substitutes are skipped. Quantity-adjusted candidates are controlled separately by their checkbox and always require review.")
 
           Button(
             onClick = {
@@ -1563,6 +1836,7 @@ class MainActivity : ComponentActivity() {
                 val queries = if (mode) productCategories.filter { it in selectedCategories }
                   else listOf(productSearch.trim())
                 val limit = scanLimit
+                val quantityMode = includeQuantityMatches
                 val feeRate = validFee(scannerFee)
                 val extraCosts = nonnegative(scannerOtherCosts)
                 if (queries.isEmpty() || queries.any { it.isBlank() }) {
@@ -1680,8 +1954,8 @@ class MainActivity : ComponentActivity() {
                           continue
                         }
                         try {
-                          val match = findScannerMatch(
-                            listing, catalogCache,
+                          val matches = findScannerMatches(
+                            listing, quantityMode, catalogCache,
                             stop = { stopRequested },
                             onStage = { searchMessage = "$checking — $it" },
                             onError = {
@@ -1690,10 +1964,11 @@ class MainActivity : ComponentActivity() {
                             }
                           )
                           if (stopRequested) break
-                          if (match == null) {
+                          if (matches.isEmpty()) {
                             noMatch++
                           } else {
-                            pending.add(PendingMatch(candidate.copy(listing = listing), match))
+                            for (match in matches)
+                              pending.add(PendingMatch(candidate.copy(listing = listing), match))
                           }
                         } catch (e: ScanStoppedException) {
                           break
@@ -1737,18 +2012,21 @@ class MainActivity : ComponentActivity() {
                               val listing = row.candidate.listing
                               val shippingCost = listing.shipping ?: continue
                               val buyingTotal = listing.price + shippingCost
-                              val sellingPrice = offer.totalPrice
+                              val plan = row.match.quantityPlan
+                              val sales = plan?.sellablePacks ?: 1
+                              val sellingPrice = offer.totalPrice * sales
                               val fee = sellingPrice * feeRate / 100.0
-                              val profit = sellingPrice - buyingTotal - fee - extraCosts
+                              val allExtraCosts = extraCosts * sales
+                              val profit = sellingPrice - buyingTotal - fee - allExtraCosts
                               val margin = if (sellingPrice > 0.0)
                                 profit / sellingPrice * 100.0 else 0.0
-                              val investment = buyingTotal + fee + extraCosts
+                              val investment = buyingTotal + fee + allExtraCosts
                               val roi = if (investment > 0.0)
                                 profit / investment * 100.0 else 0.0
                               val deal = ScannerDeal(
                                 listing, row.match.product, pricing, buyingTotal,
-                                sellingPrice, fee, profit, margin, feeRate, extraCosts,
-                                roi, row.candidate.category, row.match.reason, row.match.confidence
+                                sellingPrice, fee, profit, margin, feeRate, allExtraCosts,
+                                roi, row.candidate.category, row.match.reason, row.match.confidence, plan
                               )
                               scannerResults = scannerResults + deal
                             }
@@ -1772,6 +2050,7 @@ class MainActivity : ComponentActivity() {
                         "${scannerResults.count { it.matchConfidence == MatchConfidence.HIGH }} high, " +
                         "${scannerResults.count { it.matchConfidence == MatchConfidence.MEDIUM }} medium, " +
                         "${scannerResults.count { it.matchConfidence == MatchConfidence.LOW }} low), " +
+                        "${scannerResults.count { it.quantityPlan != null }} quantity-adjusted candidates, " +
                         "$noMatch unmatched, " +
                         "$notNew non-New or unknown condition, $noShipping unknown shipping, " +
                         "$wrongCurrency non-USD, $ambiguousListings ambiguous variants, " +
@@ -1872,14 +2151,15 @@ class MainActivity : ComponentActivity() {
             }
 
             visibleScannerResults.forEach { result ->
-              val resultKey = listingKey(result.ebay)
+              val resultKey = listingKey(result.ebay) + "|" + result.amazon.asin
               key(resultKey) {
                 ScannerResultCard(
                   result = result,
                   expanded = expandedResults[resultKey] == true,
                   onExpand = { expandedResults[resultKey] = expandedResults[resultKey] != true },
                   onUse = {
-                    dealName = result.amazon.title
+                    val plan = result.quantityPlan
+                    dealName = result.amazon.title + (plan?.let { " — lot of ${it.sellablePacks} sellable packs" } ?: "")
                     ebayPrice = result.ebay.price.toString()
                     amazonPrice = result.sellingPrice.toString()
                     shipping = result.ebay.shipping?.toString() ?: "0"
@@ -1890,8 +2170,18 @@ class MainActivity : ComponentActivity() {
                     selectedAmazonAsin = result.amazon.asin
                     amazonPriceResult = result.pricing
                     dealCategory = result.category
-                    amazonPriceMessage = "Scanner offer price copied to calculator."
-                    saveMessage = "Selected ${result.matchConfidence.label.lowercase(Locale.US)} priority result. Verify the exact product before relying on the estimate."
+                    if (plan != null) {
+                      notes = "Quantity-adjusted estimate: ${plan.ebayUnits} eBay units, " +
+                        "${plan.amazonUnits} units per Amazon pack, ${plan.sellablePacks} complete packs, " +
+                        "${plan.leftovers} leftover units assigned zero revenue. Verify retail packaging."
+                      amazonPriceMessage = "Total hypothetical revenue for all complete packs copied to calculator."
+                    } else {
+                      if (notes.startsWith("Quantity-adjusted estimate:")) notes = ""
+                      amazonPriceMessage = "Scanner offer price copied to calculator."
+                    }
+                    saveMessage = if (plan != null) "Quantity-adjusted lot estimate copied. Verify the " +
+                      "unit, count, packaging and applicable costs before relying on it."
+                      else "Selected ${result.matchConfidence.label.lowercase(Locale.US)} priority result. Verify the exact product before relying on the estimate."
                   }
                 )
               }
