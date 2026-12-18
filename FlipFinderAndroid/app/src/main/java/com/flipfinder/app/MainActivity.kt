@@ -49,6 +49,76 @@ val productCategories = listOf(
   "Collectibles", "Automotive", "Health & Beauty", "Other"
 )
 
+// Automatic discovery uses ordinary product keywords and actual eBay US category IDs.
+// Each scan rotates product types. Quantity mode preferentially explores multi-unit titles.
+private data class DiscoverySeed(val term: String, val categoryId: String)
+private data class DiscoveryQuery(val keyword: String, val category: String, val categoryId: String? = null)
+private val discoverySeeds = mapOf(
+  "Electronics" to listOf(
+    DiscoverySeed("USB cable", "293"), DiscoverySeed("HDMI cable", "293"),
+    DiscoverySeed("keyboard cover", "58058"), DiscoverySeed("phone case", "9394"),
+    DiscoverySeed("mouse pad", "58058"), DiscoverySeed("screen protector", "9394")),
+  "Toys & Games" to listOf(
+    DiscoverySeed("board game", "220"), DiscoverySeed("jigsaw puzzle", "220"),
+    DiscoverySeed("building blocks", "220"), DiscoverySeed("toy cars", "220"),
+    DiscoverySeed("card game for kids", "220"), DiscoverySeed("wooden puzzle", "220")),
+  "Tools & Home Improvement" to listOf(
+    DiscoverySeed("tool organizer", "631"), DiscoverySeed("paint brush", "631"),
+    DiscoverySeed("drawer organizer", "159907"), DiscoverySeed("furniture felt pads", "159907"),
+    DiscoverySeed("storage hooks", "159907"), DiscoverySeed("sanding block", "631")),
+  "Home & Kitchen" to listOf(
+    DiscoverySeed("food storage containers", "20625"), DiscoverySeed("coffee filters", "20625"),
+    DiscoverySeed("baking mat", "20625"), DiscoverySeed("kitchen towel", "20625"),
+    DiscoverySeed("pillowcase", "11700"), DiscoverySeed("microfiber cloth", "11700")),
+  "Clothing & Shoes" to listOf(
+    DiscoverySeed("socks", "11450"), DiscoverySeed("gloves winter", "11450"),
+    DiscoverySeed("shoe laces", "11450"), DiscoverySeed("cotton t shirt", "11450"),
+    DiscoverySeed("beanie", "11450"), DiscoverySeed("fabric belt", "11450")),
+  "Sports & Outdoors" to listOf(
+    DiscoverySeed("tennis balls", "888"), DiscoverySeed("golf balls", "888"),
+    DiscoverySeed("yoga mat", "888"), DiscoverySeed("sports towel", "888"),
+    DiscoverySeed("badminton shuttlecocks", "888"), DiscoverySeed("basketball", "888")),
+  "Collectibles" to listOf(
+    DiscoverySeed("postcard", "1"), DiscoverySeed("collectible ornament", "1"),
+    DiscoverySeed("decorative figurine", "1"), DiscoverySeed("refrigerator magnet", "1"),
+    DiscoverySeed("collectible pin", "1"), DiscoverySeed("souvenir keychain", "1")),
+  "Automotive" to listOf(
+    DiscoverySeed("car cup holder", "6028"), DiscoverySeed("car seat organizer", "6028"),
+    DiscoverySeed("car floor mat", "6028"), DiscoverySeed("microfiber car towel", "6028"),
+    DiscoverySeed("car sun shade", "6028"), DiscoverySeed("car storage organizer", "6028")),
+  "Health & Beauty" to listOf(
+    DiscoverySeed("hair styling putty", "26395"), DiscoverySeed("shampoo", "26395"),
+    DiscoverySeed("hair brush", "26395"), DiscoverySeed("hair clips", "26395"),
+    DiscoverySeed("bar soap", "26395"), DiscoverySeed("washcloth", "26395")),
+  "Other" to listOf(
+    DiscoverySeed("pencils", "25298"), DiscoverySeed("notebooks", "25298"),
+    DiscoverySeed("craft felt", "14339"), DiscoverySeed("scrapbook paper", "14339"),
+    DiscoverySeed("pet brush", "1281"), DiscoverySeed("pet toy balls", "1281"))
+)
+private fun automaticDiscovery(
+  categories: Set<String>, limit: Int, quantityMode: Boolean
+): List<DiscoveryQuery> {
+  val selected = productCategories.filter { it in categories && it in discoverySeeds }
+  if (selected.isEmpty()) return emptyList()
+  val streamsPerCategory = when {
+    limit >= selected.size * 40 -> 4
+    limit >= selected.size * 20 -> 2
+    else -> 1
+  }
+  val seeds = selected.associateWith { discoverySeeds.getValue(it).shuffled() }
+  val suffixes = listOf("lot", "pack", "multipack").shuffled()
+  // Round-robin across categories before starting another stream from each category.
+  return (0 until streamsPerCategory).flatMap { stream ->
+    selected.map { category ->
+      val seed = seeds.getValue(category)[stream]
+      val bulk = quantityMode && stream != 1
+      val term = if (bulk) "${seed.term} ${suffixes[(if (stream == 0) 0 else stream - 1)]}"
+        else seed.term
+      DiscoveryQuery(term, category, seed.categoryId)
+    }
+  }
+}
+
 val inventoryStatuses = listOf(
   "Watching", "Purchased", "Listed on Amazon", "Sold", "Not Profitable"
 )
@@ -455,10 +525,17 @@ private data class EbaySearchPage(
   val listings: List<EbayListing>, val hasMore: Boolean, val fingerprint: String
 )
 
-private suspend fun searchEbayPage(query: String, limit: Int, offset: Int): EbaySearchPage {
+private suspend fun searchEbayPage(query: DiscoveryQuery, limit: Int, offset: Int): EbaySearchPage {
   require(limit in 1..EBAY_PAGE_MAX && offset in 0..9999 && offset % limit == 0)
-  val encoded = URLEncoder.encode(query, "UTF-8")
-  val json = workerGet("search?q=$encoded&limit=$limit&offset=$offset", 20000)
+  val encoded = URLEncoder.encode(query.keyword, "UTF-8")
+  val categoryParams = query.categoryId?.let { "&categoryId=$it&newOnly=1" }.orEmpty()
+  val json = workerGet("search?q=$encoded&limit=$limit&offset=$offset$categoryParams", 20000)
+  if (query.categoryId != null) {
+    val applied = json.optJSONObject("flipFinderSearch")
+    if (applied == null || applied.optString("categoryId") != query.categoryId ||
+        !applied.optBoolean("newOnly", false))
+      throw IllegalStateException("Automatic category filters unavailable. Update the discovery Worker first.")
+  }
   val items = json.optJSONArray("itemSummaries") ?: JSONArray()
   if (json.has("offset") && json.optInt("offset", -1) != offset)
     throw IllegalStateException("eBay page offset did not advance. Deploy the pagination Worker first.")
@@ -1053,6 +1130,15 @@ private fun identifierPath(gtin: String): String {
   return "amazon-search?identifier=$identifier&identifierType=$type&details=1&limit=20"
 }
 
+// Strip listing-marketing phrases only for catalog queries. Keep the original title
+// for identity, variant and quantity validation. Never remove "new formula".
+private fun cleanCatalogTitle(title: String): String {
+  return title.replace(Regex("""\b(?:brand[- ]new(?!\s+formula\b)|new in (?:the )?box|factory sealed|free shipping|fast (?:shipping|ship)|ships fast|(?:us|usa) seller|nib|bnib)\b""",
+      RegexOption.IGNORE_CASE), " ")
+    .replace(Regex("""\s+"""), " ").trim(' ', '-', ',', ':', '!', '|')
+    .ifBlank { title }
+}
+
 private suspend fun findScannerMatches(
   listing: EbayListing,
   includeQuantity: Boolean,
@@ -1068,8 +1154,10 @@ private suspend fun findScannerMatches(
     !listing.quantityEvidence.conflict && (listing.quantityEvidence.count ?: 0) > 1 &&
     !listing.ambiguousLot && !mixedLot.containsMatchIn(listing.title)
   val all = linkedMapOf<String, AmazonProduct>()
+  val attempted = mutableSetOf<String>()
   suspend fun lookup(path: String, label: String) {
     if (stop()) throw ScanStoppedException()
+    if (!attempted.add(path)) return
     onStage(label)
     try {
       val products = cache[path] ?: searchAmazonPath(path, stop) { onStage("$label — $it") }
@@ -1102,15 +1190,23 @@ private suspend fun findScannerMatches(
     if (!lookForQuantities && modelMatch != null && modelMatch.confidence != MatchConfidence.LOW)
       return listOf(modelMatch)
   }
-  val title = URLEncoder.encode(listing.title, "UTF-8")
-  // Title fallback searches a full result page, not just the first candidate.
-  lookup("amazon-search?q=$title&details=1&limit=20", "Checking title candidates")
+  suspend fun lookupTitle(title: String, label: String) {
+    if (title.isBlank()) return
+    val q = URLEncoder.encode(title, "UTF-8")
+    lookup("amazon-search?q=$q&details=1&limit=20", label)
+  }
+  val cleanedTitle = cleanCatalogTitle(listing.title)
+  // Catalog search uses the cleaned title, but matches are always verified against
+  // original listing evidence. Quantity-neutral search can find other pack sizes.
+  lookupTitle(cleanedTitle, "Checking catalog title candidates")
   if (lookForQuantities) {
-    val baseTitle = stripQuantity(listing.title)
-    if (baseTitle.isNotBlank() && baseTitle != listing.title) {
-      val q = URLEncoder.encode(baseTitle, "UTF-8")
-      lookup("amazon-search?q=$q&details=1&limit=20", "Checking other package sizes")
-    }
+    lookupTitle(stripQuantity(cleanedTitle), "Checking other package sizes")
+  }
+  val candidates = all.values.toList()
+  val hasMatch = findConfidentMatch(listing, candidates) != null ||
+    (lookForQuantities && findQuantityMatches(listing, candidates).isNotEmpty())
+  if (!hasMatch && cleanedTitle != listing.title) {
+    lookupTitle(listing.title, "Checking original title as fallback")
   }
   val products = all.values.toList()
   val regular = listOfNotNull(findConfidentMatch(listing, products))
@@ -1794,6 +1890,8 @@ class MainActivity : ComponentActivity() {
               modifier = Modifier.fillMaxWidth(), enabled = !scanning)
           } else {
             Text("Choose categories")
+            Text("Automatic searches rotate product keywords within each selected category. " +
+              "Quantity matching prioritizes multipack and lot searches. Each scan explores a sample, not the entire catalog.")
             Row(verticalAlignment = Alignment.CenterVertically) {
               Checkbox(selectedCategories.size == productCategories.size, {
                 selectedCategories = if (it) productCategories.toSet() else emptySet()
@@ -1907,13 +2005,13 @@ class MainActivity : ComponentActivity() {
               } else {
                 // Capture the selected settings so changes cannot affect a running scan.
                 val mode = automaticMode
-                val queries = if (mode) productCategories.filter { it in selectedCategories }
-                  else listOf(productSearch.trim())
                 val limit = scanLimit
                 val quantityMode = includeQuantityMatches
+                val queries = if (mode) automaticDiscovery(selectedCategories, limit, quantityMode)
+                  else listOf(DiscoveryQuery(productSearch.trim(), "Other"))
                 val feeRate = validFee(scannerFee)
                 val extraCosts = nonnegative(scannerOtherCosts)
-                if (queries.isEmpty() || queries.any { it.isBlank() }) {
+                if (queries.isEmpty() || queries.any { it.keyword.isBlank() }) {
                   searchMessage = "Select at least one category or enter a keyword."
                 } else if (feeRate == null || extraCosts == null) {
                   searchMessage = "Enter a fee from 0–100% and nonnegative other costs."
@@ -1964,19 +2062,18 @@ class MainActivity : ComponentActivity() {
                           if (stopRequested || haltReason.isNotBlank() || searchPages >= pageBudget) break
                           if (!active[index]) continue
                           val offset = offsets[index]
-                          searchMessage = "Discovering eBay: $query · page ${offset / pageSize + 1} · $uniqueCandidates/$limit unique"
+                          searchMessage = "Discovering eBay: ${query.category} · ${query.keyword} · page ${offset / pageSize + 1} · $uniqueCandidates/$limit unique"
                           try {
                             searchPages++
                             val page = searchEbayPage(query, pageSize, offset)
                             if (stopRequested) break
                             if (page.fingerprint.isNotBlank() && !fingerprints[index].add(page.fingerprint)) {
                               categoryErrors++
-                              lastError = "Repeated eBay page for $query; pagination stopped for this query."
+                              lastError = "Repeated eBay page for ${query.keyword}; pagination stopped for this query."
                               active[index] = false
                               continue
                             }
-                            val category = if (mode) query else "Other"
-                            groups[index].addAll(page.listings.map { ScanCandidate(it, category) })
+                            groups[index].addAll(page.listings.map { ScanCandidate(it, query.category) })
                             offsets[index] += pageSize
                             active[index] = page.hasMore && offsets[index] < 10000
                             uniqueCandidates = balancedCandidates(groups, limit).size
@@ -2202,7 +2299,7 @@ class MainActivity : ComponentActivity() {
                       searchMessage = (if (stopRequested) "Scan stopped."
                         else if (haltReason.isNotBlank()) "Scan ended early: $haltReason"
                         else "Scan finished.") +
-                        " Checked $checked of ${candidates.size} unique discovered eBay listings (limit $limit, $searchPages pages). " +
+                        " Checked $checked of ${candidates.size} unique discovered eBay listings (limit $limit, $searchPages pages, ${queries.size} search streams). " +
                         (if (pageBudgetReached) "Discovery page safety limit reached. " else "") +
                         "${scannerResults.size} potential matches (" +
                         "${scannerResults.count { it.matchConfidence == MatchConfidence.HIGH }} high, " +
