@@ -1757,7 +1757,6 @@ private suspend fun fetchAmazonPriceBatch(
   }
   return BatchPriceResult(prices, errors, unassignedError, throttled)
 }
-
 private fun parseAmazonPriceResponse(first: JSONObject): AmazonPriceResult {
   val statusCode = first.optJSONObject("status")?.optInt("statusCode", 0) ?: 0
   if (statusCode !in 200..299) {
@@ -2505,7 +2504,44 @@ fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Un
         MetricLine("ASIN", result.amazon.asin)
         if (result.amazon.brand.isNotBlank()) Text("Brand: ${result.amazon.brand}", style = MaterialTheme.typography.bodySmall)
         if (result.amazon.model.isNotBlank()) Text("Model: ${result.amazon.model}", style = MaterialTheme.typography.bodySmall)
-        val modelRefs = otherModelReferences(re        MetricLine("eBay cost with shipping", money(result.buyingTotal))
+        val modelRefs = otherModelReferences(result.amazon.model, result.amazon.models)
+        if (modelRefs.isNotEmpty()) Text("Other model references: ${modelRefs.joinToString(", ")}", style = MaterialTheme.typography.bodySmall)
+        if (result.amazon.identifiers.isNotEmpty()) Text("GTIN: ${result.amazon.identifiers.joinToString(", ")}", style = MaterialTheme.typography.bodySmall)
+        (result.amazon.quantityEvidence.count ?: result.amazon.packQuantity)?.let { MetricLine("Units per pack", it.toString()) }
+        if (result.amazon.quantityPlanTitleCount() != null && result.amazon.quantityEvidence.count == result.amazon.quantityPlanTitleCount())
+          Text("Pack size inferred from title wording.", style = MaterialTheme.typography.bodySmall)
+        result.amazon.pieceCount?.let { MetricLine("Piece count", it.toString()) }
+        AmazonRankLines(result.amazon)
+        ProductLink("Open Amazon product", result.amazon.url)
+        result.pricing.lowestOffer?.let { lowest ->
+          Text("Lowest New offer · ${lowest.fulfillment}", style = MaterialTheme.typography.titleSmall)
+          MetricLine("Item price", money(lowest.listingPrice))
+          MetricLine("Shipping", money(lowest.shipping))
+          MetricLine("Total", money(lowest.totalPrice))
+        }
+        val fba = result.pricing.lowestFba
+        val fbm = result.pricing.lowestFbm
+        fba?.let {
+          val scenario = result.atPrice(it.totalPrice, EstimateBasis.CURRENT, "FBA")
+          MetricLine("FBA price / profit per pack", "${money(it.totalPrice)} / ${money(scenario.profitPerSale)}")
+        }
+        fbm?.let {
+          val scenario = result.atPrice(it.totalPrice, EstimateBasis.CURRENT, "FBM")
+          MetricLine("FBM price / profit per pack", "${money(it.totalPrice)} / ${money(scenario.profitPerSale)}")
+        }
+        if (result.pricing.noCurrentOffer) Text("No current offer returned. Not proof that all sellers are absent.",
+          style = MaterialTheme.typography.bodySmall)
+        result.pricing.featuredPrice?.let { MetricLine("Featured offer reference", money(it)) }
+        MetricLine("Offers returned", result.pricing.offerCount.toString())
+      }
+      HorizontalDivider()
+      CompactHeader("Profit breakdown", breakdownExpanded, { breakdownExpanded = !breakdownExpanded })
+      if (breakdownExpanded && !result.hasEstimate) {
+        Text("Profit cannot be estimated without a current offer or sufficient dated history.", style = MaterialTheme.typography.bodySmall)
+      }
+      if (breakdownExpanded && result.hasEstimate) {
+        MetricLine(if (result.basis == EstimateBasis.HISTORICAL) "Scenario total revenue" else "Total revenue", money(result.sellingPrice))
+        MetricLine("eBay cost with shipping", money(result.buyingTotal))
         MetricLine("Amazon fees (${percent(result.feePercent)})", money(result.estimatedFee))
         MetricLine("Other estimated costs", money(result.otherCosts))
         if (plan != null) {
@@ -4707,4 +4743,72 @@ class MainActivity : ComponentActivity() {
                   val updated = savedDeals.toMutableList()
                   updated[index] = Deal(editName, buy, sale, ship, fee, extra,
                     editCategory, editEbayUrl, editAmazonUrl, editNotes, editStatus)
-          
+                  persist(updated)
+                  editingDeal = null
+                } else {
+                  editMessage = "Enter a product name and valid nonnegative prices and costs. Fee must be 0–100%."
+                }
+              }) { Text("Save Changes") }
+            },
+            dismissButton = { TextButton(onClick = { editingDeal = null }) { Text("Cancel") } }
+          )
+        }
+
+        // -----------------------------------------------------
+        // DELETE DEAL DIALOG
+        // -----------------------------------------------------
+        if (deleteDeal != null) {
+          AlertDialog(
+            onDismissRequest = { deleteDeal = null },
+            title = { Text("Delete Deal?") },
+            text = { Text("Are you sure you want to delete ${deleteDeal?.name}?") },
+            confirmButton = {
+              TextButton(onClick = {
+                val updated = savedDeals.toMutableList()
+                updated.remove(deleteDeal)
+                persist(updated)
+                deleteDeal = null
+              }) { Text("Confirm Delete") }
+            },
+            dismissButton = { TextButton(onClick = { deleteDeal = null }) { Text("Cancel") } }
+          )
+        }
+      }
+    }
+  }
+  private fun showCrashDiagnostic(report: String) {
+    val padding = (20 * resources.displayMetrics.density).toInt()
+    val container = LinearLayout(this).apply {
+      orientation = LinearLayout.VERTICAL
+      setBackgroundColor(android.graphics.Color.WHITE)
+      setPadding(padding, padding * 2, padding, padding * 2)
+    }
+    container.addView(TextView(this).apply {
+      text = "FlipFinder startup diagnostic"
+      textSize = 21f
+      setTextColor(android.graphics.Color.BLACK)
+    })
+    container.addView(TextView(this).apply {
+      text = "The previous session ended unexpectedly. Your saved deals and settings have not been cleared. Copy the report below if you need help."
+      textSize = 15f
+      setTextColor(android.graphics.Color.BLACK)
+      setPadding(0, padding / 2, 0, padding / 2)
+    })
+    container.addView(TextView(this).apply {
+      text = report
+      textSize = 12f
+      setTextColor(android.graphics.Color.BLACK)
+      setTextIsSelectable(true)
+    })
+    container.addView(AndroidButton(this).apply {
+      text = "Try opening FlipFinder again"
+      setOnClickListener { CrashDiagnostics.clear(this@MainActivity); recreate() }
+    })
+    val scroll = ScrollView(this).apply {
+      setBackgroundColor(android.graphics.Color.WHITE)
+      addView(container)
+    }
+    setContentView(scroll)
+  }
+}
+
