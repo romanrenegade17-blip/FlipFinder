@@ -38,7 +38,10 @@ import java.util.Locale
 private const val WORKER_URL =
   "https://flipfinder-api.timsgleasman.workers.dev/"
 private const val AMAZON_FEE_PERCENT = 15.0
-private val scanSizes = listOf(10, 20, 30, 50)
+private val scanSizes = listOf(10, 20, 30, 50, 100, 200, 300, 500)
+private const val EBAY_PAGE_MAX = 50
+private const val SCAN_WAVE_SIZE = 50
+private const val RESULT_DISPLAY_STEP = 50
 
 val productCategories = listOf(
   "Electronics", "Toys & Games", "Tools & Home Improvement",
@@ -159,7 +162,8 @@ private data class PendingMatch(val candidate: ScanCandidate, val match: Match)
 private data class BatchPriceResult(
   val prices: Map<String, AmazonPriceResult>,
   val errors: Map<String, String>,
-  val unassignedError: String
+  val unassignedError: String,
+  val throttled: Boolean = false
 )
 
 enum class ScannerSort {
@@ -447,13 +451,24 @@ private suspend fun pacedAmazonGet(
 }
 
 
-suspend fun searchEbay(query: String, limit: Int = 10): List<EbayListing> {
+private data class EbaySearchPage(
+  val listings: List<EbayListing>, val hasMore: Boolean, val fingerprint: String
+)
+
+private suspend fun searchEbayPage(query: String, limit: Int, offset: Int): EbaySearchPage {
+  require(limit in 1..EBAY_PAGE_MAX && offset in 0..9999 && offset % limit == 0)
   val encoded = URLEncoder.encode(query, "UTF-8")
-  val json = workerGet("search?q=$encoded&limit=${limit.coerceIn(1, 50)}", 20000)
+  val json = workerGet("search?q=$encoded&limit=$limit&offset=$offset", 20000)
   val items = json.optJSONArray("itemSummaries") ?: JSONArray()
+  if (json.has("offset") && json.optInt("offset", -1) != offset)
+    throw IllegalStateException("eBay page offset did not advance. Deploy the pagination Worker first.")
+  val pageKeys = mutableListOf<String>()
   val results = mutableListOf<EbayListing>()
   for (i in 0 until items.length()) {
     val item = items.optJSONObject(i) ?: continue
+    pageKeys.add(item.optString("itemId", "").ifBlank {
+      item.optString("itemWebUrl", "").ifBlank { item.optString("title", "") }
+    })
     val priceObject = item.optJSONObject("price") ?: continue
     val price = nonnegative(priceObject.optString("value")) ?: continue
     val currency = priceObject.optString("currency", "")
@@ -490,7 +505,12 @@ suspend fun searchEbay(query: String, limit: Int = 10): List<EbayListing> {
       )
     )
   }
-  return results
+  val next = json.optString("next", "").takeIf { it.isNotBlank() && it != "null" }
+  val total = json.optInt("total", -1)
+  val hasMore = items.length() > 0 && offset + limit < 10000 &&
+    (next != null || (items.length() >= limit && (total < 0 || offset + limit < total)))
+  // Keep the fingerprint based on raw items, not only those with usable prices.
+  return EbaySearchPage(results, hasMore, pageKeys.joinToString("|"))
 }
 
 private fun ebayShipping(item: JSONObject, currency: String): Double? {
@@ -1147,9 +1167,15 @@ private suspend fun fetchAmazonPriceBatch(
   val prices = mutableMapOf<String, AmazonPriceResult>()
   val errors = mutableMapOf<String, String>()
   var unassignedError = ""
+  var throttled = false
   val seen = mutableSetOf<String>()
   for (i in 0 until responses.length()) {
     val response = responses.optJSONObject(i) ?: continue
+    val responseStatus = response.optJSONObject("status")?.optInt("statusCode", 0) ?: 0
+    val detailCode = response.optJSONObject("body")?.optJSONArray("errors")
+      ?.optJSONObject(0)?.optString("code", "").orEmpty()
+    if (responseStatus == 429 || detailCode.equals("QuotaExceeded", true) ||
+      detailCode.equals("TooManyRequests", true)) throttled = true
     val asin = response.optJSONObject("body")?.optString("asin", "")
       ?.trim()?.uppercase(Locale.US).orEmpty()
     // Never assume the array order corresponds to the input ASINs.
@@ -1171,7 +1197,7 @@ private suspend fun fetchAmazonPriceBatch(
       errors[asin] = e.message.orEmpty().take(180)
     }
   }
-  return BatchPriceResult(prices, errors, unassignedError)
+  return BatchPriceResult(prices, errors, unassignedError, throttled)
 }
 
 private fun parseAmazonPriceResponse(first: JSONObject): AmazonPriceResult {
@@ -1511,6 +1537,7 @@ class MainActivity : ComponentActivity() {
         var stopRequested by remember { mutableStateOf(false) }
         var searchMessage by remember { mutableStateOf("") }
         var scannerResults by remember { mutableStateOf(listOf<ScannerDeal>()) }
+        var resultDisplayLimit by remember { mutableStateOf(RESULT_DISPLAY_STEP) }
         val expandedResults = remember { mutableStateMapOf<String, Boolean>() }
         var scanLimit by remember { mutableStateOf(prefs.getInt("scanLimit", 10).takeIf { it in scanSizes } ?: 10) }
         var scanSizeMenu by remember { mutableStateOf(false) }
@@ -1798,7 +1825,8 @@ class MainActivity : ComponentActivity() {
               }
             }
           }
-          Text("Category searches share the scan limit. Actual listing counts depend on the server.")
+          Text("Category searches share the scan limit. Unique listings are collected across pages. " +
+            "Large scans take longer; priced results are displayed in groups as the scan progresses.")
 
           HorizontalDivider()
           Text("eBay buying price range", style = MaterialTheme.typography.titleMedium)
@@ -1893,6 +1921,7 @@ class MainActivity : ComponentActivity() {
                   scanning = true
                   stopRequested = false
                   scannerResults = emptyList()
+                  resultDisplayLimit = RESULT_DISPLAY_STEP
                   expandedResults.clear()
                   scannedCount = 0
                   candidateCount = 0
@@ -1914,187 +1943,267 @@ class MainActivity : ComponentActivity() {
                     var pricingErrors = 0
                     var categoryErrors = 0
                     var lastError = ""
+                    var haltReason = ""
+                    var searchPages = 0
                     try {
-                      val groups = mutableListOf<List<ScanCandidate>>()
-                      // One request per category, then round-robin sampling.
-                      // For a single keyword, ask for the selected scan size.
-                      val perQuery = if (queries.size == 1) limit else
-                        maxOf(10, (limit + queries.size - 1) / queries.size)
-                      for ((index, query) in queries.withIndex()) {
-                        if (stopRequested) break
-                        searchMessage = "Searching eBay: $query (${index + 1}/${queries.size})"
-                        try {
-                          val found = searchEbay(query, perQuery)
-                          if (stopRequested) break
-                          val category = if (mode) query else "Other"
-                          groups.add(found.map { ScanCandidate(it, category) })
-                        } catch (e: CancellationException) {
-                          throw e
-                        } catch (e: Exception) {
-                          categoryErrors++
-                          lastError = e.message.orEmpty().take(160)
-                        }
-                      }
-
-                      val candidates = balancedCandidates(groups, limit)
-                      candidateCount = candidates.size
-
-                      val pending = mutableListOf<PendingMatch>()
-                      val catalogCache = mutableMapOf<String, List<AmazonProduct>>()
-                      for (candidate in candidates) {
-                        if (stopRequested) break
-                        var listing = candidate.listing
-                        checked++
-                        scannedCount = checked
-                        val checking = "Checking $checked of ${candidates.size}: ${listing.title}"
-                        searchMessage = checking
-                        if (listing.restricted) {
-                          restrictedListings++
-                          continue
-                        }
-                        if (listing.alternativeListing || alternativeListing(listing.title, listing.brand)) {
-                          alternativeListings++
-                          continue
-                        }
-                        if (!isFactoryNew(listing)) {
-                          notNew++
-                          continue
-                        }
-                        if (listing.currency != "USD") {
-                          wrongCurrency++
-                          continue
-                        }
-                        try {
-                          searchMessage = "$checking — fetching eBay product details"
-                          listing = fetchEbayDetails(listing)
-                          detailSuccesses++
-                        } catch (e: CancellationException) {
-                          throw e
-                        } catch (e: Exception) {
-                          detailErrors++
-                          lastError = e.message.orEmpty().take(200)
-                        }
-                        if (stopRequested) break
-                        if (listing.restricted) {
-                          restrictedListings++
-                          continue
-                        }
-                        if (listing.alternativeListing || alternativeListing(listing.title, listing.brand)) {
-                          alternativeListings++
-                          continue
-                        }
-                        if (!isFactoryNew(listing)) {
-                          notNew++
-                          continue
-                        }
-                        if (listing.currency != "USD") {
-                          wrongCurrency++
-                          continue
-                        }
-                        if (listing.choiceListing || listing.identifiers.size > 1) {
-                          ambiguousListings++
-                          continue
-                        }
-                        if (listing.shipping == null) {
-                          noShipping++
-                          continue
-                        }
-                        try {
-                          val matches = findScannerMatches(
-                            listing, quantityMode, catalogCache,
-                            stop = { stopRequested },
-                            onStage = { searchMessage = "$checking — $it" },
-                            onError = {
-                              catalogErrors++
-                              lastError = it
-                            }
-                          )
-                          if (stopRequested) break
-                          if (matches.isEmpty()) {
-                            noMatch++
-                          } else {
-                            for (match in matches)
-                              pending.add(PendingMatch(candidate.copy(listing = listing), match))
-                          }
-                        } catch (e: ScanStoppedException) {
-                          break
-                        } catch (e: CancellationException) {
-                          throw e
-                        } catch (e: Exception) {
-                          // A retry-exhausted throttling error was already counted by lookup.
-                          if (e !is WorkerRequestException || !e.throttled) catalogErrors++
-                          lastError = e.message.orEmpty().take(200)
-                        }
-                      }
-
-                      // One price request per group of up to 20 unique ASINs.
-                      // Multiple eBay listings for the same ASIN share its pricing.
-                      val byAsin = pending.groupBy { it.match.product.asin.uppercase(Locale.US) }
-                      val batches = byAsin.keys.chunked(20)
-                      var unpricedOnStop = 0
-                      pricingStage = batches.isNotEmpty() && !stopRequested
-                      for ((batchIndex, asins) in batches.withIndex()) {
-                        if (stopRequested) break
-                        val batchLabel = "Pricing batch ${batchIndex + 1} of ${batches.size} (${asins.size} products)"
-                        searchMessage = batchLabel
-                        try {
-                          val batch = fetchAmazonPriceBatch(
-                            asins,
-                            stop = { stopRequested },
-                            onWait = { searchMessage = "$batchLabel — $it" }
-                          )
-                          if (stopRequested) break
-                          for (asin in asins) {
-                            val rows = byAsin[asin].orEmpty()
-                            val pricing = batch.prices[asin]
-                            val offer = pricing?.lowestOffer
-                            if (pricing == null || offer == null) {
-                              pricingErrors += rows.size
-                              lastError = batch.errors[asin]
-                                ?: batch.unassignedError.ifBlank { "No valid pricing returned for $asin" }
+                      // Each query retains its own offset and fixed page size.
+                      // Revisit queries round-robin; deduplicate globally before checking.
+                      val groups = List(queries.size) { mutableListOf<ScanCandidate>() }
+                      val offsets = IntArray(queries.size)
+                      val active = BooleanArray(queries.size) { true }
+                      val fingerprints = List(queries.size) { mutableSetOf<String>() }
+                      val pageSize = minOf(EBAY_PAGE_MAX,
+                        if (queries.size == 1) limit else maxOf(10, (limit + queries.size - 1) / queries.size))
+                      // Bounded discovery protects against repeated/empty/overlapping pages.
+                      val pageBudget = minOf(100, maxOf(20,
+                        3 * ((limit + pageSize - 1) / pageSize) + queries.size))
+                      var uniqueCandidates = 0
+                      while (!stopRequested && haltReason.isBlank() && active.any { it } &&
+                        uniqueCandidates < limit && searchPages < pageBudget) {
+                        for ((index, query) in queries.withIndex()) {
+                          if (stopRequested || haltReason.isNotBlank() || searchPages >= pageBudget) break
+                          if (!active[index]) continue
+                          val offset = offsets[index]
+                          searchMessage = "Discovering eBay: $query · page ${offset / pageSize + 1} · $uniqueCandidates/$limit unique"
+                          try {
+                            searchPages++
+                            val page = searchEbayPage(query, pageSize, offset)
+                            if (stopRequested) break
+                            if (page.fingerprint.isNotBlank() && !fingerprints[index].add(page.fingerprint)) {
+                              categoryErrors++
+                              lastError = "Repeated eBay page for $query; pagination stopped for this query."
+                              active[index] = false
                               continue
                             }
-                            for (row in rows) {
-                              val listing = row.candidate.listing
-                              val shippingCost = listing.shipping ?: continue
-                              val buyingTotal = listing.price + shippingCost
-                              val plan = row.match.quantityPlan
-                              val sales = plan?.sellablePacks ?: 1
-                              val sellingPrice = offer.totalPrice * sales
-                              val fee = sellingPrice * feeRate / 100.0
-                              val allExtraCosts = extraCosts * sales
-                              val allocatedBuyingCost = if (plan != null)
-                                buyingTotal * ((plan.sellablePacks * plan.amazonUnits).toDouble() / plan.ebayUnits)
-                                else buyingTotal
-                              val profit = sellingPrice - allocatedBuyingCost - fee - allExtraCosts
-                              val margin = if (sellingPrice > 0.0)
-                                profit / sellingPrice * 100.0 else 0.0
-                              val investment = allocatedBuyingCost + fee + allExtraCosts
-                              val roi = if (investment > 0.0)
-                                profit / investment * 100.0 else 0.0
-                              val deal = ScannerDeal(
-                                listing, row.match.product, pricing, buyingTotal,
-                                sellingPrice, fee, profit, margin, feeRate, allExtraCosts,
-                                roi, row.candidate.category, row.match.reason, row.match.confidence, plan
-                              )
-                              scannerResults = scannerResults + deal
-                            }
+                            val category = if (mode) query else "Other"
+                            groups[index].addAll(page.listings.map { ScanCandidate(it, category) })
+                            offsets[index] += pageSize
+                            active[index] = page.hasMore && offsets[index] < 10000
+                            uniqueCandidates = balancedCandidates(groups, limit).size
+                            candidateCount = uniqueCandidates
+                          } catch (e: CancellationException) {
+                            throw e
+                          } catch (e: Exception) {
+                            categoryErrors++
+                            lastError = e.message.orEmpty().take(160)
+                            active[index] = false
+                            if (e is WorkerRequestException && e.throttled)
+                              haltReason = "eBay request allowance reached; no further discovery requests sent."
                           }
-                        } catch (e: ScanStoppedException) {
-                          break
-                        } catch (e: CancellationException) {
-                          throw e
-                        } catch (e: Exception) {
-                          pricingErrors += asins.sumOf { byAsin[it].orEmpty().size }
-                          lastError = e.message.orEmpty().take(200)
                         }
                       }
-                      if (stopRequested) {
-                        unpricedOnStop = (pending.size - scannerResults.size - pricingErrors).coerceAtLeast(0)
-                      }
+                      val candidates = balancedCandidates(groups, limit)
+                      candidateCount = candidates.size
+                      val pageBudgetReached = searchPages >= pageBudget && candidates.size < limit && active.any { it }
 
-                      searchMessage = (if (stopRequested) "Scan stopped." else "Scan finished.") +
-                        " Checked $checked of ${candidates.size} available eBay listings. " +
+                      // Price completed waves as the scan runs and reuse catalog/price
+                      // results within this scan rather than asking again for the same ASIN.
+                      val catalogCache = mutableMapOf<String, List<AmazonProduct>>()
+                      val priceCache = mutableMapOf<String, AmazonPriceResult>()
+                      val priceFailureCache = mutableMapOf<String, String>()
+                      var pendingTotal = 0
+                      var unpricedOnStop = 0
+                      for ((waveIndex, wave) in candidates.chunked(SCAN_WAVE_SIZE).withIndex()) {
+                        if (stopRequested || haltReason.isNotBlank()) break
+                        val pending = mutableListOf<PendingMatch>()
+                        pricingStage = false
+                        for (candidate in wave) {
+                          if (stopRequested) break
+                          var listing = candidate.listing
+                          checked++
+                          scannedCount = checked
+                          val checking = "Checking $checked of ${candidates.size}: ${listing.title}"
+                          searchMessage = checking
+                          if (listing.restricted) {
+                            restrictedListings++
+                            continue
+                          }
+                          if (listing.alternativeListing || alternativeListing(listing.title, listing.brand)) {
+                            alternativeListings++
+                            continue
+                          }
+                          if (!isFactoryNew(listing)) {
+                            notNew++
+                            continue
+                          }
+                          if (listing.currency != "USD") {
+                            wrongCurrency++
+                            continue
+                          }
+                          try {
+                            searchMessage = "$checking — fetching eBay product details"
+                            listing = fetchEbayDetails(listing)
+                            detailSuccesses++
+                          } catch (e: CancellationException) {
+                            throw e
+                          } catch (e: Exception) {
+                            detailErrors++
+                            lastError = e.message.orEmpty().take(200)
+                            if (e is WorkerRequestException && e.throttled) {
+                              haltReason = "eBay detail request allowance reached."
+                              break
+                            }
+                          }
+                          if (stopRequested) break
+                          if (listing.restricted) {
+                            restrictedListings++
+                            continue
+                          }
+                          if (listing.alternativeListing || alternativeListing(listing.title, listing.brand)) {
+                            alternativeListings++
+                            continue
+                          }
+                          if (!isFactoryNew(listing)) {
+                            notNew++
+                            continue
+                          }
+                          if (listing.currency != "USD") {
+                            wrongCurrency++
+                            continue
+                          }
+                          if (listing.choiceListing || listing.identifiers.size > 1) {
+                            ambiguousListings++
+                            continue
+                          }
+                          if (listing.shipping == null) {
+                            noShipping++
+                            continue
+                          }
+                          try {
+                            val matches = findScannerMatches(
+                              listing, quantityMode, catalogCache,
+                              stop = { stopRequested },
+                              onStage = { searchMessage = "$checking — $it" },
+                              onError = {
+                                catalogErrors++
+                                lastError = it
+                              }
+                            )
+                            if (stopRequested) break
+                            if (matches.isEmpty()) {
+                              noMatch++
+                            } else {
+                              for (match in matches) {
+                                pending.add(PendingMatch(candidate.copy(listing = listing), match))
+                                pendingTotal++
+                              }
+                            }
+                          } catch (e: ScanStoppedException) {
+                            break
+                          } catch (e: CancellationException) {
+                            throw e
+                          } catch (e: Exception) {
+                            // A retry-exhausted throttling error was already counted by lookup.
+                            if (e !is WorkerRequestException || !e.throttled) catalogErrors++
+                            lastError = e.message.orEmpty().take(200)
+                            if (e is WorkerRequestException && e.throttled) {
+                              haltReason = "Amazon catalog request allowance reached after retry."
+                              break
+                            }
+                          }
+                        }
+
+                        val byAsin = pending.groupBy { it.match.product.asin.uppercase(Locale.US) }
+                        fun applyPrice(asin: String, pricing: AmazonPriceResult?, error: String = "") {
+                          val rows = byAsin[asin].orEmpty()
+                          val offer = pricing?.lowestOffer
+                          if (pricing == null || offer == null) {
+                            pricingErrors += rows.size
+                            lastError = error.ifBlank { "No valid pricing returned for $asin" }
+                            return
+                          }
+                          val added = mutableListOf<ScannerDeal>()
+                          for (row in rows) {
+                            val listing = row.candidate.listing
+                            val shippingCost = listing.shipping ?: continue
+                            val buyingTotal = listing.price + shippingCost
+                            val plan = row.match.quantityPlan
+                            val sales = plan?.sellablePacks ?: 1
+                            val sellingPrice = offer.totalPrice * sales
+                            val fee = sellingPrice * feeRate / 100.0
+                            val allExtraCosts = extraCosts * sales
+                            val allocatedBuyingCost = if (plan != null)
+                              buyingTotal * ((plan.sellablePacks * plan.amazonUnits).toDouble() / plan.ebayUnits)
+                              else buyingTotal
+                            val profit = sellingPrice - allocatedBuyingCost - fee - allExtraCosts
+                            val margin = if (sellingPrice > 0.0)
+                              profit / sellingPrice * 100.0 else 0.0
+                            val investment = allocatedBuyingCost + fee + allExtraCosts
+                            val roi = if (investment > 0.0)
+                              profit / investment * 100.0 else 0.0
+                            val deal = ScannerDeal(
+                              listing, row.match.product, pricing, buyingTotal,
+                              sellingPrice, fee, profit, margin, feeRate, allExtraCosts,
+                              roi, row.candidate.category, row.match.reason, row.match.confidence, plan
+                            )
+                            added.add(deal)
+                          }
+                          scannerResults = scannerResults + added
+                        }
+
+                        // Reuse both valid and unavailable offers for this scan, so repeated
+                        // ASINs across waves do not trigger extra pricing calls.
+                        if (!stopRequested) {
+                          for (asin in byAsin.keys) {
+                            val cached = priceCache[asin]
+                            val error = priceFailureCache[asin]
+                            if (cached != null) applyPrice(asin, cached)
+                            else if (error != null) applyPrice(asin, null, error)
+                          }
+                        }
+                        val batches = byAsin.keys.filter { it !in priceCache && it !in priceFailureCache }.chunked(20)
+                        pricingStage = batches.isNotEmpty() && !stopRequested
+                        for ((batchIndex, asins) in batches.withIndex()) {
+                          if (stopRequested) break
+                          val batchLabel = "Group ${waveIndex + 1}: pricing ${batchIndex + 1}/${batches.size} (${asins.size} products)"
+                          searchMessage = batchLabel
+                          try {
+                            val batch = fetchAmazonPriceBatch(asins, stop = { stopRequested },
+                              onWait = { searchMessage = "$batchLabel — $it" })
+                            if (stopRequested) break
+                            for (asin in asins) {
+                              val pricing = batch.prices[asin]
+                              if (pricing?.lowestOffer != null) {
+                                priceCache[asin] = pricing
+                                applyPrice(asin, pricing)
+                              } else {
+                                val error = batch.errors[asin]
+                                  ?: batch.unassignedError.ifBlank { "No valid pricing returned for $asin" }
+                                priceFailureCache[asin] = error
+                                applyPrice(asin, null, error)
+                              }
+                            }
+                            if (batch.throttled) {
+                              haltReason = "Amazon reported throttling within a pricing batch."
+                              break
+                            }
+                          } catch (e: ScanStoppedException) {
+                            break
+                          } catch (e: CancellationException) {
+                            throw e
+                          } catch (e: Exception) {
+                            lastError = e.message.orEmpty().take(200)
+                            if (e is WorkerRequestException && e.throttled) {
+                              haltReason = "Amazon pricing request allowance reached after retry."
+                              break
+                            }
+                            for (asin in asins) {
+                              priceFailureCache[asin] = lastError
+                              applyPrice(asin, null, lastError)
+                            }
+                          }
+                        }
+                        pricingStage = false
+                        if (haltReason.isNotBlank() || stopRequested) break
+                      }
+                      if (stopRequested || haltReason.isNotBlank())
+                        unpricedOnStop = (pendingTotal - scannerResults.size - pricingErrors).coerceAtLeast(0)
+
+                      searchMessage = (if (stopRequested) "Scan stopped."
+                        else if (haltReason.isNotBlank()) "Scan ended early: $haltReason"
+                        else "Scan finished.") +
+                        " Checked $checked of ${candidates.size} unique discovered eBay listings (limit $limit, $searchPages pages). " +
+                        (if (pageBudgetReached) "Discovery page safety limit reached. " else "") +
                         "${scannerResults.size} potential matches (" +
                         "${scannerResults.count { it.matchConfidence == MatchConfidence.HIGH }} high, " +
                         "${scannerResults.count { it.matchConfidence == MatchConfidence.MEDIUM }} medium, " +
@@ -2108,7 +2217,7 @@ class MainActivity : ComponentActivity() {
                         "$detailSuccesses eBay details retrieved, $detailErrors eBay detail errors, " +
                         "$catalogErrors Amazon catalog errors, " +
                         "$pricingErrors Amazon pricing errors, $categoryErrors eBay search errors." +
-                        (if (unpricedOnStop > 0) " $unpricedOnStop matches not priced because scan stopped." else "") +
+                        (if (unpricedOnStop > 0) " $unpricedOnStop discovered matches not priced before scan ended." else "") +
                         (if (lastError.isNotBlank()) " Last error: $lastError" else "")
                     } catch (e: CancellationException) {
                       throw e
@@ -2190,7 +2299,9 @@ class MainActivity : ComponentActivity() {
               }
             }
 
-            Text("Showing ${visibleScannerResults.size} of ${scannerResults.size} priced matches.")
+            Text("${visibleScannerResults.size} of ${scannerResults.size} priced matches pass current filters.")
+            if (visibleScannerResults.size > resultDisplayLimit)
+              Text("Showing the first $resultDisplayLimit matching results; use Show more below.")
             if (visibleScannerResults.size < scannerResults.size) {
               Text("${scannerResults.size - visibleScannerResults.size} hidden by current filters. Change filters without rescanning.")
             }
@@ -2201,7 +2312,7 @@ class MainActivity : ComponentActivity() {
               Text("Ranks from different Amazon categories are not directly comparable.")
             }
 
-            visibleScannerResults.forEach { result ->
+            visibleScannerResults.take(resultDisplayLimit).forEach { result ->
               val resultKey = listingKey(result.ebay) + "|" + result.amazon.asin
               key(resultKey) {
                 ScannerResultCard(
@@ -2239,6 +2350,12 @@ class MainActivity : ComponentActivity() {
                       else "Selected ${result.matchConfidence.label.lowercase(Locale.US)} priority result. Verify the exact product before relying on the estimate."
                   }
                 )
+              }
+            }
+            if (visibleScannerResults.size > resultDisplayLimit) {
+              OutlinedButton(onClick = { resultDisplayLimit += RESULT_DISPLAY_STEP },
+                modifier = Modifier.fillMaxWidth()) {
+                Text("Show ${minOf(RESULT_DISPLAY_STEP, visibleScannerResults.size - resultDisplayLimit)} more (no rescan)")
               }
             }
             if (visibleScannerResults.isEmpty()) {
