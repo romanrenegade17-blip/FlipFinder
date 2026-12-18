@@ -20,6 +20,18 @@ import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.text.selection.DisableSelection
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.platform.LocalContext
+import android.graphics.Paint as AndroidPaint
 import androidx.compose.ui.geometry.Offset
 import java.time.Instant
 import java.time.ZoneId
@@ -323,7 +335,12 @@ data class AmazonOffer(
   val listingPrice: Double,
   val shipping: Double,
   val totalPrice: Double,
-  val currency: String
+  val currency: String,
+  val sellerName: String = "",
+  val sellerId: String = "",
+  val channel: String = fulfillment,
+  val feedbackPercent: Double? = null,
+  val feedbackCount: Int? = null
 )
 
 data class AmazonPriceResult(
@@ -333,7 +350,9 @@ data class AmazonPriceResult(
   val offerCount: Int,
   val lowestFbm: AmazonOffer? = null,
   val noCurrentOffer: Boolean = false,
-  val lowestFba: AmazonOffer? = null
+  val lowestFba: AmazonOffer? = null,
+  val offers: List<AmazonOffer> = emptyList(),
+  val observedAt: Long = System.currentTimeMillis()
 )
 
 data class ScannerDeal(
@@ -421,14 +440,82 @@ private fun historyStats(points: List<PriceObservation>, period: HistoryPeriod,
 private fun dateLabel(ms: Long): String =
   DateTimeFormatter.ofPattern("MMM d, yyyy", Locale.US).withZone(ZoneId.systemDefault()).format(Instant.ofEpochMilli(ms))
 
+private enum class MarketKind(val label: String, val color: Color) {
+  AMAZON("Amazon", Color(0xFFEBCB42)), FBA("FBA", Color(0xFFEC78B6)),
+  FBM("FBM", Color(0xFF69A8F5)), RANK("Rank", Color(0xFF529A62)),
+  LOWEST("Lowest", Color(0xFFB5C4D8))
+}
+private data class MarketEvent(val timestamp: Long, val kind: MarketKind, val value: Double?,
+  val category: String = "", val imported: Boolean = false)
+private fun rankCategory(product: AmazonProduct?): String =
+  product?.mainCategoryRanks?.firstOrNull()?.let { it.categoryId.ifBlank { it.category } }.orEmpty()
+private object MarketUi {
+  var revision by mutableStateOf(0)
+  var activeChart by mutableStateOf<Any?>(null)
+}
+private fun timeLabel(ms: Long): String =
+  DateTimeFormatter.ofPattern("MMM d, yyyy · h:mm a", Locale.US)
+    .withZone(ZoneId.systemDefault()).format(Instant.ofEpochMilli(ms))
+
 private class PriceObservationStore(context: Context) : SQLiteOpenHelper(
-  context.applicationContext, context.noBackupFilesDir.resolve("flipfinder_price_observations.db").absolutePath, null, 1
+  context.applicationContext, context.noBackupFilesDir.resolve("flipfinder_price_observations.db").absolutePath, null, 2
 ) {
   override fun onCreate(db: SQLiteDatabase) {
     db.execSQL("CREATE TABLE observations (asin TEXT NOT NULL, day INTEGER NOT NULL, timestamp INTEGER NOT NULL, price REAL NOT NULL, PRIMARY KEY(asin, day))")
     db.execSQL("CREATE INDEX observation_age ON observations(timestamp)")
+    createMarketTable(db)
   }
-  override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+  private fun createMarketTable(db: SQLiteDatabase) {
+    db.execSQL("CREATE TABLE IF NOT EXISTS market_events (asin TEXT NOT NULL, kind TEXT NOT NULL, timestamp INTEGER NOT NULL, value REAL, category TEXT NOT NULL, imported INTEGER NOT NULL, PRIMARY KEY(asin,kind,timestamp))")
+    db.execSQL("CREATE INDEX IF NOT EXISTS market_age ON market_events(timestamp)")
+  }
+  override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+    if (oldVersion < 2) createMarketTable(db)
+  }
+  fun writeEvents(asin: String, events: List<MarketEvent>, retainDays: Int?) {
+    require(asin.matches(Regex("[A-Z0-9]{10}")))
+    val db = writableDatabase
+    db.beginTransaction()
+    try {
+      events.forEach { event ->
+        val values = ContentValues().apply {
+          put("asin", asin); put("kind", event.kind.name); put("timestamp", event.timestamp)
+          if (event.value == null) putNull("value") else put("value", event.value)
+          put("category", event.category); put("imported", if (event.imported) 1 else 0)
+        }
+        db.insertWithOnConflict("market_events", null, values, SQLiteDatabase.CONFLICT_REPLACE)
+      }
+      if (retainDays != null) db.delete("market_events", "timestamp < ?",
+        arrayOf((System.currentTimeMillis() - retainDays.toLong() * DAY_MS).toString()))
+      db.execSQL("DELETE FROM market_events WHERE rowid IN (SELECT rowid FROM market_events ORDER BY timestamp DESC,rowid DESC LIMIT -1 OFFSET $MAX_STORED_OBSERVATIONS)")
+      db.setTransactionSuccessful()
+    } finally { db.endTransaction() }
+  }
+  fun recordSnapshot(asin: String, pricing: AmazonPriceResult, product: AmazonProduct?, retainDays: Int?) {
+    val at = pricing.observedAt
+    val events = listOf(
+      MarketEvent(at, MarketKind.AMAZON, pricing.offers.firstOrNull { it.channel == "Amazon" }?.totalPrice),
+      MarketEvent(at, MarketKind.FBA, pricing.offers.firstOrNull { it.channel == "FBA" }?.totalPrice),
+      MarketEvent(at, MarketKind.FBM, pricing.offers.firstOrNull { it.channel == "FBM" }?.totalPrice),
+      MarketEvent(at, MarketKind.RANK, product?.rank?.toDouble(), rankCategory(product)),
+      MarketEvent(at, MarketKind.LOWEST, pricing.lowestOffer?.totalPrice)
+    )
+    writeEvents(asin, events, retainDays)
+    pricing.lowestOffer?.let { record(asin, it.totalPrice, at, retainDays) }
+  }
+  fun events(asin: String, retainDays: Int?): List<MarketEvent> {
+    val cutoff = retainDays?.let { System.currentTimeMillis() - it.toLong() * DAY_MS } ?: 0L
+    val result = mutableListOf<MarketEvent>()
+    readableDatabase.query("market_events", arrayOf("timestamp","kind","value","category","imported"),
+      "asin=? AND timestamp>=?", arrayOf(asin, cutoff.toString()), null, null, "timestamp ASC").use { c ->
+      while (c.moveToNext()) {
+        val kind = MarketKind.values().firstOrNull { it.name == c.getString(1) } ?: continue
+        result.add(MarketEvent(c.getLong(0), kind, if (c.isNull(2)) null else c.getDouble(2),
+          c.getString(3), c.getInt(4) == 1))
+      }
+    }
+    return result
+  }
 
   fun record(asin: String, price: Double, timestamp: Long, retainDays: Int?) {
     if (!asin.matches(Regex("[A-Z0-9]{10}")) || !price.isFinite() || price <= 0) return
@@ -454,14 +541,29 @@ private class PriceObservationStore(context: Context) : SQLiteOpenHelper(
       arrayOf(asin, start.toString(), day.toString()), null, null, "timestamp ASC").use { cursor ->
       while (cursor.moveToNext()) result.add(PriceObservation(cursor.getLong(0), cursor.getDouble(1)))
     }
-    return result
+    return result + events(asin, retainDays).mapNotNull {
+      if (it.kind == MarketKind.LOWEST && it.value != null && it.timestamp / DAY_MS < day)
+        PriceObservation(it.timestamp, it.value) else null
+    }
   }
 
   fun prune(retainDays: Int?) {
-    if (retainDays != null) writableDatabase.delete("observations", "day < ?",
-      arrayOf((System.currentTimeMillis() / DAY_MS - retainDays).toString()))
+    if (retainDays != null) {
+      writableDatabase.delete("observations", "day < ?",
+        arrayOf((System.currentTimeMillis() / DAY_MS - retainDays).toString()))
+      writableDatabase.delete("market_events", "timestamp < ?",
+        arrayOf((System.currentTimeMillis() - retainDays.toLong() * DAY_MS).toString()))
+    }
   }
-  fun clear() { writableDatabase.delete("observations", null, null) }
+  fun clear() {
+    val db = writableDatabase
+    db.beginTransaction()
+    try {
+      db.delete("observations", null, null)
+      db.delete("market_events", null, null)
+      db.setTransactionSuccessful()
+    } finally { db.endTransaction() }
+  }
 }
 
 enum class MatchConfidence(val label: String, val priority: Int) {
@@ -1695,7 +1797,15 @@ private fun parseAmazonPriceResponse(first: JSONObject): AmazonPriceResult {
       }
       val total = listing + shipping
       if (!total.isFinite()) continue
-      offers.add(AmazonOffer(fulfillment, listing, shipping, total, currency))
+      // Fulfilled by Amazon is not the same as sold by Amazon.
+      val retail = offer.opt("isAmazonRetail") == true
+      val sellerName = offer.optString("sellerName", "").takeUnless { it == "null" }.orEmpty()
+      val sellerId = offer.optString("sellerId", "").takeUnless { it == "null" }.orEmpty()
+      val feedback = offer.optJSONObject("sellerFeedbackRating")
+      val feedbackPercent = feedback?.optDouble("sellerPositiveFeedbackRating")?.takeIf { it.isFinite() && it in 0.0..100.0 }
+      val feedbackCount = feedback?.optInt("feedbackCount", -1)?.takeIf { it >= 0 }
+      offers.add(AmazonOffer(fulfillment, listing, shipping, total, currency,
+        sellerName, sellerId, if (retail) "Amazon" else fulfillment, feedbackPercent, feedbackCount))
     }
   }
   val sorted = offers.sortedBy { it.totalPrice }
@@ -1737,7 +1847,7 @@ private fun parseAmazonPriceResponse(first: JSONObject): AmazonPriceResult {
     throw IllegalStateException("Pricing returned offers but no valid USD New total.")
   return AmazonPriceResult(lowest, nextFba, featuredPrice, offers.size,
     lowestFbm = sorted.firstOrNull { it.fulfillment == "FBM" }, noCurrentOffer = lowest == null,
-    lowestFba = sorted.firstOrNull { it.fulfillment == "FBA" })
+    lowestFba = sorted.firstOrNull { it.fulfillment == "FBA" }, offers = sorted)
 }
 
 fun loadDeals(context: Context): MutableList<Deal> {
@@ -1951,10 +2061,308 @@ private fun HistoryTabs(selected: HistoryPeriod, onSelected: (HistoryPeriod) -> 
   }
 }
 
+private fun connectedEvents(a: MarketEvent, b: MarketEvent): Boolean =
+  a.value != null && b.value != null &&
+    (a.kind != MarketKind.RANK || a.category == b.category) &&
+    // Imported change histories can contain long genuine flat periods. Sparse
+    // spot observations cannot establish that a price was constant for weeks.
+    ((a.imported && b.imported) || b.timestamp - a.timestamp <= 2 * DAY_MS)
+
+private fun observedDrops(events: List<MarketEvent>): Int =
+  events.zipWithNext().count { (a,b) -> connectedEvents(a,b) && b.value!! < a.value!! }
+
+@Composable
+private fun MarketHistoryChart(product: AmazonProduct, period: HistoryPeriod,
+  current: AmazonPriceResult? = null) {
+  val context = LocalContext.current
+  val revision = MarketUi.revision
+  var stored by remember(product.asin) { mutableStateOf(emptyList<MarketEvent>()) }
+  var loadMessage by remember(product.asin) { mutableStateOf("Loading history…") }
+  LaunchedEffect(product.asin, revision) {
+    loadMessage = "Loading history…"
+    try {
+      stored = withContext(Dispatchers.IO) {
+        val retain = context.getSharedPreferences("FlipFinderSettings", Context.MODE_PRIVATE).getBoolean("retainLifetime",false)
+        PriceObservationStore(context).use { it.events(product.asin.uppercase(Locale.US), if (retain) null else 365) }
+      }
+      loadMessage = ""
+    } catch (e: CancellationException) { throw e }
+    catch (e: Exception) { stored = emptyList(); loadMessage = "Price history unavailable." }
+  }
+  val now = remember(revision, current, period) { System.currentTimeMillis() }
+  val rankKey = rankCategory(product)
+  val liveEvents = current?.let { pricing ->
+    val at = pricing.observedAt
+    listOf(MarketEvent(at, MarketKind.AMAZON, pricing.offers.firstOrNull { it.channel == "Amazon" }?.totalPrice),
+      MarketEvent(at, MarketKind.FBA, pricing.offers.firstOrNull { it.channel == "FBA" }?.totalPrice),
+      MarketEvent(at, MarketKind.FBM, pricing.offers.firstOrNull { it.channel == "FBM" }?.totalPrice),
+      MarketEvent(at, MarketKind.RANK, product.rank?.toDouble(),rankKey))
+  }.orEmpty()
+  val start = period.days?.let { now - it.toLong() * DAY_MS }
+    ?: (stored + liveEvents).minOfOrNull { it.timestamp } ?: now - DAY_MS
+  val end = maxOf(now, start + 1L)
+  val series = remember(stored, current, start, end, rankKey) {
+    val all = (stored + liveEvents).filter { it.timestamp in start..end }
+      .distinctBy { it.kind to it.timestamp }.sortedBy { it.timestamp }
+      .map { if (it.kind == MarketKind.RANK && (rankKey.isBlank() || it.category != rankKey))
+        it.copy(value = null) else it }
+    MarketKind.values().filter { it != MarketKind.LOWEST }.associateWith { kind -> all.filter { it.kind == kind } }
+  }
+  val timestamps = series.values.flatten().filter { it.value != null }.map { it.timestamp }.distinct().sorted()
+  val token = remember(product.asin) { Any() }
+  var selected by remember(product.asin, period) { mutableStateOf<Long?>(null) }
+  DisposableEffect(token, period) {
+    onDispose { if (MarketUi.activeChart === token) MarketUi.activeChart = null }
+  }
+  val cursor = selected.takeIf { MarketUi.activeChart === token }
+  val plotted = series.values.flatten().filter { it.value != null }
+  val prices = plotted.filter { it.kind != MarketKind.RANK }.mapNotNull { it.value }
+  val ranks = plotted.filter { it.kind == MarketKind.RANK }.mapNotNull { it.value }
+  val priceMin = prices.minOrNull() ?: 0.0
+  val priceMax = prices.maxOrNull() ?: 1.0
+  val pPad = maxOf((priceMax-priceMin)*0.1, priceMax*0.025, 0.5)
+  val pLow = (priceMin-pPad).coerceAtLeast(0.0)
+  val pHigh = maxOf(priceMax+pPad,pLow+1.0)
+  val rankMin = ranks.minOrNull() ?: 0.0
+  val rankMax = ranks.maxOrNull() ?: 1.0
+  val rPad = maxOf((rankMax-rankMin)*0.1,rankMax*0.025,1.0)
+  val rLow = (rankMin-rPad).coerceAtLeast(0.0)
+  val rHigh = maxOf(rankMax+rPad,rLow+1.0)
+  fun displayed(kind: MarketKind): MarketEvent? {
+    val events = series[kind].orEmpty()
+    val point = if (cursor == null) events.lastOrNull() else events.lastOrNull { it.timestamp <= cursor }
+    // No claim of a price after its last known observation or in an explicit gap.
+    if (cursor != null && point != null && point.timestamp != cursor) {
+      val next = events.firstOrNull { it.timestamp > cursor }
+      if (next == null || !connectedEvents(point,next)) return null
+    }
+    return point?.takeIf { it.value != null }
+  }
+  val grid = MaterialTheme.colorScheme.outlineVariant
+  val labelColor = MaterialTheme.colorScheme.onSurfaceVariant
+  DisableSelection {
+    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+      Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(Modifier.weight(1f)) {
+          for (kind in listOf(MarketKind.AMAZON, MarketKind.FBM)) {
+            Text("● ${kind.label}  ${displayed(kind)?.value?.let { money(it) } ?: "—"}", color = kind.color,
+              style = MaterialTheme.typography.labelLarge)
+          }
+        }
+        Column(Modifier.weight(1f)) {
+          Text("● FBA  ${displayed(MarketKind.FBA)?.value?.let { money(it) } ?: "—"}", color = MarketKind.FBA.color,
+            style = MaterialTheme.typography.labelLarge)
+          Text("● Rank  ${displayed(MarketKind.RANK)?.value?.let { "#%,d".format(Locale.US,it.toLong()) } ?: "—"}",
+            color = MarketKind.RANK.color, style = MaterialTheme.typography.labelLarge)
+        }
+      }
+      if (plotted.isEmpty()) {
+        Text(loadMessage.ifBlank { "No recorded price or rank history for this period." }, style = MaterialTheme.typography.bodySmall)
+      } else {
+        Canvas(Modifier.fillMaxWidth().height(205.dp).pointerInput(token, period, timestamps, start, end) {
+          fun choose(x: Float) {
+            val left = 44.dp.toPx()
+            val width = (size.width - left - 54.dp.toPx()).coerceAtLeast(1f)
+            val at = start + ((end-start).toDouble() * ((x-left)/width).toDouble().coerceIn(0.0,1.0)).toLong()
+            selected = timestamps.minByOrNull { kotlin.math.abs(it-at) }
+            MarketUi.activeChart = token
+          }
+          awaitEachGesture {
+            val down = awaitFirstDown(requireUnconsumed = false)
+            down.consume()
+            choose(down.position.x)
+            while (true) {
+              val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
+              if (!change.pressed) break
+              change.consume()
+              choose(change.position.x)
+            }
+          }
+        }) {
+          val left = 44.dp.toPx()
+          val top = 8.dp.toPx()
+          val width = (size.width-left-54.dp.toPx()).coerceAtLeast(1f)
+          val height = (size.height-top-25.dp.toPx()).coerceAtLeast(1f)
+          fun x(t: Long): Float = left + width * ((t-start).toDouble()/(end-start)).toFloat().coerceIn(0f,1f)
+          fun y(kind: MarketKind, v: Double): Float {
+            val lo = if (kind == MarketKind.RANK) rLow else pLow
+            val hi = if (kind == MarketKind.RANK) rHigh else pHigh
+            return top + height * (1f - ((v-lo)/(hi-lo)).toFloat().coerceIn(0f,1f))
+          }
+          val stroke = 1.dp.toPx()
+          val paint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+            textSize = 10.dp.toPx(); color = labelColor.toArgb()
+          }
+          drawIntoCanvas { canvas ->
+            val native = canvas.nativeCanvas
+            for (i in 0..4) {
+              val frac = i/4f
+              val yy = top+height*frac
+              drawLine(grid, Offset(left,yy),Offset(left+width,yy),strokeWidth=stroke)
+              paint.color = labelColor.toArgb(); paint.textAlign = AndroidPaint.Align.LEFT
+              if (prices.isNotEmpty()) native.drawText("$" + "%.0f".format(Locale.US,pHigh-(pHigh-pLow)*frac),0f,yy+3.dp.toPx(),paint)
+              paint.color = MarketKind.RANK.color.toArgb()
+              if (ranks.isNotEmpty()) {
+                val value = rHigh-(rHigh-rLow)*frac
+                native.drawText(if (rHigh >= 10000) "#%.0fk".format(Locale.US,value/1000) else "#%.0f".format(Locale.US,value),
+                  left+width+4.dp.toPx(),yy+3.dp.toPx(),paint)
+              }
+            }
+            for (i in 0..4) {
+              val xx = left+width*i/4f
+              drawLine(grid,Offset(xx,top),Offset(xx,top+height),strokeWidth=stroke)
+              if (i % 2 == 0) {
+                val day = start + (end-start)*i/4
+                val date = DateTimeFormatter.ofPattern("MMM d",Locale.US).withZone(ZoneId.systemDefault()).format(Instant.ofEpochMilli(day))
+                paint.textAlign=AndroidPaint.Align.CENTER; paint.color=labelColor.toArgb()
+                native.drawText(date,xx,top+height+15.dp.toPx(),paint)
+              }
+            }
+          }
+          series.forEach { (kind, events) ->
+            for ((a,b) in events.zipWithNext()) {
+              if (!connectedEvents(a,b)) continue
+              val ax=x(a.timestamp); val bx=x(b.timestamp); val ay=y(kind,a.value!!); val by=y(kind,b.value!!)
+              if (kind == MarketKind.AMAZON) {
+                val fill=Path().apply { moveTo(ax,top+height); lineTo(ax,ay); lineTo(bx,ay); lineTo(bx,top+height); close() }
+                drawPath(fill,kind.color.copy(alpha=0.16f))
+              }
+              drawLine(kind.color,Offset(ax,ay),Offset(bx,ay),strokeWidth=2.dp.toPx())
+              drawLine(kind.color,Offset(bx,ay),Offset(bx,by),strokeWidth=2.dp.toPx())
+            }
+            // Isolated observations remain visible without inventing a trend.
+            events.forEachIndexed { i, e ->
+              if (e.value != null && (i == 0 || !connectedEvents(events[i-1],e)) &&
+                (i == events.lastIndex || !connectedEvents(e,events[i+1])))
+                drawCircle(kind.color,2.5.dp.toPx(),Offset(x(e.timestamp),y(kind,e.value)))
+            }
+          }
+          if (cursor != null) {
+            val xx=x(cursor)
+            drawLine(labelColor,Offset(xx,top),Offset(xx,top+height),strokeWidth=1.dp.toPx())
+            series.keys.forEach { kind ->
+              displayed(kind)?.value?.let { drawCircle(kind.color,4.dp.toPx(),Offset(xx,y(kind,it))) }
+            }
+          }
+        }
+      }
+      Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+        Text(period.days?.let { "$it days ago" } ?: "Earliest", style = MaterialTheme.typography.labelSmall)
+        Text("${observedDrops(series[MarketKind.RANK].orEmpty())} rank drops", color = MarketKind.RANK.color,
+          style = MaterialTheme.typography.labelSmall)
+        Text("Today", style = MaterialTheme.typography.labelSmall)
+      }
+      if (cursor != null) Text(timeLabel(cursor), modifier = Modifier.fillMaxWidth(),
+        textAlign = TextAlign.Center, style = MaterialTheme.typography.labelSmall)
+      Text("Observed changes only; rank drops are not confirmed sales. Gaps mean unknown data.", style = MaterialTheme.typography.labelSmall)
+    }
+  }
+}
+
+private fun parseMarketImport(text: String, product: AmazonProduct): List<MarketEvent> {
+  val lines = text.lineSequence().filter { it.isNotBlank() }.toList()
+  require(lines.size in 1..10001) { "Enter at most 10,000 rows." }
+  val rows = if (lines.first().trim().equals("timestamp,amazon,fba,fbm,rank,lowest",true)) lines.drop(1) else lines
+  require(rows.isNotEmpty()) { "No data rows." }
+  val now = System.currentTimeMillis()
+  val kinds = listOf(MarketKind.AMAZON,MarketKind.FBA,MarketKind.FBM,MarketKind.RANK,MarketKind.LOWEST)
+  val seen = mutableSetOf<Long>()
+  return rows.flatMapIndexed { index, line ->
+    val cells = line.split(",").map { it.trim() }
+    require(cells.size == 6) { "Row ${index+1}: expected 6 columns." }
+    val timestamp = runCatching { Instant.parse(cells[0]).toEpochMilli() }.getOrElse {
+      runCatching { java.time.LocalDate.parse(cells[0]).atStartOfDay(java.time.ZoneOffset.UTC).toInstant().toEpochMilli() }
+        .getOrElse { throw IllegalArgumentException("Row ${index+1}: use ISO date/time.") }
+    }
+    require(timestamp in 1..now && seen.add(timestamp)) { "Row ${index+1}: invalid or repeated timestamp." }
+    kinds.mapIndexed { i, kind ->
+      val cell = cells[i+1]
+      val value = if (cell.isBlank() || cell == "-") null else cell.toDoubleOrNull()?.takeIf {
+        it.isFinite() && it > 0 && it <= Int.MAX_VALUE.toDouble() && (kind != MarketKind.RANK || (it % 1.0 == 0.0 && it <= Int.MAX_VALUE))
+      } ?: throw IllegalArgumentException("Row ${index+1}: invalid ${kind.label} value.")
+      require(kind != MarketKind.RANK || value == null || rankCategory(product).isNotBlank()) { "No main category verified for this ASIN." }
+      MarketEvent(timestamp,kind,value,if (kind == MarketKind.RANK) rankCategory(product) else "",true)
+    }
+  }
+}
+
+@Composable
+private fun ReturnedOffers(pricing: AmazonPriceResult) {
+  val offers = pricing.offers
+  Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+    for (kind in listOf(MarketKind.AMAZON,MarketKind.FBA,MarketKind.FBM)) {
+      Text("${kind.label} (${offers.count { it.channel == kind.label }})", color = kind.color,
+        style = MaterialTheme.typography.labelLarge)
+    }
+  }
+  Text("Returned offers · ${timeLabel(pricing.observedAt)}", style = MaterialTheme.typography.labelSmall)
+  if (offers.isEmpty()) {
+    Text("No valid current New offers returned.", style = MaterialTheme.typography.bodySmall)
+    return
+  }
+  val scroll = rememberScrollState()
+  Box(Modifier.fillMaxWidth().height(286.dp)) {
+    Column(Modifier.fillMaxSize().padding(end=9.dp).verticalScroll(scroll), verticalArrangement=Arrangement.spacedBy(6.dp)) {
+      offers.forEachIndexed { index, offer ->
+        val color = MarketKind.values().firstOrNull { it.label == offer.channel }?.color ?: MaterialTheme.colorScheme.onSurfaceVariant
+        Surface(color=MaterialTheme.colorScheme.surface, shape=MaterialTheme.shapes.medium, modifier=Modifier.fillMaxWidth()) {
+          Column(Modifier.padding(9.dp), verticalArrangement=Arrangement.spacedBy(4.dp)) {
+            Row(verticalAlignment=Alignment.CenterVertically, horizontalArrangement=Arrangement.spacedBy(6.dp)) {
+              Text(offer.sellerName.ifBlank { if (offer.channel == "Amazon") "Amazon" else
+                offer.sellerId.ifBlank { "Seller unavailable · ${index+1}" } },
+                modifier=Modifier.weight(1f), style=MaterialTheme.typography.titleSmall, maxLines=2, overflow=TextOverflow.Ellipsis)
+              Surface(color=color.copy(alpha=0.13f),shape=MaterialTheme.shapes.small) {
+                Text(offer.channel,color=color,style=MaterialTheme.typography.labelMedium,modifier=Modifier.padding(horizontal=6.dp,vertical=3.dp))
+              }
+              Text(money(offer.totalPrice),color=color,style=MaterialTheme.typography.titleMedium)
+            }
+            val rating = offer.feedbackPercent?.let { "${percent(it)} positive" +
+              (offer.feedbackCount?.let { n -> " ($n ratings)" } ?: "") } ?: "rating unavailable"
+            Text("New · $rating",style=MaterialTheme.typography.labelSmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
+            HorizontalDivider()
+            Row(Modifier.fillMaxWidth(), horizontalArrangement=Arrangement.spacedBy(6.dp)) {
+              for (label in listOf("Stock","Lifetime sold","30D sold")) {
+                Column(Modifier.weight(1f)) {
+                  Text(label,style=MaterialTheme.typography.labelSmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
+                  Text("—",style=MaterialTheme.typography.titleMedium)
+                }
+              }
+            }
+            Text("First seen: — · Observed: ${timeLabel(pricing.observedAt)}",
+              style=MaterialTheme.typography.labelSmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
+          }
+        }
+      }
+    }
+    val track = MaterialTheme.colorScheme.outlineVariant
+    val thumb = MaterialTheme.colorScheme.onSurfaceVariant
+    Canvas(Modifier.align(Alignment.CenterEnd).fillMaxHeight().width(4.dp)) {
+      drawRect(track.copy(alpha=0.45f))
+      if (scroll.maxValue > 0 && scroll.maxValue != Int.MAX_VALUE) {
+        val h = (size.height * size.height/(size.height+scroll.maxValue)).coerceAtLeast(20.dp.toPx()).coerceAtMost(size.height)
+        val y=(size.height-h)*scroll.value.toFloat()/scroll.maxValue
+        drawRect(thumb,Offset(0f,y),Size(size.width,h))
+      }
+    }
+  }
+  Text("— = unavailable. This feed returns selected offers, not every seller; stock and sales are not supplied.",
+    style=MaterialTheme.typography.labelSmall)
+}
+
+@Composable
+private fun ManualHistory(product: AmazonProduct, defaultPeriod: HistoryPeriod, pricing: AmazonPriceResult?,
+  canImport: Boolean, onImport: () -> Unit) {
+  var period by remember(defaultPeriod) { mutableStateOf(defaultPeriod) }
+  HistoryTabs(period) { period = it }
+  MarketHistoryChart(product, period, pricing)
+  TextButton(onClick=onImport,enabled=canImport) { Text("Import price & rank history") }
+}
+
 @Composable
 private fun PriceHistoryPanel(result: ScannerDeal, defaultPeriod: HistoryPeriod) {
   var period by remember(defaultPeriod) { mutableStateOf(defaultPeriod) }
   HistoryTabs(period) { period = it }
+  MarketHistoryChart(result.amazon, period, result.pricing)
   val stats = remember(result.historicalPrices, period) { historyStats(result.historicalPrices, period) }
   if (stats == null) {
     Text("No earlier daily observations for this period.", style = MaterialTheme.typography.bodySmall)
@@ -1973,29 +2381,6 @@ private fun PriceHistoryPanel(result: ScannerDeal, defaultPeriod: HistoryPeriod)
       color = if (historical.profitPerSale > 0) Color(0xFF4ADE80) else MaterialTheme.colorScheme.error)
     if (result.quantityPlan != null) MetricLine("Historical cash after lot", money(historical.cashSurplus))
   } else Text("Not enough earlier observed days for a historical opportunity.", style = MaterialTheme.typography.bodySmall)
-  if (stats.points.size >= 2) {
-    val graphColor = MaterialTheme.colorScheme.primary
-    val gridColor = MaterialTheme.colorScheme.outlineVariant
-    Canvas(Modifier.fillMaxWidth().height(84.dp).padding(vertical = 4.dp)) {
-      val low = stats.low
-      val span = (stats.high - low).takeIf { it > 0 } ?: 1.0
-      val first = stats.points.first().timestamp
-      val duration = (stats.points.last().timestamp - first).coerceAtLeast(1L).toDouble()
-      val pad = 5.dp.toPx()
-      val w = (size.width - 2 * pad).coerceAtLeast(1f)
-      val h = (size.height - 2 * pad).coerceAtLeast(1f)
-      for (i in 0..2) {
-        val y = pad + h * i / 2f
-        drawLine(gridColor, Offset(pad, y), Offset(pad + w, y), strokeWidth = 1.dp.toPx())
-      }
-      // Only observed dots; no interpolated sales or prices between samples.
-      stats.points.forEach { point ->
-        val x = pad + w * ((point.timestamp - first) / duration).toFloat()
-        val y = pad + h * (if (stats.high == low) 0.5f else (1 - (point.price - low) / span).toFloat())
-        drawCircle(graphColor, radius = 2.5.dp.toPx(), center = Offset(x, y))
-      }
-    }
-  }
   Text("Observed offer prices, not completed sales. No recovery or demand is guaranteed. Earlier days only; gaps are not filled.",
     style = MaterialTheme.typography.bodySmall)
 }
@@ -2120,44 +2505,7 @@ fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Un
         MetricLine("ASIN", result.amazon.asin)
         if (result.amazon.brand.isNotBlank()) Text("Brand: ${result.amazon.brand}", style = MaterialTheme.typography.bodySmall)
         if (result.amazon.model.isNotBlank()) Text("Model: ${result.amazon.model}", style = MaterialTheme.typography.bodySmall)
-        val modelRefs = otherModelReferences(result.amazon.model, result.amazon.models)
-        if (modelRefs.isNotEmpty()) Text("Other model references: ${modelRefs.joinToString(", ")}", style = MaterialTheme.typography.bodySmall)
-        if (result.amazon.identifiers.isNotEmpty()) Text("GTIN: ${result.amazon.identifiers.joinToString(", ")}", style = MaterialTheme.typography.bodySmall)
-        (result.amazon.quantityEvidence.count ?: result.amazon.packQuantity)?.let { MetricLine("Units per pack", it.toString()) }
-        if (result.amazon.quantityPlanTitleCount() != null && result.amazon.quantityEvidence.count == result.amazon.quantityPlanTitleCount())
-          Text("Pack size inferred from title wording.", style = MaterialTheme.typography.bodySmall)
-        result.amazon.pieceCount?.let { MetricLine("Piece count", it.toString()) }
-        AmazonRankLines(result.amazon)
-        ProductLink("Open Amazon product", result.amazon.url)
-        result.pricing.lowestOffer?.let { lowest ->
-          Text("Lowest New offer · ${lowest.fulfillment}", style = MaterialTheme.typography.titleSmall)
-          MetricLine("Item price", money(lowest.listingPrice))
-          MetricLine("Shipping", money(lowest.shipping))
-          MetricLine("Total", money(lowest.totalPrice))
-        }
-        val fba = result.pricing.lowestFba
-        val fbm = result.pricing.lowestFbm
-        fba?.let {
-          val scenario = result.atPrice(it.totalPrice, EstimateBasis.CURRENT, "FBA")
-          MetricLine("FBA price / profit per pack", "${money(it.totalPrice)} / ${money(scenario.profitPerSale)}")
-        }
-        fbm?.let {
-          val scenario = result.atPrice(it.totalPrice, EstimateBasis.CURRENT, "FBM")
-          MetricLine("FBM price / profit per pack", "${money(it.totalPrice)} / ${money(scenario.profitPerSale)}")
-        }
-        if (result.pricing.noCurrentOffer) Text("No current offer returned. Not proof that all sellers are absent.",
-          style = MaterialTheme.typography.bodySmall)
-        result.pricing.featuredPrice?.let { MetricLine("Featured offer reference", money(it)) }
-        MetricLine("Offers returned", result.pricing.offerCount.toString())
-      }
-      HorizontalDivider()
-      CompactHeader("Profit breakdown", breakdownExpanded, { breakdownExpanded = !breakdownExpanded })
-      if (breakdownExpanded && !result.hasEstimate) {
-        Text("Profit cannot be estimated without a current offer or sufficient dated history.", style = MaterialTheme.typography.bodySmall)
-      }
-      if (breakdownExpanded && result.hasEstimate) {
-        MetricLine(if (result.basis == EstimateBasis.HISTORICAL) "Scenario total revenue" else "Total revenue", money(result.sellingPrice))
-        MetricLine("eBay cost with shipping", money(result.buyingTotal))
+        val modelRefs = otherModelReferences(re        MetricLine("eBay cost with shipping", money(result.buyingTotal))
         MetricLine("Amazon fees (${percent(result.feePercent)})", money(result.estimatedFee))
         MetricLine("Other estimated costs", money(result.otherCosts))
         if (plan != null) {
@@ -2187,25 +2535,162 @@ fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Un
   }
 }
 
-private data class ScanHistoryEntry(val timestamp: Long, val label: String, val checked: Int,
-  val matches: Int, val summary: String)
+private data class ResultCriteria(
+  val useBuyingPriceRange: Boolean,
+  val ebayPriceRange: ClosedFloatingPointRange<Float>,
+  val useMinimumProfit: Boolean,
+  val minimumScannerProfit: String,
+  val useMinimumMargin: Boolean,
+  val minimumScannerMargin: String,
+  val requireBothFilters: Boolean,
+  val matchPriorityFilter: String,
+  val includeQuantityMatches: Boolean,
+  val showCurrentOpportunity: Boolean,
+  val showHistoricalOpportunity: Boolean,
+  val showNoOffer: Boolean,
+  val historyPeriod: HistoryPeriod,
+  val useRankFilter: Boolean,
+  val maxRank: String
+)
+private fun readResultCriteria(context: Context): ResultCriteria {
+  val p = context.getSharedPreferences("FlipFinderSettings", Context.MODE_PRIVATE)
+  val low = p.getFloat("buyingPriceLow",0f).coerceIn(0f,500f)
+  val high = p.getFloat("buyingPriceHigh",500f).coerceIn(low,500f)
+  return ResultCriteria(
+    p.getBoolean("useBuyingPriceRange", false),
+    low..high,
+    p.getBoolean("useMinimumProfit", false),
+    p.getString("minimumScannerProfit", "10") ?: "10",
+    p.getBoolean("useMinimumMargin", false),
+    p.getString("minimumScannerMargin", "20") ?: "20",
+    p.getBoolean("requireBothFilters", true),
+    p.getString("matchPriorityFilter", "Medium and High") ?: "Medium and High",
+    p.getBoolean("includeQuantityMatches", true),
+    p.getBoolean("showCurrentOpportunity", true),
+    p.getBoolean("showHistoricalOpportunity", true),
+    p.getBoolean("showNoOffer", true),
+    HistoryPeriod.values().firstOrNull { it.name == p.getString("historyPeriod", "D90") } ?: HistoryPeriod.D90,
+    p.getBoolean("useRankFilter", false),
+    p.getString("maxRank", "100000") ?: "100000"
+  )
+}
+private fun selectResults(scannerResults: List<ScannerDeal>, criteria: ResultCriteria): List<ScannerDeal> = with(criteria) {
+  fun passesProfit(result: ScannerDeal): Boolean {
+    if (!result.hasEstimate || result.profitPerSale <= 0.0) return false
+    val profitPass = result.profitPerSale >= (finiteNumber(minimumScannerProfit) ?: 0.0)
+    val marginPass = result.margin >= (finiteNumber(minimumScannerMargin) ?: 0.0)
+    return when {
+      useMinimumProfit && useMinimumMargin -> if (requireBothFilters) profitPass && marginPass else profitPass || marginPass
+      useMinimumProfit -> profitPass
+      useMinimumMargin -> marginPass
+      else -> true
+    }
+  }
+  scannerResults.mapNotNull { raw ->
+    val pricePass = !useBuyingPriceRange || (raw.ebay.price >= ebayPriceRange.start && raw.ebay.price <= ebayPriceRange.endInclusive)
+    val confidencePass = when (matchPriorityFilter) {
+      "High only" -> raw.matchConfidence == MatchConfidence.HIGH
+      "Medium and High" -> raw.matchConfidence != MatchConfidence.LOW
+      else -> true
+    }
+    val rankPass = !useRankFilter || ((raw.amazon.rank ?: Int.MAX_VALUE) <= (positiveInteger(maxRank) ?: 100000) && raw.amazon.rank != null)
+    if (!pricePass || !rankPass || !(if (raw.quantityPlan != null) includeQuantityMatches else confidencePass)) return@mapNotNull null
+
+    val stats = historyStats(raw.historicalPrices, historyPeriod)
+    val hypothetical = stats?.takeIf { it.sufficientlySampled }?.let {
+      raw.atPrice(it.median, EstimateBasis.HISTORICAL, period = historyPeriod)
+    }
+    val live = raw.pricing.lowestOffer?.let { raw.atPrice(it.totalPrice, EstimateBasis.CURRENT, it.fulfillment, historyPeriod) }
+    when {
+      live != null && showCurrentOpportunity && passesProfit(live) -> live
+      raw.pricing.noCurrentOffer && showNoOffer && hypothetical != null && passesProfit(hypothetical) -> hypothetical
+      // No-offer research candidates are unpriced, not profitable, and cannot pass numeric profit/margin filters.
+      raw.pricing.noCurrentOffer && showNoOffer && !useMinimumProfit && !useMinimumMargin -> raw.copy(basis = EstimateBasis.UNPRICED, historyPeriod = historyPeriod)
+      live != null && showHistoricalOpportunity && hypothetical != null && passesProfit(hypothetical) &&
+        hypothetical.profitPerSale > live.profitPerSale -> hypothetical
+      else -> null
+    }
+  }
+}
+
+private const val PRODUCT_HISTORY_LIMIT = 50
+private data class ScanHistoryEntry(
+  val key: String, val timestamp: Long, val title: String, val asin: String,
+  val image: String, val ebayTitle: String, val ebayUrl: String, val amazonUrl: String,
+  val buyingTotal: Double, val sellingPerPack: Double, val profitPerPack: Double,
+  val margin: Double, val roi: Double, val confidence: String, val basis: String,
+  val rank: Int?, val category: String, val quantity: String, val cash: Double, val reason: String
+)
+private fun ScanHistoryEntry.toJson(): JSONObject = JSONObject().put("key",key).put("timestamp",timestamp)
+  .put("title",title).put("asin",asin).put("image",image).put("ebayTitle",ebayTitle)
+  .put("ebayUrl",ebayUrl).put("amazonUrl",amazonUrl).put("buyingTotal",buyingTotal)
+  .put("sellingPerPack",sellingPerPack).put("profitPerPack",profitPerPack).put("margin",margin)
+  .put("roi",roi).put("confidence",confidence).put("basis",basis).put("rank",rank ?: JSONObject.NULL)
+  .put("category",category).put("quantity",quantity).put("cash",cash).put("reason",reason)
 private fun scanHistoryPrefs(context: Context) =
   context.getSharedPreferences("FlipFinderScanHistory", Context.MODE_PRIVATE)
 private fun loadScanHistory(context: Context): List<ScanHistoryEntry> {
-  val array = runCatching { JSONArray(scanHistoryPrefs(context).getString("entries", "[]")) }.getOrDefault(JSONArray())
-  return (0 until minOf(array.length(), 20)).mapNotNull { index ->
-    val row = array.optJSONObject(index) ?: return@mapNotNull null
-    ScanHistoryEntry(row.optLong("timestamp"), row.optString("label"), row.optInt("checked"),
-      row.optInt("matches"), row.optString("summary"))
+  val array = runCatching { JSONArray(scanHistoryPrefs(context).getString("productEntriesV2", "[]")) }.getOrDefault(JSONArray())
+  return (0 until minOf(array.length(), PRODUCT_HISTORY_LIMIT)).mapNotNull { i ->
+    val row = array.optJSONObject(i) ?: return@mapNotNull null
+    val values = listOf("buyingTotal","sellingPerPack","profitPerPack","margin","roi","cash").map { row.optDouble(it) }
+    if (values.any { !it.isFinite() } || values[2] <= 0 || row.optString("key").isBlank()) return@mapNotNull null
+    ScanHistoryEntry(row.optString("key"), row.optLong("timestamp"), row.optString("title"),
+      row.optString("asin"),row.optString("image"),row.optString("ebayTitle"),row.optString("ebayUrl"),
+      row.optString("amazonUrl"),values[0],values[1],values[2],values[3],values[4],
+      row.optString("confidence"),row.optString("basis"),row.optInt("rank",0).takeIf { it > 0 },
+      row.optString("category"),row.optString("quantity"),values[5],row.optString("reason"))
   }
 }
 private fun persistScanHistory(context: Context, entries: List<ScanHistoryEntry>) {
   val array = JSONArray()
-  entries.take(20).forEach { row ->
-    array.put(JSONObject().put("timestamp", row.timestamp).put("label", row.label)
-      .put("checked", row.checked).put("matches", row.matches).put("summary", row.summary))
+  entries.take(PRODUCT_HISTORY_LIMIT).forEach { array.put(it.toJson()) }
+  scanHistoryPrefs(context).edit().putString("productEntriesV2", array.toString()).apply()
+}
+private fun archiveEntry(row: ScannerDeal, timestamp: Long): ScanHistoryEntry? {
+  if (!row.hasEstimate || row.profitPerSale <= 0 || listOf(row.buyingTotal,row.sellingPrice,row.profitPerSale,
+      row.margin,row.roi,row.cashSurplus).any { !it.isFinite() }) return null
+  return ScanHistoryEntry(listingKey(row.ebay) + "|" + row.amazon.asin, timestamp, row.amazon.title,
+    row.amazon.asin, row.amazon.imageUrl, row.ebay.title, row.ebay.url, row.amazon.url, row.buyingTotal,
+    row.sellingPrice / row.sales, row.profitPerSale, row.margin, row.roi, row.matchConfidence.label,
+    if (row.basis == EstimateBasis.HISTORICAL) "Historical estimate" else "Price at scan",
+    row.amazon.rank, row.category, row.quantityPlan?.let { "${it.ebayUnits} units → ${it.sellablePacks} × ${it.amazonUnits}-pack · ${it.leftovers} leftover" }.orEmpty(),
+    row.cashSurplus, row.matchReason)
+}
+@Composable
+private fun ArchivedProductCard(entry: ScanHistoryEntry, expanded: Boolean, toggle: () -> Unit) {
+  Card(Modifier.fillMaxWidth()) {
+    Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+      Row(Modifier.fillMaxWidth().clickable(onClick = toggle), verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (entry.image.isNotBlank()) AsyncImage(model = entry.image, contentDescription = null, modifier = Modifier.size(48.dp))
+        Column(Modifier.weight(1f)) {
+          Text(entry.title, style = MaterialTheme.typography.titleSmall, maxLines = if (expanded) 5 else 2, overflow = TextOverflow.Ellipsis)
+          Text("${entry.confidence} · ${entry.basis}", style = MaterialTheme.typography.labelSmall)
+          Text("${money(entry.profitPerPack)} / pack", color = Color(0xFF4ADE80), style = MaterialTheme.typography.titleMedium)
+        }
+        Icon(if (expanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore, if (expanded) "Collapse product" else "Expand product")
+      }
+      Text(timeLabel(entry.timestamp), style = MaterialTheme.typography.labelSmall)
+      if (expanded) {
+        HorizontalDivider()
+        MetricLine("eBay with shipping", money(entry.buyingTotal))
+        MetricLine("Amazon per pack", money(entry.sellingPerPack))
+        MetricLine("Margin / ROI", "${percent(entry.margin)} / ${percent(entry.roi)}")
+        MetricLine("Main rank", entry.rank?.let { "#$it" } ?: "Unavailable")
+        Text("ASIN: ${entry.asin} · ${entry.category}", style = MaterialTheme.typography.bodySmall)
+        Text(entry.ebayTitle, style = MaterialTheme.typography.bodySmall)
+        if (entry.quantity.isNotBlank()) {
+          Text(entry.quantity, style = MaterialTheme.typography.bodySmall)
+          MetricLine("Cash after lot", money(entry.cash))
+        }
+        Text(entry.reason, style = MaterialTheme.typography.bodySmall)
+        Text("Archived estimate; verify current pricing and exact match.", style = MaterialTheme.typography.labelSmall)
+        ProductLink("Open eBay listing", entry.ebayUrl)
+        ProductLink("Open Amazon product", entry.amazonUrl)
+      }
+    }
   }
-  scanHistoryPrefs(context).edit().putString("entries", array.toString()).apply()
 }
 
 private data class ScanConfig(
@@ -2231,12 +2716,12 @@ private object ScanRuntime {
   var history by mutableStateOf(listOf<ScanHistoryEntry>())
     private set
   private var historyLoaded = false
-  private var activeHistoryLabel = ""
   private var activeHistoryStarted = 0L
 
   fun ensureHistory(context: Context) {
     if (!historyLoaded) {
       history = loadScanHistory(context)
+      scanHistoryPrefs(context).edit().remove("entries").apply()
       historyLoaded = true
     }
   }
@@ -2245,6 +2730,7 @@ private object ScanRuntime {
     ensureHistory(context)
     history = emptyList()
     persistScanHistory(context, history)
+    scanHistoryPrefs(context).edit().remove("entries").apply()
   }
   fun clearResults() {
     if (scanning) return
@@ -2256,11 +2742,17 @@ private object ScanRuntime {
   fun archive(context: Context) {
     if (activeHistoryStarted == 0L) return
     ensureHistory(context)
-    val entry = ScanHistoryEntry(activeHistoryStarted, activeHistoryLabel,
-      scannedCount, scannerResults.size, searchMessage)
-    history = (listOf(entry) + history).take(20)
-    persistScanHistory(context, history)
     activeHistoryStarted = 0L
+    val at = System.currentTimeMillis()
+    val entries = selectResults(scannerResults, readResultCriteria(context))
+      .asReversed().mapNotNull { archiveEntry(it, at) }
+    if (entries.isNotEmpty()) {
+      history = (entries + history).distinctBy { it.key }.take(PRODUCT_HISTORY_LIMIT)
+      runCatching { persistScanHistory(context, history) }.onFailure {
+        searchMessage += " Product history could not be saved."
+      }
+    }
+    MarketUi.revision++
   }
 
   fun start(context: Context, config: ScanConfig): Boolean {
@@ -2275,8 +2767,6 @@ private object ScanRuntime {
     generation++
     pending = config
     ensureHistory(context)
-    activeHistoryLabel = if (config.automatic) "Automatic · ${config.queries.map { it.category }.distinct().size} categories"
-      else "Keyword · ${config.queries.firstOrNull()?.keyword.orEmpty()}"
     activeHistoryStarted = System.currentTimeMillis()
     searchMessage = "Starting scan..."
     return try {
@@ -2361,7 +2851,7 @@ private object ScanRuntime {
     try {
       withContext(Dispatchers.IO) {
         try { priceStore.prune(config.retainHistoryDays) }
-        catch (e: Exception) { historyWarning = "Local pricing history unavailable: ${e.javaClass.simpleName}" }
+        catch (e: Exception) { historyWarning = "Local market history unavailable: ${e.javaClass.simpleName}" }
       }
       // Each query retains its own offset and fixed page size.
       // Revisit queries round-robin; deduplicate globally before checking.
@@ -2555,8 +3045,8 @@ private object ScanRuntime {
           val offer = pricing.lowestOffer
           val prior = historyCache[asin] ?: withContext(Dispatchers.IO) {
             try {
-              if (offer != null && config.recordHistory)
-                priceStore.record(asin, offer.totalPrice, System.currentTimeMillis(), config.retainHistoryDays)
+              if (config.recordHistory)
+                priceStore.recordSnapshot(asin, pricing, rows.firstOrNull()?.match?.product, config.retainHistoryDays)
               priceStore.prior(asin, config.retainHistoryDays)
             } catch (e: Exception) {
               historyWarning = "Local pricing history unavailable: ${e.javaClass.simpleName}"
@@ -3026,9 +3516,11 @@ class MainActivity : ComponentActivity() {
         var confirmAction by remember { mutableStateOf("") }
         var resultsExpanded by remember(ScanRuntime.generation) { mutableStateOf(true) }
         var historyExpanded by remember { mutableStateOf(false) }
-        val historyEntryExpanded = remember { mutableStateMapOf<Long, Boolean>() }
+        val historyEntryExpanded = remember { mutableStateMapOf<String, Boolean>() }
+        var historyDisplayLimit by remember(ScanRuntime.history) { mutableStateOf(RESULT_DISPLAY_STEP) }
         LaunchedEffect(Unit) { ScanRuntime.ensureHistory(context) }
         LaunchedEffect(retainLifetime, scanning) {
+          MarketUi.revision++
           if (!retainLifetime && !scanning) {
             val boundary = System.currentTimeMillis() / DAY_MS - 365
             ScanRuntime.scannerResults = ScanRuntime.scannerResults.map { row ->
@@ -3081,6 +3573,38 @@ class MainActivity : ComponentActivity() {
         var amazonPriceLoading by remember { mutableStateOf(false) }
         var amazonPriceMessage by remember { mutableStateOf("") }
         var amazonPriceResult by remember { mutableStateOf<AmazonPriceResult?>(null) }
+        val manualOffers = remember { mutableStateMapOf<String, AmazonPriceResult>() }
+        val manualOfferMessages = remember { mutableStateMapOf<String, String>() }
+        var manualLoadingAsin by remember { mutableStateOf("") }
+        var importProduct by remember { mutableStateOf<AmazonProduct?>(null) }
+        var importText by remember { mutableStateOf("") }
+        var importMessage by remember { mutableStateOf("") }
+        fun loadManualOffers(product: AmazonProduct) {
+          if (scanning || amazonPriceLoading || amazonSearching || priceDataBusy) return
+          val record = recordHistory
+          val retention = if (retainLifetime) null else 365
+          amazonPriceLoading = true
+          manualLoadingAsin = product.asin
+          manualOfferMessages[product.asin] = "Loading offers…"
+          scope.launch {
+            try {
+              val result = fetchAmazonPrice(product.asin) { manualOfferMessages[product.asin] = it }
+              manualOffers[product.asin] = result
+              manualOfferMessages[product.asin] = ""
+              if (record) {
+                val failure = withContext(Dispatchers.IO) {
+                  runCatching { PriceObservationStore(context).use {
+                    it.recordSnapshot(product.asin.uppercase(Locale.US), result, product, retention)
+                  } }.exceptionOrNull()
+                }
+                if (failure != null) manualOfferMessages[product.asin] = "Could not record history."
+              }
+              MarketUi.revision++
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { manualOfferMessages[product.asin] = "Offer lookup failed: ${e.message}" }
+            finally { amazonPriceLoading = false; manualLoadingAsin = "" }
+          }
+        }
 
         // Calculator fields
         var dealName by remember { mutableStateOf("") }
@@ -3234,42 +3758,7 @@ class MainActivity : ComponentActivity() {
           useMinimumProfit, minimumScannerProfit, useMinimumMargin, minimumScannerMargin,
           requireBothFilters, matchPriorityFilter, includeQuantityMatches, scannerSort, scannerSortDescending,
           showCurrentOpportunity, showHistoricalOpportunity, showNoOffer, historyPeriod, useRankFilter, maxRank) {
-          fun passesProfit(result: ScannerDeal): Boolean {
-            if (!result.hasEstimate || result.profitPerSale <= 0.0) return false
-            val profitPass = result.profitPerSale >= (finiteNumber(minimumScannerProfit) ?: 0.0)
-            val marginPass = result.margin >= (finiteNumber(minimumScannerMargin) ?: 0.0)
-            return when {
-              useMinimumProfit && useMinimumMargin -> if (requireBothFilters) profitPass && marginPass else profitPass || marginPass
-              useMinimumProfit -> profitPass
-              useMinimumMargin -> marginPass
-              else -> true
-            }
-          }
-          val results = scannerResults.mapNotNull { raw ->
-            val pricePass = !useBuyingPriceRange || (raw.ebay.price >= ebayPriceRange.start && raw.ebay.price <= ebayPriceRange.endInclusive)
-            val confidencePass = when (matchPriorityFilter) {
-              "High only" -> raw.matchConfidence == MatchConfidence.HIGH
-              "Medium and High" -> raw.matchConfidence != MatchConfidence.LOW
-              else -> true
-            }
-            val rankPass = !useRankFilter || ((raw.amazon.rank ?: Int.MAX_VALUE) <= (positiveInteger(maxRank) ?: 100000) && raw.amazon.rank != null)
-            if (!pricePass || !rankPass || !(if (raw.quantityPlan != null) includeQuantityMatches else confidencePass)) return@mapNotNull null
-
-            val stats = historyStats(raw.historicalPrices, historyPeriod)
-            val hypothetical = stats?.takeIf { it.sufficientlySampled }?.let {
-              raw.atPrice(it.median, EstimateBasis.HISTORICAL, period = historyPeriod)
-            }
-            val live = raw.pricing.lowestOffer?.let { raw.atPrice(it.totalPrice, EstimateBasis.CURRENT, it.fulfillment, historyPeriod) }
-            when {
-              live != null && showCurrentOpportunity && passesProfit(live) -> live
-              raw.pricing.noCurrentOffer && showNoOffer && hypothetical != null && passesProfit(hypothetical) -> hypothetical
-              // No-offer research candidates are unpriced, not profitable, and cannot pass numeric profit/margin filters.
-              raw.pricing.noCurrentOffer && showNoOffer && !useMinimumProfit && !useMinimumMargin -> raw.copy(basis = EstimateBasis.UNPRICED, historyPeriod = historyPeriod)
-              live != null && showHistoricalOpportunity && hypothetical != null && passesProfit(hypothetical) &&
-                hypothetical.profitPerSale > live.profitPerSale -> hypothetical
-              else -> null
-            }
-          }
+          val results = selectResults(scannerResults, ResultCriteria(useBuyingPriceRange, ebayPriceRange, useMinimumProfit, minimumScannerProfit, useMinimumMargin, minimumScannerMargin, requireBothFilters, matchPriorityFilter, includeQuantityMatches, showCurrentOpportunity, showHistoricalOpportunity, showNoOffer, historyPeriod, useRankFilter, maxRank))
           fun orderedNumeric(selector: (ScannerDeal) -> Double): List<ScannerDeal> {
             val priced = results.filter { it.hasEstimate }
             return (if (scannerSortDescending) priced.sortedByDescending(selector) else priced.sortedBy(selector)) +
@@ -3298,7 +3787,12 @@ class MainActivity : ComponentActivity() {
 
         // Header is outside the scroll container and remains visible at all times.
         CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.onBackground) {
-          Column(Modifier.fillMaxSize().background(HeaderColor).safeDrawingPadding()) {
+          Column(Modifier.fillMaxSize().background(HeaderColor).safeDrawingPadding().pointerInput(Unit) {
+            awaitEachGesture {
+              awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+              MarketUi.activeChart = null
+            }
+          }) {
             FlipFinderHeader()
             Box(Modifier.weight(1f).fillMaxWidth().background(MaterialTheme.colorScheme.background)) {
               // All content below this point scrolls. Text still supports long-press to copy.
@@ -3448,7 +3942,7 @@ class MainActivity : ComponentActivity() {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                           CompactCheck("Record observed prices", recordHistory, { recordHistory = it },
                             enabled = !scanning && !amazonPriceLoading && !priceDataBusy, modifier = Modifier.weight(1f))
-                          HelpTip("Local price history", "Optional local storage of the lowest observed price for the ASIN, once per UTC day. No past prices are downloaded. Enable only when permitted by your data provider’s terms and keep data only while needed. Data can be erased here. Lifetime means all retained observations, up to a storage cap of 100,000 total samples.")
+                          HelpTip("Local price history", "Optional local storage of returned offer prices and main category rank for the ASIN. No past prices are downloaded. Enable only when permitted by your data provider’s terms and keep data only while needed. Data can be erased here. Lifetime means all retained observations, up to a storage cap of 100,000 total samples.")
                         }
                         CompactCheck("Retain beyond one year", retainLifetime, { retainLifetime = it },
                           enabled = !scanning && !amazonPriceLoading && !priceDataBusy)
@@ -3655,23 +4149,23 @@ class MainActivity : ComponentActivity() {
                   }
                   HorizontalDivider()
                   Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                    CompactHeader("Search History", historyExpanded, { historyExpanded = !historyExpanded },
-                      "${scanHistory.size}/20", Modifier.weight(1f))
+                    CompactHeader("Search History", historyExpanded, {
+                      historyExpanded = !historyExpanded
+                      if (historyExpanded) historyDisplayLimit = RESULT_DISPLAY_STEP
+                    }, "${scanHistory.size}/$PRODUCT_HISTORY_LIMIT", Modifier.weight(1f))
                     TextButton(onClick = { confirmAction = "history" }, enabled = !scanning && scanHistory.isNotEmpty()) { Text("Clear") }
                   }
                   if (historyExpanded) {
-                    if (scanHistory.isEmpty()) Text("No completed search history yet.", style = MaterialTheme.typography.bodySmall)
-                    scanHistory.forEach { entry ->
-                      key(entry.timestamp) {
-                        Card(Modifier.fillMaxWidth()) {
-                          Column(Modifier.padding(horizontal = 10.dp, vertical = 4.dp)) {
-                            CompactHeader(entry.label, historyEntryExpanded[entry.timestamp] == true,
-                              { historyEntryExpanded[entry.timestamp] = historyEntryExpanded[entry.timestamp] != true })
-                            Text("${dateLabel(entry.timestamp)} · ${DateTimeFormatter.ofPattern("h:mm a", Locale.US).withZone(ZoneId.systemDefault()).format(Instant.ofEpochMilli(entry.timestamp))} · ${entry.checked} checked · ${entry.matches} matches",
-                              style = MaterialTheme.typography.labelSmall)
-                            if (historyEntryExpanded[entry.timestamp] == true) Text(entry.summary, style = MaterialTheme.typography.bodySmall)
-                          }
-                        }
+                    if (scanHistory.isEmpty()) Text("No successful product results archived yet.", style = MaterialTheme.typography.bodySmall)
+                    scanHistory.take(historyDisplayLimit).forEach { entry ->
+                      key(entry.key) {
+                        ArchivedProductCard(entry, historyEntryExpanded[entry.key] == true,
+                          { historyEntryExpanded[entry.key] = historyEntryExpanded[entry.key] != true })
+                      }
+                    }
+                    if (scanHistory.size > historyDisplayLimit) {
+                      OutlinedButton(onClick = { historyDisplayLimit += RESULT_DISPLAY_STEP }, modifier = Modifier.fillMaxWidth()) {
+                        Text("Show more (+${minOf(RESULT_DISPLAY_STEP, scanHistory.size - historyDisplayLimit)})")
                       }
                     }
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
@@ -3687,7 +4181,6 @@ class MainActivity : ComponentActivity() {
                     { amazonSearchExpanded = !amazonSearchExpanded },
                     if (amazonSearching) "Searching…" else if (amazonProducts.isNotEmpty()) "${amazonProducts.size} results" else "")
                   if (amazonSearchExpanded) {
-                  Text("Search Amazon's catalog manually.")
                   OutlinedTextField(amazonSearchQuery, { amazonSearchQuery = it },
                     label = { Text("Amazon product name or keyword") },
                     modifier = Modifier.fillMaxWidth(), singleLine = true)
@@ -3699,6 +4192,8 @@ class MainActivity : ComponentActivity() {
                       } else {
                         amazonSearching = true
                         amazonProducts = emptyList()
+                        manualOffers.clear()
+                        manualOfferMessages.clear()
                         amazonSearchMessage = "Searching Amazon catalog..."
                         scope.launch {
                           try {
@@ -3716,27 +4211,30 @@ class MainActivity : ComponentActivity() {
                         }
                       }
                     },
-                    enabled = !amazonSearching && !scanning && !amazonPriceLoading,
+                    enabled = !amazonSearching && !scanning && !amazonPriceLoading && !priceDataBusy,
                     modifier = Modifier.fillMaxWidth()
                   ) {
                     Text(if (amazonSearching) "Searching..." else "Search Amazon")
                   }
                   if (amazonSearchMessage.isNotBlank()) Text(amazonSearchMessage)
-                  amazonProducts.forEach { product ->
+                  amazonProducts.distinctBy { it.asin }.forEach { product ->
                     key(product.asin) {
-                      Card {
-                        Row(Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                          if (product.imageUrl.isNotBlank()) {
-                            AsyncImage(model = product.imageUrl, contentDescription = product.title,
-                              modifier = Modifier.size(75.dp))
+                      var graphExpanded by remember { mutableStateOf(false) }
+                      var offersExpanded by remember { mutableStateOf(false) }
+                      val pricing = manualOffers[product.asin]
+                      Card(Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(10.dp),verticalArrangement=Arrangement.spacedBy(4.dp)) {
+                          Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                            if (product.imageUrl.isNotBlank()) AsyncImage(model=product.imageUrl,contentDescription=product.title,modifier=Modifier.size(52.dp))
+                            Column(Modifier.weight(1f)) {
+                              Text(product.title,style=MaterialTheme.typography.titleSmall)
+                              Text("ASIN: ${product.asin}",style=MaterialTheme.typography.labelSmall)
+                              AmazonRankLines(product)
+                            }
                           }
-                          Column(Modifier.weight(1f).padding(start = 8.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text(product.title, style = MaterialTheme.typography.titleSmall)
-                            Text("ASIN: ${product.asin}")
-                            AmazonRankLines(product)
-                            ProductLink("Open Amazon product", product.url)
-                            OutlinedButton(onClick = {
+                          Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(4.dp)) {
+                            ProductLink("Amazon",product.url)
+                            TextButton(onClick = {
                               calculatorExpanded = true
                               dealName = product.title
                               amazonUrl = product.url
@@ -3745,8 +4243,34 @@ class MainActivity : ComponentActivity() {
                               amazonPriceResult = null
                               amazonPriceMessage = "Product selected. Tap Get Amazon Prices."
                               amazonSearchMessage = "Amazon product selected."
-                            }, enabled = !amazonPriceLoading) {
-                              Text("Use This Amazon Product")
+                            },enabled=!amazonPriceLoading) { Text("Use in calculator") }
+                          }
+                          HorizontalDivider()
+                          CompactHeader("Price & Rank History",graphExpanded,{
+                            graphExpanded = !graphExpanded
+                            if (graphExpanded && pricing == null) loadManualOffers(product)
+                          })
+                          if (graphExpanded) {
+                            if (manualOfferMessages[product.asin].orEmpty().isNotBlank() && pricing == null)
+                              Text(manualOfferMessages[product.asin].orEmpty(),style=MaterialTheme.typography.labelSmall)
+                            ManualHistory(product,historyPeriod,pricing,!scanning && !priceDataBusy && !amazonPriceLoading && !amazonSearching) {
+                              importText = ""
+                              importMessage = ""
+                              importProduct = product
+                            }
+                          }
+                          HorizontalDivider()
+                          CompactHeader("Offers",offersExpanded,{
+                            offersExpanded = !offersExpanded
+                            if (offersExpanded && pricing == null) loadManualOffers(product)
+                          }, if (pricing != null) "${pricing.offerCount} returned" else "")
+                          if (offersExpanded) {
+                            val status = manualOfferMessages[product.asin].orEmpty()
+                            if (status.isNotBlank()) Text(status,style=MaterialTheme.typography.bodySmall)
+                            if (pricing != null) ReturnedOffers(pricing)
+                            TextButton(onClick={ loadManualOffers(product) },
+                              enabled=!amazonPriceLoading && !scanning && !amazonSearching && !priceDataBusy) {
+                              Text(if (manualLoadingAsin == product.asin) "Loading…" else if (pricing == null) "Load offers" else "Refresh offers")
                             }
                           }
                         }
@@ -3779,6 +4303,18 @@ class MainActivity : ComponentActivity() {
                         scope.launch {
                           try {
                             val result = fetchAmazonPrice(requestedAsin) { amazonPriceMessage = it }
+                            val observedProduct = amazonProducts.firstOrNull { it.asin == requestedAsin }
+                            if (observedProduct != null) manualOffers[requestedAsin] = result
+                            if (recordHistory) {
+                              val retention = if (retainLifetime) null else 365
+                              val failure = withContext(Dispatchers.IO) {
+                                runCatching { PriceObservationStore(context).use { db ->
+                                  db.recordSnapshot(requestedAsin.uppercase(Locale.US), result, observedProduct, retention)
+                                } }.exceptionOrNull()
+                              }
+                              if (failure != null) priceDataMessage = "Local history could not be recorded."
+                            }
+                            MarketUi.revision++
                             if (selectedAmazonAsin == requestedAsin) {
                               amazonPriceResult = result
                               val lowest = result.lowestOffer
@@ -3788,17 +4324,6 @@ class MainActivity : ComponentActivity() {
                               } else {
                                 amazonPrice = "%.2f".format(Locale.US, lowest.totalPrice)
                                 amazonPriceMessage = "Amazon pricing loaded. Select an offer below."
-                                if (recordHistory) {
-                                  val warning = withContext(Dispatchers.IO) {
-                                    runCatching {
-                                      PriceObservationStore(context).use { db ->
-                                        db.record(requestedAsin.uppercase(Locale.US), lowest.totalPrice, System.currentTimeMillis(),
-                                          if (retainLifetime) null else 365)
-                                      }
-                                    }.exceptionOrNull()
-                                  }
-                                  if (warning != null) amazonPriceMessage += " Local history could not be recorded."
-                                }
                               }
                             }
                           } catch (e: CancellationException) {
@@ -4058,6 +4583,48 @@ class MainActivity : ComponentActivity() {
           } // Fixed header + content
         } // Content color provider
 
+        importProduct?.let { product ->
+          AlertDialog(onDismissRequest = { if (!priceDataBusy) importProduct = null },
+            title = { Text("Import history · ${product.asin}") },
+            text = {
+              Column(Modifier.heightIn(max=420.dp).verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(6.dp)) {
+                Text("Paste authorized US history for this exact ASIN and its current main category. Use total USD prices including shipping. Blank or - means unavailable; no values are inferred.",style=MaterialTheme.typography.bodySmall)
+                Text("timestamp,amazon,fba,fbm,rank,lowest",style=MaterialTheme.typography.labelMedium)
+                Text("Timestamp: YYYY-MM-DD (UTC) or ISO date/time ending Z. Lowest is optional, but needed for historical profit calculations.",style=MaterialTheme.typography.labelSmall)
+                if (!retainLifetime) Text("Only the last 365 days are retained.",style=MaterialTheme.typography.labelSmall)
+                OutlinedTextField(importText,{ importText=it },modifier=Modifier.fillMaxWidth(),minLines=4,maxLines=8,
+                  label={ Text("CSV data") },enabled=!priceDataBusy)
+                if (importMessage.isNotBlank()) Text(importMessage,style=MaterialTheme.typography.bodySmall)
+              }
+            },
+            confirmButton = {
+              TextButton(enabled=!priceDataBusy && !scanning && importText.isNotBlank(),onClick={
+                val data=importText
+                val retention=if (retainLifetime) null else 365
+                priceDataBusy=true
+                scope.launch {
+                  try {
+                    val count = withContext(Dispatchers.IO) {
+                      val events = parseMarketImport(data,product)
+                      val cutoff = retention?.let { System.currentTimeMillis()-it.toLong()*DAY_MS } ?: 0L
+                      val kept = events.filter { it.timestamp >= cutoff }
+                      PriceObservationStore(context).use { it.writeEvents(product.asin.uppercase(Locale.US),kept,retention) }
+                      kept.map { it.timestamp }.distinct().size
+                    }
+                    val prior = withContext(Dispatchers.IO) { PriceObservationStore(context).use { it.prior(product.asin.uppercase(Locale.US),retention) } }
+                    ScanRuntime.scannerResults=ScanRuntime.scannerResults.map { row ->
+                      if (row.amazon.asin.equals(product.asin,true)) row.copy(historicalPrices=prior) else row
+                    }
+                    MarketUi.revision++
+                    importMessage="Imported $count retained timestamp(s)."
+                  } catch (e: CancellationException) { throw e }
+                  catch (e: Exception) { importMessage=e.message ?: "Import failed." }
+                  finally { priceDataBusy=false }
+                }
+              }) { Text(if (priceDataBusy) "Importing…" else "Import") }
+            },dismissButton={ TextButton(onClick={ importProduct=null },enabled=!priceDataBusy) { Text("Close") } })
+        }
+
         if (confirmAction.isNotBlank()) {
           val action = confirmAction
           val title = when (action) {
@@ -4068,9 +4635,9 @@ class MainActivity : ComponentActivity() {
           }
           val message = when (action) {
             "results" -> "Current results will be removed. Saved deals, search history and discovery memory will be kept."
-            "history" -> "The previous scan summaries will be removed. Results, saved deals and discovery memory will be kept."
+            "history" -> "Archived product results will be removed. Current results, price observations, saved deals and discovery memory will be kept."
             "discovery" -> "Keyword rotation, exploration pages and recent listing memory will reset. Existing results, price history and saved deals will be kept."
-            else -> "All locally recorded price observations will be erased. Saved deals and search history will be kept. Historical opportunities will be removed from current results."
+            else -> "All locally recorded or imported price and rank observations will be erased. Saved deals and search history will be kept. Historical opportunities will be removed from current results."
           }
           AlertDialog(onDismissRequest = { confirmAction = "" }, title = { Text(title) },
             text = { Text(message) }, confirmButton = {
@@ -4087,6 +4654,7 @@ class MainActivity : ComponentActivity() {
                         try {
                           withContext(Dispatchers.IO) { PriceObservationStore(context).use { db -> db.clear() } }
                           ScanRuntime.scannerResults = ScanRuntime.scannerResults.map { it.copy(historicalPrices = emptyList()) }
+                          MarketUi.revision++
                           priceDataMessage = "Observed price history cleared."
                         } catch (e: Exception) {
                           priceDataMessage = "Could not clear price history: ${e.javaClass.simpleName}"
@@ -4139,71 +4707,4 @@ class MainActivity : ComponentActivity() {
                   val updated = savedDeals.toMutableList()
                   updated[index] = Deal(editName, buy, sale, ship, fee, extra,
                     editCategory, editEbayUrl, editAmazonUrl, editNotes, editStatus)
-                  persist(updated)
-                  editingDeal = null
-                } else {
-                  editMessage = "Enter a product name and valid nonnegative prices and costs. Fee must be 0–100%."
-                }
-              }) { Text("Save Changes") }
-            },
-            dismissButton = { TextButton(onClick = { editingDeal = null }) { Text("Cancel") } }
-          )
-        }
-
-        // -----------------------------------------------------
-        // DELETE DEAL DIALOG
-        // -----------------------------------------------------
-        if (deleteDeal != null) {
-          AlertDialog(
-            onDismissRequest = { deleteDeal = null },
-            title = { Text("Delete Deal?") },
-            text = { Text("Are you sure you want to delete ${deleteDeal?.name}?") },
-            confirmButton = {
-              TextButton(onClick = {
-                val updated = savedDeals.toMutableList()
-                updated.remove(deleteDeal)
-                persist(updated)
-                deleteDeal = null
-              }) { Text("Confirm Delete") }
-            },
-            dismissButton = { TextButton(onClick = { deleteDeal = null }) { Text("Cancel") } }
-          )
-        }
-      }
-    }
-  }
-  private fun showCrashDiagnostic(report: String) {
-    val padding = (20 * resources.displayMetrics.density).toInt()
-    val container = LinearLayout(this).apply {
-      orientation = LinearLayout.VERTICAL
-      setBackgroundColor(android.graphics.Color.WHITE)
-      setPadding(padding, padding * 2, padding, padding * 2)
-    }
-    container.addView(TextView(this).apply {
-      text = "FlipFinder startup diagnostic"
-      textSize = 21f
-      setTextColor(android.graphics.Color.BLACK)
-    })
-    container.addView(TextView(this).apply {
-      text = "The previous session ended unexpectedly. Your saved deals and settings have not been cleared. Copy the report below if you need help."
-      textSize = 15f
-      setTextColor(android.graphics.Color.BLACK)
-      setPadding(0, padding / 2, 0, padding / 2)
-    })
-    container.addView(TextView(this).apply {
-      text = report
-      textSize = 12f
-      setTextColor(android.graphics.Color.BLACK)
-      setTextIsSelectable(true)
-    })
-    container.addView(AndroidButton(this).apply {
-      text = "Try opening FlipFinder again"
-      setOnClickListener { CrashDiagnostics.clear(this@MainActivity); recreate() }
-    })
-    val scroll = ScrollView(this).apply {
-      setBackgroundColor(android.graphics.Color.WHITE)
-      addView(container)
-    }
-    setContentView(scroll)
-  }
-}
+          
