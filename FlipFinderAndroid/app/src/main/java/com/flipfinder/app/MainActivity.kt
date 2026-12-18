@@ -1757,6 +1757,7 @@ private suspend fun fetchAmazonPriceBatch(
   }
   return BatchPriceResult(prices, errors, unassignedError, throttled)
 }
+
 private fun parseAmazonPriceResponse(first: JSONObject): AmazonPriceResult {
   val statusCode = first.optJSONObject("status")?.optInt("statusCode", 0) ?: 0
   if (statusCode !in 200..299) {
@@ -2068,55 +2069,306 @@ private fun connectedEvents(a: MarketEvent, b: MarketEvent): Boolean =
     ((a.imported && b.imported) || b.timestamp - a.timestamp <= 2 * DAY_MS)
 
 private fun observedDrops(events: List<MarketEvent>): Int =
-  events.zipWithNext().count { (a,b) -> connectedEvents(a,b) && b.value!! < a.value!! }
+  events.zipWithNext().count { (a,b) -> a.category.isNotBlank() && connectedEvents(a,b) && b.value!! < a.value!! }
+
+// Read-only historical market data. The credential and returned series stay
+// in this process; no automatic recording, server proxy, or disk persistence.
+private data class KeepaHistory(
+  val events: List<MarketEvent>,
+  val updatedAt: Long?,
+  val offersUpdatedAt: Long?,
+  val tokensLeft: Int?,
+  val categoryKnown: Boolean
+)
+private class KeepaReadFailure(val publicMessage: String, val tokens: Int? = null,
+  val retryMs: Long = 0L) : Exception(publicMessage)
+
+private fun keepaTimestamp(minutes: Long, now: Long): Long? {
+  if (minutes !in 1L..100_000_000L) return null
+  val timestamp = (minutes + 21_564_000L) * 60_000L
+  return timestamp.takeIf { it <= now + 60_000L }
+}
+
+// A product request returns change points, not daily snapshots. US prices are
+// cents; merchant-fulfilled prices are triples with shipping in cents.
+private fun decodeKeepaHistory(root: JSONObject, asin: String, now: Long): KeepaHistory {
+  val products = root.optJSONArray("products") ?: JSONArray()
+  val product = (0 until products.length()).asSequence().mapNotNull { products.optJSONObject(it) }
+    .firstOrNull { it.optString("asin").equals(asin, true) && it.optInt("domainId", 1) == 1 }
+    ?: throw KeepaReadFailure("Keepa has no historical data for this ASIN.", root.optInt("tokensLeft", -1).takeIf { it >= 0 })
+  val csv = product.optJSONArray("csv") ?: JSONArray()
+  val updated = keepaTimestamp(product.optLong("lastUpdate", -1L), now)
+  val offersUpdates = csv.optJSONArray(15)
+  val offersUpdated = if (offersUpdates != null && offersUpdates.length() >= 2) {
+    (0 until offersUpdates.length() - 1 step 2).mapNotNull {
+      keepaTimestamp(offersUpdates.optLong(it, -1L), now)
+    }.maxOrNull()
+  } else null
+  val references = product.optJSONArray("salesRankReferenceHistory") ?: JSONArray()
+  val categories = (0 until references.length() - 1 step 2).mapNotNull { i ->
+    keepaTimestamp(references.optLong(i, -1L), now)?.let {
+      it to references.optLong(i + 1, -1L).takeIf { id -> id > 0 }?.toString().orEmpty()
+    }
+  }.sortedBy { it.first }.distinctBy { it.first }
+  val latestCategory = product.optLong("salesRankReference", -1L).takeIf { it > 0 }?.toString().orEmpty()
+  fun categoryAt(timestamp: Long): String {
+    if (categories.isEmpty()) return latestCategory
+    val index = categories.binarySearch { it.first.compareTo(timestamp) }
+    return categories.getOrNull(if (index >= 0) index else -index - 2)?.second.orEmpty()
+  }
+  val result = mutableListOf<MarketEvent>()
+  for ((kind, index, stride) in listOf(Triple(MarketKind.AMAZON, 0, 2),
+      Triple(MarketKind.FBA, 10, 2), Triple(MarketKind.FBM, 7, 3),
+      Triple(MarketKind.RANK, 3, 2))) {
+    val source = csv.optJSONArray(index) ?: continue
+    if (source.length() % stride != 0) continue // malformed series, not guessed values
+    val points = mutableListOf<MarketEvent>()
+    for (i in 0 until source.length() step stride) {
+      val timestamp = keepaTimestamp(source.optLong(i, -1L), now) ?: continue
+      val raw = source.optLong(i + 1, -1L)
+      val shipping = if (stride == 3) source.optLong(i + 2, -1L) else 0L
+      val value = if (raw <= 0 || shipping < 0) null else if (kind == MarketKind.RANK)
+        raw.toDouble() else raw.toDouble() / 100.0 + shipping.toDouble() / 100.0
+      points.add(MarketEvent(timestamp, kind, value,
+        if (kind == MarketKind.RANK) categoryAt(timestamp) else "", true))
+    }
+    // Do not join ranks across known changes to the main category.
+    if (kind == MarketKind.RANK && points.isNotEmpty()) {
+      for (reference in categories) {
+        if (reference.first > points.minOf { it.timestamp } &&
+          reference.first <= (updated ?: points.maxOf { it.timestamp })) {
+          points.add(MarketEvent(reference.first, kind, null, reference.second, true))
+        }
+      }
+    }
+    val sorted = points.sortedBy { it.timestamp }.groupBy { it.timestamp }
+      .values.map { sameTime -> sameTime.firstOrNull { it.value != null } ?: sameTime.last() }
+    result.addAll(sorted)
+    val last = sorted.lastOrNull() ?: continue
+    val through = if (kind == MarketKind.FBA || kind == MarketKind.FBM) offersUpdated else updated
+    // Carry the last change only to the provider's own last update, not today.
+    if (through != null && through > last.timestamp) result.add(last.copy(timestamp = through))
+  }
+  return KeepaHistory(result, updated, offersUpdated, root.optInt("tokensLeft", -1).takeIf { it >= 0 },
+    categories.any { it.second.isNotBlank() } || latestCategory.isNotBlank())
+}
+
+private suspend fun requestKeepaHistory(asin: String, key: String): KeepaHistory =
+  withContext(Dispatchers.IO) {
+    val encodedKey = URLEncoder.encode(key, "UTF-8")
+    val address = URL("https://api.keepa.com/product?key=$encodedKey&domain=1&asin=$asin" +
+      "&history=1&offers=20&update=168")
+    val connection = address.openConnection() as HttpURLConnection
+    try {
+      connection.instanceFollowRedirects = false
+      connection.requestMethod = "GET"
+      connection.connectTimeout = 15_000
+      connection.readTimeout = 45_000
+      connection.setRequestProperty("Accept-Encoding", "gzip")
+      val status = connection.responseCode
+      val input = if (status == 200) connection.inputStream else connection.errorStream
+      val root = if (input == null) JSONObject() else input.use { stream ->
+        val decoded = if (connection.contentEncoding.equals("gzip", true)) java.util.zip.GZIPInputStream(stream) else stream
+        decoded.use { data ->
+          val out = java.io.ByteArrayOutputStream()
+          val buffer = ByteArray(8192)
+          while (true) {
+            val count = data.read(buffer)
+            if (count < 0) break
+            if (out.size() + count > 24 * 1024 * 1024)
+              throw KeepaReadFailure("Keepa history is too large to load safely on this device.")
+            out.write(buffer, 0, count)
+          }
+          JSONObject(out.toString("UTF-8"))
+        }
+      }
+      val tokens = root.optInt("tokensLeft", -1).takeIf { it >= 0 }
+      if (status == 429) throw KeepaReadFailure("Keepa token allowance reached. Try again after tokens refill.",
+        tokens, root.optLong("refillIn", 15_000L).coerceIn(1000L, 120_000L))
+      if (status == 401 || status == 403) throw KeepaReadFailure("Keepa did not authorize this key.", tokens)
+      if (status != 200 || root.has("error") && !root.isNull("error"))
+        throw KeepaReadFailure("Keepa history unavailable (HTTP $status).", tokens)
+      decodeKeepaHistory(root, asin, System.currentTimeMillis())
+    } finally { connection.disconnect() }
+  }
+
+// Finish a manually started request if the panel is collapsed. Reopening it
+// or changing the period uses the same session result, without another charge.
+private object KeepaHistorySession {
+  private var credential = ""
+  var version by mutableStateOf(0)
+    private set
+  var connected by mutableStateOf(false)
+    private set
+  var tokensLeft by mutableStateOf<Int?>(null)
+    private set
+  val histories = mutableStateMapOf<String, KeepaHistory>()
+  val loading = mutableStateMapOf<String, Boolean>()
+  val errors = mutableStateMapOf<String, String>()
+  private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+  private val lock = Mutex()
+  private val jobs = mutableMapOf<String, Job>()
+  private val order = mutableListOf<String>()
+  private var retryAfter = 0L
+  fun setKey(value: String) {
+    version++
+    jobs.values.toList().forEach { it.cancel() }
+    jobs.clear()
+    histories.clear()
+    loading.clear()
+    errors.clear()
+    order.clear()
+    retryAfter = 0L
+    tokensLeft = null
+    credential = value.trim()
+    connected = credential.isNotBlank()
+  }
+  fun load(rawAsin: String, force: Boolean = false) {
+    val asin = rawAsin.uppercase(Locale.US)
+    if (!connected || !asin.matches(Regex("[A-Z0-9]{10}")) ||
+      loading[asin] == true || !force && (histories.containsKey(asin) || errors.containsKey(asin))) return
+    val key = credential
+    val generation = version
+    if (SystemClock.elapsedRealtime() < retryAfter) {
+      errors[asin] = "Keepa is refilling its token allowance. Try again shortly."
+      return
+    }
+    errors.remove(asin)
+    loading[asin] = true
+    // New requests are serialized; every requested ASIN is explicit.
+    jobs[asin] = scope.launch {
+      try {
+        val history = lock.withLock {
+          if (SystemClock.elapsedRealtime() < retryAfter)
+            throw KeepaReadFailure("Keepa is refilling its token allowance. Try again shortly.")
+          requestKeepaHistory(asin, key)
+        }
+        if (version == generation) {
+          histories[asin] = history
+          tokensLeft = history.tokensLeft
+          order.remove(asin)
+          order.add(asin)
+          while (order.size > 12) histories.remove(order.removeAt(0))
+        }
+      } catch (e: CancellationException) { throw e }
+      catch (e: KeepaReadFailure) {
+        if (version == generation) {
+          errors[asin] = e.publicMessage
+          e.tokens?.let { tokensLeft = it }
+          if (e.retryMs > 0) retryAfter = SystemClock.elapsedRealtime() + e.retryMs
+        }
+      } catch (e: Exception) {
+        // Exception messages may contain the request URL (and credential).
+        if (version == generation) errors[asin] = "Could not load Keepa history. Check the connection and try again."
+      } finally {
+        if (version == generation) {
+          loading.remove(asin)
+          jobs.remove(asin)
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun KeepaHistoryPanel(product: AmazonProduct, period: HistoryPeriod) {
+  val asin = product.asin.uppercase(Locale.US)
+  var keyDialog by remember { mutableStateOf(false) }
+  var draftKey by remember { mutableStateOf("") }
+  val generation = KeepaHistorySession.version
+  val history = KeepaHistorySession.histories[asin]
+  val loading = KeepaHistorySession.loading[asin] == true
+  val error = KeepaHistorySession.errors[asin]
+  LaunchedEffect(asin, generation) { KeepaHistorySession.load(asin) }
+  DisableSelection {
+    if (!KeepaHistorySession.connected) {
+      Text("Connect an existing Keepa API key to load actual historical prices and rank.",
+        style = MaterialTheme.typography.bodySmall)
+      Text("Key and data stay in app memory; no automatic local price recording. The key is sent only to Keepa.",
+        style = MaterialTheme.typography.labelSmall)
+      OutlinedButton(onClick = { draftKey = ""; keyDialog = true }) { Text("Connect Keepa") }
+    } else {
+      Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text("Keepa" + (KeepaHistorySession.tokensLeft?.let { " · $it tokens left" } ?: ""),
+          style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f))
+        TextButton(onClick = { draftKey = ""; keyDialog = true }) { Text("Change key") }
+        TextButton(onClick = { KeepaHistorySession.setKey("") }) { Text("Disconnect") }
+      }
+      if (loading) {
+        LinearProgressIndicator(Modifier.fillMaxWidth())
+        Text("Loading actual historical data…", style = MaterialTheme.typography.labelSmall)
+      }
+      if (error != null) {
+        Text(error, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+        TextButton(onClick = { KeepaHistorySession.load(asin, true) }, enabled = !loading) { Text("Retry") }
+      }
+      if (history == null && error == null && !loading) {
+        TextButton(onClick = { KeepaHistorySession.load(asin, true) }) { Text("Load historical data") }
+      }
+      if (history != null) {
+        MarketHistoryChart(product, period, history)
+        TextButton(onClick = { KeepaHistorySession.load(asin, true) }, enabled = !loading) { Text("Refresh historical data") }
+      }
+      Text("Uncached historical requests with FBA/FBM can use 5–12 tokens. Switching time ranges does not request data again.",
+        style = MaterialTheme.typography.labelSmall)
+    }
+    if (keyDialog) {
+      AlertDialog(onDismissRequest = { draftKey = ""; keyDialog = false },
+        title = { Text("Connect Keepa") },
+        text = {
+          Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text("Enter your existing key privately on this device. Do not share it in screenshots or messages.")
+            OutlinedTextField(value = draftKey, onValueChange = { draftKey = it },
+              label = { Text("API key") }, singleLine = true, modifier = Modifier.fillMaxWidth(),
+              visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+              keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
+          }
+        },
+        confirmButton = {
+          TextButton(onClick = {
+            KeepaHistorySession.setKey(draftKey)
+            draftKey = ""; keyDialog = false
+          }, enabled = draftKey.trim().isNotEmpty()) { Text("Connect") }
+        },
+        dismissButton = { TextButton(onClick = { draftKey = ""; keyDialog = false }) { Text("Cancel") } })
+    }
+  }
+}
+
+// Preserve the last known change at the left edge only if its tracked interval
+// reaches this window. Do not fill any time after the last provider update.
+private fun clipMarketEvents(events: List<MarketEvent>, start: Long, end: Long): List<MarketEvent> {
+  val sorted = events.sortedBy { it.timestamp }
+  val visible = sorted.filter { it.timestamp in start..end }
+  val earlier = sorted.lastOrNull { it.timestamp < start }
+  val afterStart = sorted.firstOrNull { it.timestamp >= start }
+  val baseline = earlier?.takeIf { afterStart != null && afterStart.timestamp > start &&
+    (afterStart.kind != MarketKind.RANK || afterStart.value == null || it.category == afterStart.category) }
+    ?.copy(timestamp = start)
+  return listOfNotNull(baseline) + visible
+}
 
 @Composable
 private fun MarketHistoryChart(product: AmazonProduct, period: HistoryPeriod,
-  current: AmazonPriceResult? = null) {
-  val context = LocalContext.current
-  val revision = MarketUi.revision
-  var stored by remember(product.asin) { mutableStateOf(emptyList<MarketEvent>()) }
-  var loadMessage by remember(product.asin) { mutableStateOf("Loading history…") }
-  LaunchedEffect(product.asin, revision) {
-    loadMessage = "Loading history…"
-    try {
-      stored = withContext(Dispatchers.IO) {
-        val retain = context.getSharedPreferences("FlipFinderSettings", Context.MODE_PRIVATE).getBoolean("retainLifetime",false)
-        PriceObservationStore(context).use { it.events(product.asin.uppercase(Locale.US), if (retain) null else 365) }
-      }
-      loadMessage = ""
-    } catch (e: CancellationException) { throw e }
-    catch (e: Exception) { stored = emptyList(); loadMessage = "Price history unavailable." }
-  }
-  val now = remember(revision, current, period) { System.currentTimeMillis() }
-  val rankKey = rankCategory(product)
-  val liveEvents = current?.let { pricing ->
-    val at = pricing.observedAt
-    listOf(MarketEvent(at, MarketKind.AMAZON, pricing.offers.firstOrNull { it.channel == "Amazon" }?.totalPrice),
-      MarketEvent(at, MarketKind.FBA, pricing.offers.firstOrNull { it.channel == "FBA" }?.totalPrice),
-      MarketEvent(at, MarketKind.FBM, pricing.offers.firstOrNull { it.channel == "FBM" }?.totalPrice),
-      MarketEvent(at, MarketKind.RANK, product.rank?.toDouble(),rankKey))
-  }.orEmpty()
+  history: KeepaHistory) {
+  val now = remember(history, period) { System.currentTimeMillis() }
   val start = period.days?.let { now - it.toLong() * DAY_MS }
-    ?: (stored + liveEvents).minOfOrNull { it.timestamp } ?: now - DAY_MS
+    ?: history.events.minOfOrNull { it.timestamp } ?: now - DAY_MS
   val end = maxOf(now, start + 1L)
-  val series = remember(stored, current, start, end, rankKey) {
-    val all = (stored + liveEvents).filter { it.timestamp in start..end }
-      .distinctBy { it.kind to it.timestamp }.sortedBy { it.timestamp }
-      .map { if (it.kind == MarketKind.RANK && (rankKey.isBlank() || it.category != rankKey))
-        it.copy(value = null) else it }
-    MarketKind.values().filter { it != MarketKind.LOWEST }.associateWith { kind -> all.filter { it.kind == kind } }
+  val series = remember(history, start, end) {
+    MarketKind.values().filter { it != MarketKind.LOWEST }.associateWith { kind ->
+      clipMarketEvents(history.events.filter { it.kind == kind }, start, end)
+    }
   }
-  val timestamps = series.values.flatten().filter { it.value != null }.map { it.timestamp }.distinct().sorted()
   val token = remember(product.asin) { Any() }
   var selected by remember(product.asin, period) { mutableStateOf<Long?>(null) }
   DisposableEffect(token, period) {
     onDispose { if (MarketUi.activeChart === token) MarketUi.activeChart = null }
   }
   val cursor = selected.takeIf { MarketUi.activeChart === token }
-  val plotted = series.values.flatten().filter { it.value != null }
-  val prices = plotted.filter { it.kind != MarketKind.RANK }.mapNotNull { it.value }
-  val ranks = plotted.filter { it.kind == MarketKind.RANK }.mapNotNull { it.value }
+  val plotted = remember(series) { series.values.flatten().filter { it.value != null } }
+  val prices = remember(plotted) { plotted.filter { it.kind != MarketKind.RANK }.mapNotNull { it.value } }
+  val ranks = remember(plotted) { plotted.filter { it.kind == MarketKind.RANK }.mapNotNull { it.value } }
   val priceMin = prices.minOrNull() ?: 0.0
   val priceMax = prices.maxOrNull() ?: 1.0
   val pPad = maxOf((priceMax-priceMin)*0.1, priceMax*0.025, 0.5)
@@ -2129,11 +2381,13 @@ private fun MarketHistoryChart(product: AmazonProduct, period: HistoryPeriod,
   val rHigh = maxOf(rankMax+rPad,rLow+1.0)
   fun displayed(kind: MarketKind): MarketEvent? {
     val events = series[kind].orEmpty()
-    val point = if (cursor == null) events.lastOrNull() else events.lastOrNull { it.timestamp <= cursor }
+    val index = if (cursor == null) events.lastIndex else events.binarySearch { it.timestamp.compareTo(cursor) }
+      .let { if (it >= 0) it else -it - 2 }
+    val point = events.getOrNull(index)
     // No claim of a price after its last known observation or in an explicit gap.
     if (cursor != null && point != null && point.timestamp != cursor) {
-      val next = events.firstOrNull { it.timestamp > cursor }
-      if (next == null || !connectedEvents(point,next)) return null
+      val next = events.getOrNull(index + 1)
+      if (next == null || (next.value != null && !connectedEvents(point,next))) return null
     }
     return point?.takeIf { it.value != null }
   }
@@ -2156,14 +2410,14 @@ private fun MarketHistoryChart(product: AmazonProduct, period: HistoryPeriod,
         }
       }
       if (plotted.isEmpty()) {
-        Text(loadMessage.ifBlank { "No recorded price or rank history for this period." }, style = MaterialTheme.typography.bodySmall)
+        Text("No historical prices or ranks returned for this period.", style = MaterialTheme.typography.bodySmall)
       } else {
-        Canvas(Modifier.fillMaxWidth().height(205.dp).pointerInput(token, period, timestamps, start, end) {
+        Canvas(Modifier.fillMaxWidth().height(205.dp).pointerInput(token, period, start, end) {
           fun choose(x: Float) {
             val left = 44.dp.toPx()
             val width = (size.width - left - 54.dp.toPx()).coerceAtLeast(1f)
             val at = start + ((end-start).toDouble() * ((x-left)/width).toDouble().coerceIn(0.0,1.0)).toLong()
-            selected = timestamps.minByOrNull { kotlin.math.abs(it-at) }
+            selected = at
             MarketUi.activeChart = token
           }
           awaitEachGesture {
@@ -2199,11 +2453,14 @@ private fun MarketHistoryChart(product: AmazonProduct, period: HistoryPeriod,
               val yy = top+height*frac
               drawLine(grid, Offset(left,yy),Offset(left+width,yy),strokeWidth=stroke)
               paint.color = labelColor.toArgb(); paint.textAlign = AndroidPaint.Align.LEFT
-              if (prices.isNotEmpty()) native.drawText("$" + "%.0f".format(Locale.US,pHigh-(pHigh-pLow)*frac),0f,yy+3.dp.toPx(),paint)
+              if (prices.isNotEmpty()) native.drawText("$" +
+                (if (pHigh-pLow < 10.0) "%.2f" else "%.0f").format(Locale.US,pHigh-(pHigh-pLow)*frac),
+                0f,yy+3.dp.toPx(),paint)
               paint.color = MarketKind.RANK.color.toArgb()
               if (ranks.isNotEmpty()) {
                 val value = rHigh-(rHigh-rLow)*frac
-                native.drawText(if (rHigh >= 10000) "#%.0fk".format(Locale.US,value/1000) else "#%.0f".format(Locale.US,value),
+                native.drawText(if (rHigh >= 10000) (if (rHigh-rLow < 5000) "#%.1fk" else "#%.0fk").format(Locale.US,value/1000)
+                  else "#%.0f".format(Locale.US,value),
                   left+width+4.dp.toPx(),yy+3.dp.toPx(),paint)
               }
             }
@@ -2212,7 +2469,8 @@ private fun MarketHistoryChart(product: AmazonProduct, period: HistoryPeriod,
               drawLine(grid,Offset(xx,top),Offset(xx,top+height),strokeWidth=stroke)
               if (i % 2 == 0) {
                 val day = start + (end-start)*i/4
-                val date = DateTimeFormatter.ofPattern("MMM d",Locale.US).withZone(ZoneId.systemDefault()).format(Instant.ofEpochMilli(day))
+                val date = DateTimeFormatter.ofPattern(if (end-start > 365L*DAY_MS) "MMM yyyy" else "MMM d",Locale.US)
+                  .withZone(ZoneId.systemDefault()).format(Instant.ofEpochMilli(day))
                 paint.textAlign=AndroidPaint.Align.CENTER; paint.color=labelColor.toArgb()
                 native.drawText(date,xx,top+height+15.dp.toPx(),paint)
               }
@@ -2220,14 +2478,17 @@ private fun MarketHistoryChart(product: AmazonProduct, period: HistoryPeriod,
           }
           series.forEach { (kind, events) ->
             for ((a,b) in events.zipWithNext()) {
-              if (!connectedEvents(a,b)) continue
-              val ax=x(a.timestamp); val bx=x(b.timestamp); val ay=y(kind,a.value!!); val by=y(kind,b.value!!)
+              val av = a.value ?: continue
+              // A known price persists until the next recorded change, including
+              // an explicit unavailable event. Never draw across a category change.
+              if (b.value != null && !connectedEvents(a,b)) continue
+              val ax=x(a.timestamp); val bx=x(b.timestamp); val ay=y(kind,av)
               if (kind == MarketKind.AMAZON) {
                 val fill=Path().apply { moveTo(ax,top+height); lineTo(ax,ay); lineTo(bx,ay); lineTo(bx,top+height); close() }
                 drawPath(fill,kind.color.copy(alpha=0.16f))
               }
               drawLine(kind.color,Offset(ax,ay),Offset(bx,ay),strokeWidth=2.dp.toPx())
-              drawLine(kind.color,Offset(bx,ay),Offset(bx,by),strokeWidth=2.dp.toPx())
+              b.value?.let { drawLine(kind.color,Offset(bx,ay),Offset(bx,y(kind,it)),strokeWidth=2.dp.toPx()) }
             }
             // Isolated observations remain visible without inventing a trend.
             events.forEachIndexed { i, e ->
@@ -2247,13 +2508,17 @@ private fun MarketHistoryChart(product: AmazonProduct, period: HistoryPeriod,
       }
       Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
         Text(period.days?.let { "$it days ago" } ?: "Earliest", style = MaterialTheme.typography.labelSmall)
-        Text("${observedDrops(series[MarketKind.RANK].orEmpty())} rank drops", color = MarketKind.RANK.color,
-          style = MaterialTheme.typography.labelSmall)
+        Text(if (history.categoryKnown) "${observedDrops(series[MarketKind.RANK].orEmpty())} rank drops"
+          else "Rank drops unknown", color = MarketKind.RANK.color, style = MaterialTheme.typography.labelSmall)
         Text("Today", style = MaterialTheme.typography.labelSmall)
       }
       if (cursor != null) Text(timeLabel(cursor), modifier = Modifier.fillMaxWidth(),
         textAlign = TextAlign.Center, style = MaterialTheme.typography.labelSmall)
-      Text("Observed changes only; rank drops are not confirmed sales. Gaps mean unknown data.", style = MaterialTheme.typography.labelSmall)
+      Text("Source: Keepa · Amazon US", style = MaterialTheme.typography.labelMedium)
+      history.updatedAt?.let { Text("Price and main-rank data updated: ${timeLabel(it)}", style = MaterialTheme.typography.labelSmall) }
+      history.offersUpdatedAt?.let { Text("FBA/FBM data updated: ${timeLabel(it)}", style = MaterialTheme.typography.labelSmall) }
+      Text("Rank drops are not confirmed sales. No line is drawn after a series' last known update or through unavailable data.",
+        style = MaterialTheme.typography.labelSmall)
     }
   }
 }
@@ -2349,39 +2614,15 @@ private fun ReturnedOffers(pricing: AmazonPriceResult) {
 }
 
 @Composable
-private fun ManualHistory(product: AmazonProduct, defaultPeriod: HistoryPeriod, pricing: AmazonPriceResult?,
-  canImport: Boolean, onImport: () -> Unit) {
+private fun ManualHistory(product: AmazonProduct, defaultPeriod: HistoryPeriod) {
   var period by remember(defaultPeriod) { mutableStateOf(defaultPeriod) }
   HistoryTabs(period) { period = it }
-  MarketHistoryChart(product, period, pricing)
-  TextButton(onClick=onImport,enabled=canImport) { Text("Import price & rank history") }
+  KeepaHistoryPanel(product, period)
 }
 
 @Composable
 private fun PriceHistoryPanel(result: ScannerDeal, defaultPeriod: HistoryPeriod) {
-  var period by remember(defaultPeriod) { mutableStateOf(defaultPeriod) }
-  HistoryTabs(period) { period = it }
-  MarketHistoryChart(result.amazon, period, result.pricing)
-  val stats = remember(result.historicalPrices, period) { historyStats(result.historicalPrices, period) }
-  if (stats == null) {
-    Text("No earlier daily observations for this period.", style = MaterialTheme.typography.bodySmall)
-    Text("History begins with recorded observations. Lifetime means all retained local data, not the ASIN’s full marketplace history.", style = MaterialTheme.typography.bodySmall)
-    return
-  }
-  MetricLine("Median observed price", money(stats.median))
-  MetricLine("Observed low / high", "${money(stats.low)} / ${money(stats.high)}")
-  MetricLine("Observed price range", percent((stats.high - stats.low) / stats.median * 100.0))
-  MetricLine("Latest earlier observation", money(stats.points.last().price))
-  Text("${stats.points.size} observed days · ${dateLabel(stats.points.first().timestamp)} – ${dateLabel(stats.points.last().timestamp)}",
-    style = MaterialTheme.typography.labelSmall)
-  if (stats.sufficientlySampled) {
-    val historical = result.atPrice(stats.median, EstimateBasis.HISTORICAL, period = period)
-    MetricLine("Historical potential per pack", money(historical.profitPerSale),
-      color = if (historical.profitPerSale > 0) Color(0xFF4ADE80) else MaterialTheme.colorScheme.error)
-    if (result.quantityPlan != null) MetricLine("Historical cash after lot", money(historical.cashSurplus))
-  } else Text("Not enough earlier observed days for a historical opportunity.", style = MaterialTheme.typography.bodySmall)
-  Text("Observed offer prices, not completed sales. No recovery or demand is guaranteed. Earlier days only; gaps are not filled.",
-    style = MaterialTheme.typography.bodySmall)
+  ManualHistory(result.amazon, defaultPeriod)
 }
 
 @Composable
@@ -2478,8 +2719,7 @@ fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Un
         }
       }
       HorizontalDivider()
-      CompactHeader("Price history", priceHistoryExpanded, { priceHistoryExpanded = !priceHistoryExpanded },
-        "${result.historicalPrices.size} prior days")
+      CompactHeader("Historical Data", priceHistoryExpanded, { priceHistoryExpanded = !priceHistoryExpanded })
       if (priceHistoryExpanded) PriceHistoryPanel(result, defaultPeriod)
       CompactHeader("Listing details", expanded, onExpand)
       if (expanded) {
@@ -2653,29 +2893,35 @@ private const val PRODUCT_HISTORY_LIMIT = 50
 private data class ScanHistoryEntry(
   val key: String, val timestamp: Long, val title: String, val asin: String,
   val image: String, val ebayTitle: String, val ebayUrl: String, val amazonUrl: String,
-  val buyingTotal: Double, val sellingPerPack: Double, val profitPerPack: Double,
-  val margin: Double, val roi: Double, val confidence: String, val basis: String,
-  val rank: Int?, val category: String, val quantity: String, val cash: Double, val reason: String
+  val buyingTotal: Double, val sellingPerPack: Double?, val profitPerPack: Double?,
+  val margin: Double?, val roi: Double?, val confidence: String, val basis: String,
+  val rank: Int?, val category: String, val quantity: String, val cash: Double?, val reason: String
 )
 private fun ScanHistoryEntry.toJson(): JSONObject = JSONObject().put("key",key).put("timestamp",timestamp)
   .put("title",title).put("asin",asin).put("image",image).put("ebayTitle",ebayTitle)
   .put("ebayUrl",ebayUrl).put("amazonUrl",amazonUrl).put("buyingTotal",buyingTotal)
-  .put("sellingPerPack",sellingPerPack).put("profitPerPack",profitPerPack).put("margin",margin)
-  .put("roi",roi).put("confidence",confidence).put("basis",basis).put("rank",rank ?: JSONObject.NULL)
-  .put("category",category).put("quantity",quantity).put("cash",cash).put("reason",reason)
+  .put("sellingPerPack",sellingPerPack ?: JSONObject.NULL).put("profitPerPack",profitPerPack ?: JSONObject.NULL)
+  .put("margin",margin ?: JSONObject.NULL).put("roi",roi ?: JSONObject.NULL)
+  .put("confidence",confidence).put("basis",basis).put("rank",rank ?: JSONObject.NULL)
+  .put("category",category).put("quantity",quantity).put("cash",cash ?: JSONObject.NULL).put("reason",reason)
 private fun scanHistoryPrefs(context: Context) =
   context.getSharedPreferences("FlipFinderScanHistory", Context.MODE_PRIVATE)
 private fun loadScanHistory(context: Context): List<ScanHistoryEntry> {
   val array = runCatching { JSONArray(scanHistoryPrefs(context).getString("productEntriesV2", "[]")) }.getOrDefault(JSONArray())
   return (0 until minOf(array.length(), PRODUCT_HISTORY_LIMIT)).mapNotNull { i ->
     val row = array.optJSONObject(i) ?: return@mapNotNull null
-    val values = listOf("buyingTotal","sellingPerPack","profitPerPack","margin","roi","cash").map { row.optDouble(it) }
-    if (values.any { !it.isFinite() } || values[2] <= 0 || row.optString("key").isBlank()) return@mapNotNull null
+    val buying = row.optDouble("buyingTotal").takeIf { it.isFinite() && it >= 0 } ?: return@mapNotNull null
+    val values = listOf("sellingPerPack","profitPerPack","margin","roi","cash")
+      .map { field -> row.optDouble(field).takeIf { it.isFinite() } }
+    val basis = row.optString("basis")
+    if (row.optString("key").isBlank()) return@mapNotNull null
+    val unpriced = basis == "No current offer"
+    if ((!unpriced && values.any { it == null }) || (unpriced && values.any { it != null })) return@mapNotNull null
     ScanHistoryEntry(row.optString("key"), row.optLong("timestamp"), row.optString("title"),
       row.optString("asin"),row.optString("image"),row.optString("ebayTitle"),row.optString("ebayUrl"),
-      row.optString("amazonUrl"),values[0],values[1],values[2],values[3],values[4],
-      row.optString("confidence"),row.optString("basis"),row.optInt("rank",0).takeIf { it > 0 },
-      row.optString("category"),row.optString("quantity"),values[5],row.optString("reason"))
+      row.optString("amazonUrl"),buying,values[0],values[1],values[2],values[3],
+      row.optString("confidence"),basis,row.optInt("rank",0).takeIf { it > 0 },
+      row.optString("category"),row.optString("quantity"),values[4],row.optString("reason"))
   }
 }
 private fun persistScanHistory(context: Context, entries: List<ScanHistoryEntry>) {
@@ -2684,14 +2930,17 @@ private fun persistScanHistory(context: Context, entries: List<ScanHistoryEntry>
   scanHistoryPrefs(context).edit().putString("productEntriesV2", array.toString()).apply()
 }
 private fun archiveEntry(row: ScannerDeal, timestamp: Long): ScanHistoryEntry? {
-  if (!row.hasEstimate || row.profitPerSale <= 0 || listOf(row.buyingTotal,row.sellingPrice,row.profitPerSale,
-      row.margin,row.roi,row.cashSurplus).any { !it.isFinite() }) return null
+  if (!row.buyingTotal.isFinite() || row.buyingTotal < 0) return null
+  val priced = row.hasEstimate
+  if (priced && listOf(row.sellingPrice,row.profitPerSale,row.margin,row.roi,row.cashSurplus)
+      .any { !it.isFinite() }) return null
   return ScanHistoryEntry(listingKey(row.ebay) + "|" + row.amazon.asin, timestamp, row.amazon.title,
     row.amazon.asin, row.amazon.imageUrl, row.ebay.title, row.ebay.url, row.amazon.url, row.buyingTotal,
-    row.sellingPrice / row.sales, row.profitPerSale, row.margin, row.roi, row.matchConfidence.label,
-    if (row.basis == EstimateBasis.HISTORICAL) "Historical estimate" else "Price at scan",
+    if (priced) row.sellingPrice / row.sales else null, row.profitPerSale.takeIf { priced },
+    row.margin.takeIf { priced }, row.roi.takeIf { priced }, row.matchConfidence.label,
+    if (!priced) "No current offer" else if (row.basis == EstimateBasis.HISTORICAL) "Historical estimate" else "Price at scan",
     row.amazon.rank, row.category, row.quantityPlan?.let { "${it.ebayUnits} units → ${it.sellablePacks} × ${it.amazonUnits}-pack · ${it.leftovers} leftover" }.orEmpty(),
-    row.cashSurplus, row.matchReason)
+    row.cashSurplus.takeIf { priced }, row.matchReason)
 }
 @Composable
 private fun ArchivedProductCard(entry: ScanHistoryEntry, expanded: Boolean, toggle: () -> Unit) {
@@ -2703,7 +2952,10 @@ private fun ArchivedProductCard(entry: ScanHistoryEntry, expanded: Boolean, togg
         Column(Modifier.weight(1f)) {
           Text(entry.title, style = MaterialTheme.typography.titleSmall, maxLines = if (expanded) 5 else 2, overflow = TextOverflow.Ellipsis)
           Text("${entry.confidence} · ${entry.basis}", style = MaterialTheme.typography.labelSmall)
-          Text("${money(entry.profitPerPack)} / pack", color = Color(0xFF4ADE80), style = MaterialTheme.typography.titleMedium)
+          val profit = entry.profitPerPack
+          Text(profit?.let { "${money(it)} / pack" } ?: "Unpriced · no current offer",
+            color = when { profit == null -> Color(0xFFFBBF24); profit >= 0 -> Color(0xFF4ADE80); else -> MaterialTheme.colorScheme.error },
+            style = MaterialTheme.typography.titleMedium)
         }
         Icon(if (expanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore, if (expanded) "Collapse product" else "Expand product")
       }
@@ -2711,17 +2963,18 @@ private fun ArchivedProductCard(entry: ScanHistoryEntry, expanded: Boolean, togg
       if (expanded) {
         HorizontalDivider()
         MetricLine("eBay with shipping", money(entry.buyingTotal))
-        MetricLine("Amazon per pack", money(entry.sellingPerPack))
-        MetricLine("Margin / ROI", "${percent(entry.margin)} / ${percent(entry.roi)}")
+        MetricLine("Amazon per pack", entry.sellingPerPack?.let { money(it) } ?: "Unavailable")
+        MetricLine("Margin / ROI", if (entry.margin != null && entry.roi != null) "${percent(entry.margin)} / ${percent(entry.roi)}" else "Unavailable")
         MetricLine("Main rank", entry.rank?.let { "#$it" } ?: "Unavailable")
         Text("ASIN: ${entry.asin} · ${entry.category}", style = MaterialTheme.typography.bodySmall)
         Text(entry.ebayTitle, style = MaterialTheme.typography.bodySmall)
         if (entry.quantity.isNotBlank()) {
           Text(entry.quantity, style = MaterialTheme.typography.bodySmall)
-          MetricLine("Cash after lot", money(entry.cash))
+          MetricLine("Cash after lot", entry.cash?.let { money(it) } ?: "Unavailable")
         }
         Text(entry.reason, style = MaterialTheme.typography.bodySmall)
-        Text("Archived estimate; verify current pricing and exact match.", style = MaterialTheme.typography.labelSmall)
+        Text(if (entry.profitPerPack == null) "Archived match; no reliable price was available at scan."
+          else "Archived estimate; verify current pricing and exact match.", style = MaterialTheme.typography.labelSmall)
         ProductLink("Open eBay listing", entry.ebayUrl)
         ProductLink("Open Amazon product", entry.amazonUrl)
       }
@@ -3542,7 +3795,7 @@ class MainActivity : ComponentActivity() {
         var showHistoricalOpportunity by remember { mutableStateOf(prefs.getBoolean("showHistoricalOpportunity", true)) }
         var showNoOffer by remember { mutableStateOf(prefs.getBoolean("showNoOffer", true)) }
         var historyPeriod by remember { mutableStateOf(HistoryPeriod.values().firstOrNull { it.name == setting("historyPeriod", "D90") } ?: HistoryPeriod.D90) }
-        var recordHistory by remember { mutableStateOf(prefs.getBoolean("recordHistory", false)) }
+        val recordHistory = false // Never record new local price samples automatically.
         var retainLifetime by remember { mutableStateOf(prefs.getBoolean("retainLifetime", false)) }
         var useRankFilter by remember { mutableStateOf(prefs.getBoolean("useRankFilter", false)) }
         var maxRank by remember { mutableStateOf(setting("maxRank", "100000")) }
@@ -3975,17 +4228,14 @@ class MainActivity : ComponentActivity() {
                         }
                         HistoryTabs(historyPeriod) { historyPeriod = it }
                         HorizontalDivider()
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                          CompactCheck("Record observed prices", recordHistory, { recordHistory = it },
-                            enabled = !scanning && !amazonPriceLoading && !priceDataBusy, modifier = Modifier.weight(1f))
-                          HelpTip("Local price history", "Optional local storage of returned offer prices and main category rank for the ASIN. No past prices are downloaded. Enable only when permitted by your data provider’s terms and keep data only while needed. Data can be erased here. Lifetime means all retained observations, up to a storage cap of 100,000 total samples.")
-                        }
-                        CompactCheck("Retain beyond one year", retainLifetime, { retainLifetime = it },
+                        Text("Historical Data loads Keepa on demand. No automatic local recording.",
+                          style = MaterialTheme.typography.labelSmall)
+                        Text("Older imported or recorded observations, if any, are separate from the Keepa chart.",
+                          style = MaterialTheme.typography.labelSmall)
+                        CompactCheck("Retain older local observations beyond one year", retainLifetime, { retainLifetime = it },
                           enabled = !scanning && !amazonPriceLoading && !priceDataBusy)
-                        Text(if (retainLifetime) "Retention: all available local observations (storage cap applies)."
-                          else "Retention: up to 365 days. Lifetime shows all retained observations.", style = MaterialTheme.typography.labelSmall)
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                          TextButton(onClick = { confirmAction = "prices" }, enabled = !scanning && !amazonPriceLoading && !priceDataBusy) { Text("Clear price history") }
+                          TextButton(onClick = { confirmAction = "prices" }, enabled = !scanning && !amazonPriceLoading && !priceDataBusy) { Text("Clear old local price history") }
                         }
                         if (priceDataMessage.isNotBlank()) Text(priceDataMessage, style = MaterialTheme.typography.bodySmall)
                       }
@@ -4282,19 +4532,8 @@ class MainActivity : ComponentActivity() {
                             },enabled=!amazonPriceLoading) { Text("Use in calculator") }
                           }
                           HorizontalDivider()
-                          CompactHeader("Price & Rank History",graphExpanded,{
-                            graphExpanded = !graphExpanded
-                            if (graphExpanded && pricing == null) loadManualOffers(product)
-                          })
-                          if (graphExpanded) {
-                            if (manualOfferMessages[product.asin].orEmpty().isNotBlank() && pricing == null)
-                              Text(manualOfferMessages[product.asin].orEmpty(),style=MaterialTheme.typography.labelSmall)
-                            ManualHistory(product,historyPeriod,pricing,!scanning && !priceDataBusy && !amazonPriceLoading && !amazonSearching) {
-                              importText = ""
-                              importMessage = ""
-                              importProduct = product
-                            }
-                          }
+                          CompactHeader("Historical Data",graphExpanded,{ graphExpanded = !graphExpanded })
+                          if (graphExpanded) ManualHistory(product, historyPeriod)
                           HorizontalDivider()
                           CompactHeader("Offers",offersExpanded,{
                             offersExpanded = !offersExpanded
@@ -4811,4 +5050,3 @@ class MainActivity : ComponentActivity() {
     setContentView(scroll)
   }
 }
-
