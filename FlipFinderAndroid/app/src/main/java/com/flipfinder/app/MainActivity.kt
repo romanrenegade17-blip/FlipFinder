@@ -38,6 +38,7 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import android.widget.LinearLayout
@@ -56,12 +57,19 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.HelpOutline
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.List
+import androidx.compose.material.icons.filled.Bookmark
+import androidx.compose.material.icons.filled.Calculate
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -2432,7 +2440,6 @@ private fun KeepaHistoryPanel(product: AmazonProduct, period: HistoryPeriod) {
   val asin = product.asin.uppercase(Locale.US)
   val context = LocalContext.current
   var keyDialog by remember { mutableStateOf(false) }
-  var draftKey by remember { mutableStateOf("") }
   val generation = KeepaHistorySession.version
   val history = KeepaHistorySession.histories[asin]
   val loading = KeepaHistorySession.loading[asin] == true
@@ -2453,12 +2460,12 @@ private fun KeepaHistoryPanel(product: AmazonProduct, period: HistoryPeriod) {
         style = MaterialTheme.typography.bodySmall)
       Text("The key is encrypted and saved on this device for future sessions. Historical data is not recorded locally.",
         style = MaterialTheme.typography.labelSmall)
-      OutlinedButton(onClick = { draftKey = ""; keyDialog = true }) { Text("Connect Keepa") }
+      OutlinedButton(onClick = { keyDialog = true }) { Text("Connect Keepa") }
     } else {
       Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Text("Keepa" + (KeepaHistorySession.tokensLeft?.let { " · $it tokens left" } ?: ""),
           style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f))
-        TextButton(onClick = { draftKey = ""; keyDialog = true }) { Text("Change key") }
+        TextButton(onClick = { keyDialog = true }) { Text("Change key") }
         TextButton(onClick = { KeepaHistorySession.disconnect(context) }) { Text("Disconnect") }
       }
       if (loading) {
@@ -2479,27 +2486,65 @@ private fun KeepaHistoryPanel(product: AmazonProduct, period: HistoryPeriod) {
       Text("Uncached historical requests with FBA/FBM can use 5–12 tokens. Switching time ranges does not request data again.",
         style = MaterialTheme.typography.labelSmall)
     }
-    if (keyDialog) {
-      AlertDialog(onDismissRequest = { draftKey = ""; keyDialog = false },
-        title = { Text("Connect Keepa") },
-        text = {
-          Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text("Enter your existing key once. It will be encrypted and remembered on this device. Disconnect removes the saved key. Do not share it in screenshots or messages.")
-            OutlinedTextField(value = draftKey, onValueChange = { draftKey = it },
-              label = { Text("API key") }, singleLine = true, modifier = Modifier.fillMaxWidth(),
-              visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
-              keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
-          }
-        },
-        confirmButton = {
-          TextButton(onClick = {
-            KeepaHistorySession.save(context, draftKey)
-            draftKey = ""; keyDialog = false
-          }, enabled = draftKey.trim().length in 1..512 && !KeepaHistorySession.storageBusy) { Text("Connect") }
-        },
-        dismissButton = { TextButton(onClick = { draftKey = ""; keyDialog = false }) { Text("Cancel") } })
+    if (keyDialog) KeepaKeyDialog { keyDialog = false }
+  }
+}
+
+@Composable
+private fun KeepaKeyDialog(onDismiss: () -> Unit) {
+  val context = LocalContext.current
+  var draftKey by remember { mutableStateOf("") }
+  AlertDialog(onDismissRequest = { draftKey = ""; onDismiss() },
+    title = { Text("Connect Keepa") },
+    text = {
+      Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text("Enter your existing key once. It will be encrypted and remembered on this device. Disconnect removes the saved key. Do not share it in screenshots or messages.")
+        OutlinedTextField(value = draftKey, onValueChange = { draftKey = it },
+          label = { Text("API key") }, singleLine = true, modifier = Modifier.fillMaxWidth(),
+          visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+          keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
+      }
+    },
+    confirmButton = {
+      TextButton(onClick = {
+        KeepaHistorySession.save(context, draftKey)
+        draftKey = ""; onDismiss()
+      }, enabled = draftKey.trim().length in 1..512 && !KeepaHistorySession.storageBusy) { Text("Connect") }
+    },
+    dismissButton = { TextButton(onClick = { draftKey = ""; onDismiss() }) { Text("Cancel") } })
+}
+
+@Composable
+private fun KeepaConnectionSettings() {
+  val context = LocalContext.current
+  var keyDialog by remember { mutableStateOf(false) }
+  LaunchedEffect(Unit) { KeepaHistorySession.restore(context) }
+  Text("Keepa", style = MaterialTheme.typography.titleMedium)
+  if (KeepaHistorySession.storageMessage.isNotBlank())
+    Text(KeepaHistorySession.storageMessage, style = MaterialTheme.typography.labelSmall,
+      color = MaterialTheme.colorScheme.error)
+  when {
+    !KeepaHistorySession.storageInitialized || KeepaHistorySession.storageBusy ->
+      LinearProgressIndicator(Modifier.fillMaxWidth())
+    KeepaHistorySession.connected -> {
+      MetricLine("API key", "Saved on this device", color = MaterialTheme.colorScheme.tertiary)
+      MetricLine("Last reported tokens", KeepaHistorySession.tokensLeft?.toString() ?: "Not checked yet")
+      Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        OutlinedButton(onClick = { keyDialog = true }, modifier = Modifier.weight(1f)) {
+          Text("Change key")
+        }
+        OutlinedButton(onClick = { KeepaHistorySession.disconnect(context) }, modifier = Modifier.weight(1f)) {
+          Text("Disconnect")
+        }
+      }
+    }
+    else -> OutlinedButton(onClick = { keyDialog = true }, modifier = Modifier.fillMaxWidth()) {
+      Text("Connect Keepa")
     }
   }
+  Text("Opening settings does not request historical data or consume tokens. The balance is from the last Keepa response.",
+    style = MaterialTheme.typography.labelSmall)
+  if (keyDialog) KeepaKeyDialog { keyDialog = false }
 }
 
 // Preserve the last known change at the left edge only if its tracked interval
@@ -2782,7 +2827,7 @@ private fun ReturnedOffers(pricing: AmazonPriceResult) {
 
 @Composable
 private fun ManualHistory(product: AmazonProduct, defaultPeriod: HistoryPeriod) {
-  var period by remember(defaultPeriod) { mutableStateOf(defaultPeriod) }
+  var period by rememberSaveable(defaultPeriod) { mutableStateOf(defaultPeriod) }
   HistoryTabs(period) { period = it }
   KeepaHistoryPanel(product, period)
 }
@@ -2795,9 +2840,9 @@ private fun PriceHistoryPanel(result: ScannerDeal, defaultPeriod: HistoryPeriod)
 @Composable
 fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Unit, onUse: () -> Unit,
   defaultPeriod: HistoryPeriod = HistoryPeriod.D90, targetPerPack: Double = 0.0) {
-  var matchExpanded by remember { mutableStateOf(false) }
-  var breakdownExpanded by remember { mutableStateOf(false) }
-  var priceHistoryExpanded by remember { mutableStateOf(false) }
+  var matchExpanded by rememberSaveable { mutableStateOf(false) }
+  var breakdownExpanded by rememberSaveable { mutableStateOf(false) }
+  var priceHistoryExpanded by rememberSaveable { mutableStateOf(false) }
   val plan = result.quantityPlan
   val confidenceColor = when (result.matchConfidence) {
     MatchConfidence.HIGH -> Color(0xFF4ADE80)
@@ -3826,41 +3871,41 @@ class ScanForegroundService : Service() {
 }
 
 // Fixed, high-contrast dark appearance for the entire FlipFinder UI.
-private val HeaderColor = Color(0xFF1E293B)
-private val ScanButtonColor = Color(0xFF2563EB)
+private val HeaderColor = Color(0xFF101821)
+private val ScanButtonColor = Color(0xFF285FD5)
 private fun flipFinderDarkColors() = darkColorScheme(
-  primary = Color(0xFF82B0FF),
+  primary = Color(0xFF8BB5FF),
   onPrimary = Color(0xFF08172D),
-  primaryContainer = Color(0xFF234782),
+  primaryContainer = Color(0xFF223852),
   onPrimaryContainer = Color(0xFFE2EDFF),
-  secondary = Color(0xFF96B5DD),
+  secondary = Color(0xFF9AAEC7),
   onSecondary = Color(0xFF0D2038),
-  secondaryContainer = Color(0xFF283B55),
+  secondaryContainer = Color(0xFF202F43),
   onSecondaryContainer = Color(0xFFDCE9FC),
   tertiary = Color(0xFF7AD9B0),
   onTertiary = Color(0xFF09251B),
-  background = Color(0xFF111827),
-  onBackground = Color(0xFFF1F5F9),
-  surface = Color(0xFF172133),
-  onSurface = Color(0xFFF1F5F9),
-  surfaceVariant = Color(0xFF263346),
-  onSurfaceVariant = Color(0xFFBFCBDC),
-  surfaceContainerLowest = Color(0xFF0D1420),
-  surfaceContainerLow = Color(0xFF1A2536),
-  surfaceContainer = Color(0xFF202D40),
-  surfaceContainerHigh = Color(0xFF263448),
-  surfaceContainerHighest = Color(0xFF243244),
-  outline = Color(0xFF8293AB),
-  outlineVariant = Color(0xFF3F4E63),
+  background = Color(0xFF090E15),
+  onBackground = Color(0xFFF0F4F8),
+  surface = Color(0xFF111922),
+  onSurface = Color(0xFFF0F4F8),
+  surfaceVariant = Color(0xFF202C39),
+  onSurfaceVariant = Color(0xFFB7C3D2),
+  surfaceContainerLowest = Color(0xFF080D13),
+  surfaceContainerLow = Color(0xFF131D28),
+  surfaceContainer = Color(0xFF18232F),
+  surfaceContainerHigh = Color(0xFF1E2A38),
+  surfaceContainerHighest = Color(0xFF222F3D),
+  outline = Color(0xFF8492A4),
+  outlineVariant = Color(0xFF303D4B),
   error = Color(0xFFFF939A),
   onError = Color(0xFF37080D),
   errorContainer = Color(0xFF61232B),
   onErrorContainer = Color(0xFFFFDADF),
-  surfaceTint = Color(0xFF82B0FF)
+  surfaceTint = Color(0xFF8BB5FF)
 )
 
 @Composable
-private fun FlipFinderHeader() {
+private fun FlipFinderHeader(onSettings: () -> Unit) {
   Column(Modifier.fillMaxWidth().background(HeaderColor)) {
     Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = 16.dp, vertical = 8.dp),
       horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -3868,8 +3913,108 @@ private fun FlipFinderHeader() {
         fontWeight = FontWeight.Bold, maxLines = 1)
       Text("- Online Arbitrage", color = Color(0xFFCBD5E1), style = MaterialTheme.typography.titleSmall,
         maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+      IconButton(onClick = onSettings, modifier = Modifier.size(44.dp)) {
+        Icon(Icons.Filled.Settings, contentDescription = "Settings",
+          tint = MaterialTheme.colorScheme.onSurfaceVariant)
+      }
     }
-    HorizontalDivider(color = Color(0xFF3F4E63))
+    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+  }
+}
+
+private enum class FlipFinderPage(val label: String) {
+  SCANNER("Scanner"), PRODUCTS("Products"), SAVED("Saved"), TOOLS("Tools")
+}
+
+@Composable
+private fun FlipFinderBottomBar(page: FlipFinderPage, scanning: Boolean, paused: Boolean,
+  onPage: (FlipFinderPage) -> Unit) {
+  Column {
+    HorizontalDivider()
+    NavigationBar(containerColor = HeaderColor, tonalElevation = 0.dp,
+      windowInsets = WindowInsets(0, 0, 0, 0)) {
+      FlipFinderPage.values().forEach { item ->
+        val icon = when (item) {
+          FlipFinderPage.SCANNER -> Icons.Filled.List
+          FlipFinderPage.PRODUCTS -> Icons.Filled.Search
+          FlipFinderPage.SAVED -> Icons.Filled.Bookmark
+          FlipFinderPage.TOOLS -> Icons.Filled.Calculate
+        }
+        val label = if (item == FlipFinderPage.SCANNER && scanning) {
+          if (paused) "Paused" else "Scanning"
+        } else item.label
+        NavigationBarItem(selected = page == item, onClick = { onPage(item) },
+          icon = { Icon(icon, contentDescription = null, modifier = Modifier.size(22.dp)) },
+          label = { Text(label, style = MaterialTheme.typography.labelSmall, maxLines = 1) },
+          alwaysShowLabel = true,
+          colors = NavigationBarItemDefaults.colors(
+            selectedIconColor = MaterialTheme.colorScheme.primary,
+            selectedTextColor = MaterialTheme.colorScheme.primary,
+            indicatorColor = MaterialTheme.colorScheme.primaryContainer,
+            unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+            unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant))
+      }
+    }
+  }
+}
+
+@Composable
+private fun CompactScanSummary(scanning: Boolean, paused: Boolean, stopping: Boolean,
+  pricing: Boolean, checked: Int, candidates: Int, matches: Int, visible: Int,
+  message: String, expanded: Boolean, onExpand: () -> Unit) {
+  val finished = message.startsWith("Scan finished")
+  val stopped = message.startsWith("Scan stopped")
+  val heading = when {
+    stopping -> "Stopping scan"
+    paused -> "Scan paused"
+    scanning -> if (pricing) "Checking prices" else "Scanning"
+    finished -> "Scan complete"
+    stopped -> "Scan stopped"
+    else -> "Scan ended"
+  }
+  val statusColor = when {
+    finished && !scanning -> MaterialTheme.colorScheme.tertiary
+    paused || stopped || stopping -> Color(0xFFFBBF24)
+    scanning -> MaterialTheme.colorScheme.primary
+    else -> MaterialTheme.colorScheme.error
+  }
+  Card(Modifier.fillMaxWidth()) {
+    Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+      verticalArrangement = Arrangement.spacedBy(6.dp)) {
+      Row(Modifier.fillMaxWidth().clickable(role = Role.Button, onClick = onExpand),
+        verticalAlignment = Alignment.CenterVertically) {
+        Text(heading, color = statusColor, style = MaterialTheme.typography.titleMedium,
+          fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+        Text("Details", style = MaterialTheme.typography.labelMedium,
+          color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Icon(if (expanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+          contentDescription = if (expanded) "Hide scan details" else "Show scan details")
+      }
+      Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        for ((label, value) in listOf("Checked" to (if (candidates > 0) "$checked/$candidates" else "$checked"),
+          "Matches" to "$matches", "Visible" to "$visible")) {
+          Column(Modifier.weight(1f).background(MaterialTheme.colorScheme.surfaceContainerLowest,
+            shape = MaterialTheme.shapes.small).padding(8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(label, color = MaterialTheme.colorScheme.onSurfaceVariant,
+              style = MaterialTheme.typography.labelSmall, maxLines = 1)
+            Text(value, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold,
+              maxLines = 1, overflow = TextOverflow.Ellipsis)
+          }
+        }
+      }
+      if (scanning && !paused) {
+        if (candidates > 0 && !pricing && checked > 0)
+          LinearProgressIndicator(progress = (checked.toFloat()/candidates).coerceIn(0f, 1f),
+            modifier = Modifier.fillMaxWidth())
+        else LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+      }
+      if (expanded || paused || (!scanning && !finished && !stopped)) {
+        Text(message, style = MaterialTheme.typography.bodySmall)
+      } else if (scanning && message.isNotBlank()) {
+        Text(message, style = MaterialTheme.typography.bodySmall,
+          maxLines = 2, overflow = TextOverflow.Ellipsis)
+      }
+    }
   }
 }
 
@@ -4019,6 +4164,46 @@ class MainActivity : ComponentActivity() {
         var dashboardExpanded by remember { mutableStateOf(false) }
         var savedExpanded by remember { mutableStateOf(false) }
         var scanSummaryExpanded by remember(ScanRuntime.generation) { mutableStateOf(false) }
+        var activePage by remember { mutableStateOf(FlipFinderPage.SCANNER) }
+        var settingsOpen by remember { mutableStateOf(false) }
+        val scannerScroll = rememberScrollState()
+        val productScroll = rememberScrollState()
+        val savedScroll = rememberScrollState()
+        val toolsScroll = rememberScrollState()
+        val pageStateHolder = rememberSaveableStateHolder()
+        var productsVisited by remember { mutableStateOf(false) }
+        var toolsVisited by remember { mutableStateOf(false) }
+        var savedVisited by remember { mutableStateOf(false) }
+        fun openPage(page: FlipFinderPage) {
+          if (page == FlipFinderPage.PRODUCTS && !productsVisited) {
+            productsVisited = true
+            amazonSearchExpanded = true
+          }
+          if (page == FlipFinderPage.TOOLS && !toolsVisited) {
+            toolsVisited = true
+            calculatorExpanded = true
+          }
+          if (page == FlipFinderPage.SAVED && !savedVisited) {
+            savedVisited = true
+            dashboardExpanded = true
+            savedExpanded = true
+          }
+          activePage = page
+        }
+        fun openCalculator() {
+          openPage(FlipFinderPage.TOOLS)
+          calculatorExpanded = true
+          scope.launch { toolsScroll.scrollTo(0) }
+        }
+        val activeScroll = when (activePage) {
+          FlipFinderPage.SCANNER -> scannerScroll
+          FlipFinderPage.PRODUCTS -> productScroll
+          FlipFinderPage.SAVED -> savedScroll
+          FlipFinderPage.TOOLS -> toolsScroll
+        }
+        BackHandler(enabled = activePage != FlipFinderPage.SCANNER && !settingsOpen) {
+          activePage = FlipFinderPage.SCANNER
+        }
 
         // Manual Amazon search and price lookup
         var amazonSearchQuery by remember { mutableStateOf("") }
@@ -4249,20 +4434,29 @@ class MainActivity : ComponentActivity() {
               MarketUi.activeChart = null
             }
           }) {
-            FlipFinderHeader()
+            FlipFinderHeader(onSettings = { settingsOpen = true })
             Box(Modifier.weight(1f).fillMaxWidth().background(MaterialTheme.colorScheme.background)) {
-              // All content below this point scrolls. Text still supports long-press to copy.
-              SelectionContainer {
-                Column(
-                  modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState())
-                    .padding(horizontal = 14.dp, vertical = 10.dp),
-                  verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
+              // Each page has an independent scroll position and remembered disclosures.
+              pageStateHolder.SaveableStateProvider(activePage.name) {
+                SelectionContainer {
+                  Column(
+                    modifier = Modifier.fillMaxSize().verticalScroll(activeScroll)
+                      .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                  ) {
+                    when (activePage) {
+                      FlipFinderPage.SCANNER -> {
 
                   // -----------------------------------------------------
                   // DEAL SCANNER
                   // -----------------------------------------------------
-                  Text("Deal Scanner", style = MaterialTheme.typography.titleLarge)
+                  Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("Deal Scanner", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
+                    TextButton(onClick = { confirmAction = "discovery" }, enabled = !scanning) {
+                      Text("Reset discovery memory")
+                    }
+                  }
                   Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
                     RadioButton(automaticMode, { automaticMode = true }, enabled = !scanning)
                     Text("Automatic")
@@ -4394,17 +4588,8 @@ class MainActivity : ComponentActivity() {
                           HelpTip("Historical opportunities", "Historical calculations use the median of at least two earlier observed days, not today’s price. No-offer candidates without sufficient data are unpriced and excluded by active numerical filters. Successful empty offer responses are distinct from pricing errors.")
                         }
                         HistoryTabs(historyPeriod) { historyPeriod = it }
-                        HorizontalDivider()
-                        Text("Historical Data loads Keepa on demand. No automatic local recording.",
+                        Text("Historical Data loads Keepa when a chart is opened.",
                           style = MaterialTheme.typography.labelSmall)
-                        Text("Older imported or recorded observations, if any, are separate from the Keepa chart.",
-                          style = MaterialTheme.typography.labelSmall)
-                        CompactCheck("Retain older local observations beyond one year", retainLifetime, { retainLifetime = it },
-                          enabled = !scanning && !amazonPriceLoading && !priceDataBusy)
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                          TextButton(onClick = { confirmAction = "prices" }, enabled = !scanning && !amazonPriceLoading && !priceDataBusy) { Text("Clear old local price history") }
-                        }
-                        if (priceDataMessage.isNotBlank()) Text(priceDataMessage, style = MaterialTheme.typography.bodySmall)
                       }
                     }
                   }
@@ -4460,28 +4645,12 @@ class MainActivity : ComponentActivity() {
                     }
                   }
 
-                  if (scanning && !networkPaused) {
-                    if (candidateCount > 0 && !pricingStage) {
-                      LinearProgressIndicator(
-                        progress = (scannedCount.toFloat() / candidateCount.toFloat()).coerceIn(0f, 1f),
-                        modifier = Modifier.fillMaxWidth()
-                      )
-                    } else {
-                      LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                    }
-                  }
-                  if (searchMessage.isNotBlank()) {
-                    if (scanning || !searchMessage.startsWith("Scan ")) Text(searchMessage, style = MaterialTheme.typography.bodySmall)
-                    else {
-                      val statusTitle = when {
-                        searchMessage.startsWith("Scan finished") -> "Scan finished · ${scannerResults.size} matches"
-                        searchMessage.startsWith("Scan stopped") -> "Scan stopped · ${scannerResults.size} matches"
-                        else -> "Scan ended · tap for details"
-                      }
-                      CompactHeader(statusTitle, scanSummaryExpanded, { scanSummaryExpanded = !scanSummaryExpanded })
-                      if (scanSummaryExpanded || (!searchMessage.startsWith("Scan finished") && !searchMessage.startsWith("Scan stopped")))
-                        Text(searchMessage, style = MaterialTheme.typography.bodySmall)
-                    }
+                  if (scanning || searchMessage.startsWith("Scan ")) {
+                    CompactScanSummary(scanning, networkPaused, stopRequested, pricingStage,
+                      scannedCount, candidateCount, scannerResults.size, visibleScannerResults.size,
+                      searchMessage, scanSummaryExpanded, { scanSummaryExpanded = !scanSummaryExpanded })
+                  } else if (searchMessage.isNotBlank()) {
+                    Text(searchMessage, style = MaterialTheme.typography.bodySmall)
                   }
 
                   HorizontalDivider()
@@ -4547,7 +4716,7 @@ class MainActivity : ComponentActivity() {
                           expanded = expandedResults[resultKey] == true,
                           onExpand = { expandedResults[resultKey] = expandedResults[resultKey] != true },
                           onUse = {
-                            calculatorExpanded = true
+                            openCalculator()
                             val plan = result.quantityPlan
                             dealName = result.amazon.title + (plan?.let { " — per ${it.amazonUnits}-pack (allocated cost)" } ?: "")
                             val costShare = plan?.let { it.amazonUnits.toDouble() / it.ebayUnits } ?: 1.0
@@ -4621,18 +4790,24 @@ class MainActivity : ComponentActivity() {
                         Text("Show more (+${minOf(RESULT_DISPLAY_STEP, scanHistory.size - historyDisplayLimit)})")
                       }
                     }
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                      TextButton(onClick = { confirmAction = "discovery" }, enabled = !scanning) { Text("Reset discovery memory") }
-                    }
                   }
+
+                      }
+                      FlipFinderPage.PRODUCTS -> {
 
                   // -----------------------------------------------------
                   // AMAZON CATALOG SEARCH
                   // -----------------------------------------------------
-                  HorizontalDivider()
-                  CompactHeader("Amazon Product Search", amazonSearchExpanded,
-                    { amazonSearchExpanded = !amazonSearchExpanded },
-                    if (amazonSearching) "Searching…" else if (amazonProducts.isNotEmpty()) "${amazonProducts.size} results" else "")
+                  Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                    CompactHeader("Amazon Product Search", amazonSearchExpanded,
+                      { amazonSearchExpanded = !amazonSearchExpanded },
+                      if (amazonSearching) "Searching…" else "${amazonProducts.size}", Modifier.weight(1f))
+                    TextButton(onClick = { confirmAction = "amazonSearch" },
+                      enabled = !scanning && !amazonSearching && !amazonPriceLoading && !priceDataBusy &&
+                        (amazonProducts.isNotEmpty() || amazonSearchQuery.isNotBlank() || amazonSearchMessage.isNotBlank())) {
+                      Text("Clear")
+                    }
+                  }
                   if (amazonSearchExpanded) {
                   OutlinedTextField(amazonSearchQuery, { amazonSearchQuery = it },
                     label = { Text("Amazon product name or keyword") },
@@ -4672,8 +4847,8 @@ class MainActivity : ComponentActivity() {
                   if (amazonSearchMessage.isNotBlank()) Text(amazonSearchMessage)
                   amazonProducts.distinctBy { it.asin }.forEach { product ->
                     key(product.asin) {
-                      var graphExpanded by remember { mutableStateOf(false) }
-                      var offersExpanded by remember { mutableStateOf(false) }
+                      var graphExpanded by rememberSaveable { mutableStateOf(false) }
+                      var offersExpanded by rememberSaveable { mutableStateOf(false) }
                       val pricing = manualOffers[product.asin]
                       Card(Modifier.fillMaxWidth()) {
                         Column(Modifier.padding(10.dp),verticalArrangement=Arrangement.spacedBy(4.dp)) {
@@ -4688,7 +4863,7 @@ class MainActivity : ComponentActivity() {
                           Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(4.dp)) {
                             ProductLink("Amazon",product.url)
                             TextButton(onClick = {
-                              calculatorExpanded = true
+                              openCalculator()
                               dealName = product.title
                               amazonUrl = product.url
                               selectedAmazonAsin = product.asin
@@ -4721,10 +4896,12 @@ class MainActivity : ComponentActivity() {
                   }
                   }
 
+                      }
+                      FlipFinderPage.TOOLS -> {
+
                   // -----------------------------------------------------
                   // PROFIT CALCULATOR
                   // -----------------------------------------------------
-                  HorizontalDivider()
                   CompactHeader("Profit Calculator", calculatorExpanded,
                     { calculatorExpanded = !calculatorExpanded }, if (amazonPriceLoading) "Loading price…" else "")
                   if (calculatorExpanded) {
@@ -4911,10 +5088,12 @@ class MainActivity : ComponentActivity() {
                   if (bulkMessage.isNotBlank()) Text(bulkMessage)
                   }
 
+                      }
+                      FlipFinderPage.SAVED -> {
+
                   // -----------------------------------------------------
                   // DASHBOARD AND CSV EXPORT
                   // -----------------------------------------------------
-                  HorizontalDivider()
                   CompactHeader("Dashboard", dashboardExpanded, { dashboardExpanded = !dashboardExpanded }, "${savedDeals.size} deals")
                   if (dashboardExpanded) {
                   val totalProfit = savedDeals.sumOf { it.profit }
@@ -5019,11 +5198,41 @@ class MainActivity : ComponentActivity() {
                     Text("No saved deals yet. Use the calculator to add your first deal.")
                   }
                   }
-                } // Scrollable content
-              } // SelectionContainer
+                      } // Saved page
+                    } // Page selection
+                  } // Scrollable content
+                } // SelectionContainer
+              } // SaveableStateProvider
             } // Weighted content box
-          } // Fixed header + content
+            FlipFinderBottomBar(activePage, scanning, networkPaused) { openPage(it) }
+          } // Fixed header + content + navigation
         } // Content color provider
+
+        if (settingsOpen) {
+          AlertDialog(onDismissRequest = { settingsOpen = false },
+            title = { Text("Settings") },
+            text = {
+              Column(Modifier.fillMaxWidth().heightIn(max = 480.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                KeepaConnectionSettings()
+                HorizontalDivider()
+                Text("Historical data", style = MaterialTheme.typography.titleMedium)
+                Text("Historical period", style = MaterialTheme.typography.labelMedium)
+                HistoryTabs(historyPeriod) { historyPeriod = it }
+                Text("Keepa charts are loaded on demand. Older imported or recorded observations, if any, are separate from the Keepa chart.",
+                  style = MaterialTheme.typography.labelSmall)
+                CompactCheck("Retain older local observations beyond one year", retainLifetime, { retainLifetime = it },
+                  enabled = !scanning && !amazonPriceLoading && !priceDataBusy)
+                OutlinedButton(onClick = { settingsOpen = false; confirmAction = "prices" },
+                  enabled = !scanning && !amazonSearching && !amazonPriceLoading && !priceDataBusy,
+                  modifier = Modifier.fillMaxWidth()) {
+                  Text("Clear old local price history")
+                }
+                if (priceDataMessage.isNotBlank()) Text(priceDataMessage, style = MaterialTheme.typography.bodySmall)
+              }
+            },
+            confirmButton = { TextButton(onClick = { settingsOpen = false }) { Text("Done") } })
+        }
 
         importProduct?.let { product ->
           AlertDialog(onDismissRequest = { if (!priceDataBusy) importProduct = null },
@@ -5072,25 +5281,42 @@ class MainActivity : ComponentActivity() {
           val title = when (action) {
             "results" -> "Clear search results?"
             "history" -> "Clear search history?"
+            "amazonSearch" -> "Clear Amazon product search?"
             "discovery" -> "Reset discovery memory?"
             else -> "Clear observed price history?"
           }
           val message = when (action) {
             "results" -> "Current results will be removed. Saved deals, search history and discovery memory will be kept."
             "history" -> "Archived product results will be removed. Current results, price observations, saved deals and discovery memory will be kept."
+            "amazonSearch" -> "The search keywords and current Amazon product results will be cleared. Your calculator, saved deals, search history and Keepa connection will be kept."
             "discovery" -> "Keyword rotation, exploration pages and recent listing memory will reset. Existing results, price history and saved deals will be kept."
             else -> "All locally recorded or imported price and rank observations will be erased. Saved deals and search history will be kept. Historical opportunities will be removed from current results."
           }
-          AlertDialog(onDismissRequest = { confirmAction = "" }, title = { Text(title) },
+          AlertDialog(onDismissRequest = {
+            confirmAction = ""
+            if (action == "prices") settingsOpen = true
+          }, title = { Text(title) },
             text = { Text(message) }, confirmButton = {
               TextButton(onClick = {
                 confirmAction = ""
                 if (!ScanRuntime.scanning) when (action) {
                   "results" -> { ScanRuntime.clearResults(); expandedResults.clear(); resultDisplayLimit = RESULT_DISPLAY_STEP }
                   "history" -> { ScanRuntime.clearHistory(context); historyEntryExpanded.clear() }
+                  "amazonSearch" -> {
+                    if (!amazonSearching && !amazonPriceLoading && !priceDataBusy) {
+                      amazonSearchQuery = ""
+                      amazonProducts = emptyList()
+                      amazonSearchMessage = ""
+                      manualOffers.clear()
+                      manualOfferMessages.clear()
+                      manualLoadingAsin = ""
+                    }
+                  }
                   "discovery" -> { discoveryPrefs(context).edit().clear().apply() }
                   "prices" -> {
-                    if (!amazonPriceLoading && !priceDataBusy) {
+                    settingsOpen = true
+                    if (!amazonSearching && !amazonPriceLoading && !priceDataBusy) {
+                      priceDataMessage = ""
                       priceDataBusy = true
                       scope.launch {
                         try {
@@ -5107,7 +5333,10 @@ class MainActivity : ComponentActivity() {
                   else -> Unit
                 }
               }) { Text("Confirm") }
-            }, dismissButton = { TextButton(onClick = { confirmAction = "" }) { Text("Cancel") } })
+            }, dismissButton = { TextButton(onClick = {
+              confirmAction = ""
+              if (action == "prices") settingsOpen = true
+            }) { Text("Cancel") } })
         }
 
         // -----------------------------------------------------
