@@ -12,8 +12,6 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
-import android.view.View
-import android.view.WindowInsetsController
 import android.os.Bundle
 import android.os.SystemClock
 import android.content.Context
@@ -21,6 +19,11 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Button as AndroidButton
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.selection.toggleable
@@ -2463,7 +2466,7 @@ class ScanForegroundService : Service() {
 // Fixed, high-contrast dark appearance for the entire FlipFinder UI.
 private val HeaderColor = Color(0xFF1E293B)
 private val ScanButtonColor = Color(0xFF2563EB)
-private val FlipFinderDarkColors = darkColorScheme(
+private fun flipFinderDarkColors() = darkColorScheme(
   primary = Color(0xFF82B0FF),
   onPrimary = Color(0xFF08172D),
   primaryContainer = Color(0xFF234782),
@@ -2496,40 +2499,71 @@ private val FlipFinderDarkColors = darkColorScheme(
 
 @Composable
 private fun FlipFinderHeader() {
-  Surface(color = HeaderColor, contentColor = MaterialTheme.colorScheme.onSurface,
-    modifier = Modifier.fillMaxWidth()) {
-    Column {
-      Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = 16.dp, vertical = 8.dp),
-        horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text("FlipFinder", color = Color(0xFFF8FAFC), style = MaterialTheme.typography.titleLarge,
-          fontWeight = FontWeight.Bold, maxLines = 1)
-        Text("- Online Arbitrage", color = Color(0xFFCBD5E1), style = MaterialTheme.typography.titleSmall,
-          maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-      }
-      HorizontalDivider(color = Color(0xFF3F4E63))
+  Column(Modifier.fillMaxWidth().background(HeaderColor)) {
+    Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = 16.dp, vertical = 8.dp),
+      horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+      Text("FlipFinder", color = Color(0xFFF8FAFC), style = MaterialTheme.typography.titleLarge,
+        fontWeight = FontWeight.Bold, maxLines = 1)
+      Text("- Online Arbitrage", color = Color(0xFFCBD5E1), style = MaterialTheme.typography.titleSmall,
+        maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
     }
+    HorizontalDivider(color = Color(0xFF3F4E63))
+  }
+}
+
+// Keep a small local diagnostic if the JVM terminates unexpectedly. Nothing is transmitted,
+// and saved deals/settings remain untouched. The native recovery screen avoids Compose.
+private object CrashDiagnostics {
+  private const val PREFS = "FlipFinderCrashDiagnostics"
+  private const val REPORT = "pendingException"
+  private var installed = false
+
+  fun install(context: Context) {
+    if (installed) return
+    installed = true
+    val prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+    val previous = Thread.getDefaultUncaughtExceptionHandler()
+    Thread.setDefaultUncaughtExceptionHandler { thread, error ->
+      try {
+        val report = buildString {
+          var issue: Throwable? = error
+          repeat(3) {
+            val current = issue ?: return@repeat
+            appendLine(current.javaClass.name)
+            // Exception message is local and selectable; no unrelated logs/device data.
+            current.message?.take(600)?.let { appendLine(it) }
+            current.stackTrace.take(18).forEach { frame -> appendLine("at $frame") }
+            issue = current.cause?.takeIf { cause -> cause !== current }
+            appendLine()
+          }
+        }
+        prefs.edit().putString(REPORT, report.take(8000)).commit()
+      } catch (_: Throwable) { /* Let Android handle the original crash. */ }
+      if (previous != null) previous.uncaughtException(thread, error)
+      else android.os.Process.killProcess(android.os.Process.myPid())
+    }
+  }
+
+  fun pending(context: Context): String? = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+    .getString(REPORT, null)
+  fun clear(context: Context) {
+    context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().remove(REPORT).commit()
   }
 }
 
 class MainActivity : ComponentActivity() {
-  @Suppress("DEPRECATION")
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
     val context = this
-    // On Android 15+ the edge-to-edge system bars are drawn over the dark root surface.
-    // On older Android versions these colors also avoid a bright system bar.
-    window.statusBarColor = android.graphics.Color.rgb(30, 41, 59)
-    window.navigationBarColor = android.graphics.Color.rgb(30, 41, 59)
-    if (Build.VERSION.SDK_INT >= 30) {
-      window.insetsController?.setSystemBarsAppearance(0,
-        WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS)
-    } else {
-      window.decorView.systemUiVisibility = window.decorView.systemUiVisibility and
-        (View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR).inv()
+    CrashDiagnostics.install(this)
+    val pendingCrash = CrashDiagnostics.pending(this)
+    if (pendingCrash != null) {
+      showCrashDiagnostic(pendingCrash)
+      return
     }
-
     setContent {
-      MaterialTheme(colorScheme = FlipFinderDarkColors) {
+      val colors = remember { flipFinderDarkColors() }
+      MaterialTheme(colorScheme = colors) {
         val scope = rememberCoroutineScope()
         val notificationPermissionLauncher = rememberLauncherForActivityResult(
           ActivityResultContracts.RequestPermission()) { /* optional; scanning still works if denied */ }
@@ -2791,11 +2825,10 @@ class MainActivity : ComponentActivity() {
         }
 
         // Header is outside the scroll container and remains visible at all times.
-        Surface(Modifier.fillMaxSize(), color = HeaderColor, contentColor = MaterialTheme.colorScheme.onSurface) {
-          Column(Modifier.fillMaxSize().safeDrawingPadding()) {
+        CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.onBackground) {
+          Column(Modifier.fillMaxSize().background(HeaderColor).safeDrawingPadding()) {
             FlipFinderHeader()
-            Surface(Modifier.weight(1f).fillMaxWidth(), color = MaterialTheme.colorScheme.background,
-              contentColor = MaterialTheme.colorScheme.onBackground) {
+            Box(Modifier.weight(1f).fillMaxWidth().background(MaterialTheme.colorScheme.background)) {
               // All content below this point scrolls. Text still supports long-press to copy.
               SelectionContainer {
                 Column(
@@ -3451,9 +3484,9 @@ class MainActivity : ComponentActivity() {
                   }
                 } // Scrollable content
               } // SelectionContainer
-            } // Content surface
+            } // Weighted content box
           } // Fixed header + content
-        } // Full-screen surface
+        } // Content color provider
 
         // -----------------------------------------------------
         // EDIT DEAL DIALOG
@@ -3526,5 +3559,39 @@ class MainActivity : ComponentActivity() {
         }
       }
     }
+  }
+  private fun showCrashDiagnostic(report: String) {
+    val padding = (20 * resources.displayMetrics.density).toInt()
+    val container = LinearLayout(this).apply {
+      orientation = LinearLayout.VERTICAL
+      setBackgroundColor(android.graphics.Color.WHITE)
+      setPadding(padding, padding * 2, padding, padding * 2)
+    }
+    container.addView(TextView(this).apply {
+      text = "FlipFinder startup diagnostic"
+      textSize = 21f
+      setTextColor(android.graphics.Color.BLACK)
+    })
+    container.addView(TextView(this).apply {
+      text = "The previous session ended unexpectedly. Your saved deals and settings have not been cleared. Copy the report below if you need help."
+      textSize = 15f
+      setTextColor(android.graphics.Color.BLACK)
+      setPadding(0, padding / 2, 0, padding / 2)
+    })
+    container.addView(TextView(this).apply {
+      text = report
+      textSize = 12f
+      setTextColor(android.graphics.Color.BLACK)
+      setTextIsSelectable(true)
+    })
+    container.addView(AndroidButton(this).apply {
+      text = "Try opening FlipFinder again"
+      setOnClickListener { CrashDiagnostics.clear(this@MainActivity); recreate() }
+    })
+    val scroll = ScrollView(this).apply {
+      setBackgroundColor(android.graphics.Color.WHITE)
+      addView(container)
+    }
+    setContentView(scroll)
   }
 }
