@@ -15,6 +15,15 @@ import android.os.PowerManager
 import android.os.Bundle
 import android.os.SystemClock
 import android.content.Context
+import android.content.ContentValues
+import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteOpenHelper
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.Canvas
+import androidx.compose.ui.geometry.Offset
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -77,6 +86,12 @@ private val scanSizes = listOf(10, 20, 30, 50, 100, 200, 300, 500)
 private const val EBAY_PAGE_MAX = 50
 private const val SCAN_WAVE_SIZE = 50
 private const val RESULT_DISPLAY_STEP = 10
+private const val DISCOVERY_PAGE_SIZE = 20
+private const val DAY_MS = 86_400_000L
+private const val RECENT_LISTING_MS = DAY_MS
+private const val MIN_HISTORY_DAYS = 2
+private const val MAX_STORED_OBSERVATIONS = 100_000
+
 
 val productCategories = listOf(
   "Electronics", "Toys & Games", "Tools & Home Improvement",
@@ -130,29 +145,119 @@ private val discoverySeeds = mapOf(
     DiscoverySeed("craft felt", "14339"), DiscoverySeed("scrapbook paper", "14339"),
     DiscoverySeed("pet brush", "1281"), DiscoverySeed("pet toy balls", "1281"))
 )
+private val extraDiscoverySeeds = mapOf(
+  "Electronics" to listOf(DiscoverySeed("charging cable", "293"), DiscoverySeed("cable clips", "293"), DiscoverySeed("laptop sleeve", "58058"), DiscoverySeed("webcam cover", "58058"), DiscoverySeed("USB hub", "58058"), DiscoverySeed("tablet stand", "9394")),
+  "Toys & Games" to listOf(DiscoverySeed("dominoes", "220"), DiscoverySeed("foam puzzle", "220"), DiscoverySeed("toy animals", "220"), DiscoverySeed("drawing stencil", "220"), DiscoverySeed("educational flash cards", "220"), DiscoverySeed("marbles game", "220")),
+  "Tools & Home Improvement" to listOf(DiscoverySeed("measuring tape", "631"), DiscoverySeed("paint roller cover", "631"), DiscoverySeed("cabinet knob", "159907"), DiscoverySeed("shelf liner", "159907"), DiscoverySeed("furniture sliders", "159907"), DiscoverySeed("picture hanging hooks", "159907")),
+  "Home & Kitchen" to listOf(DiscoverySeed("silicone spatula", "20625"), DiscoverySeed("dish drying mat", "20625"), DiscoverySeed("measuring cups", "20625"), DiscoverySeed("tea towels", "20625"), DiscoverySeed("bath mat", "11700"), DiscoverySeed("laundry bags", "11700")),
+  "Clothing & Shoes" to listOf(DiscoverySeed("cotton handkerchief", "11450"), DiscoverySeed("shoe inserts", "11450"), DiscoverySeed("winter scarf", "11450"), DiscoverySeed("headband", "11450"), DiscoverySeed("rain hat", "11450"), DiscoverySeed("ankle socks", "11450")),
+  "Sports & Outdoors" to listOf(DiscoverySeed("table tennis balls", "888"), DiscoverySeed("pickleball balls", "888"), DiscoverySeed("swim cap", "888"), DiscoverySeed("sports cones", "888"), DiscoverySeed("exercise mat", "888"), DiscoverySeed("sports bag", "888")),
+  "Collectibles" to listOf(DiscoverySeed("collectible patches", "1"), DiscoverySeed("decorative magnets", "1"), DiscoverySeed("miniature figurines", "1"), DiscoverySeed("souvenir spoon", "1"), DiscoverySeed("decorative tin", "1"), DiscoverySeed("vintage postcard set", "1")),
+  "Automotive" to listOf(DiscoverySeed("car trash bag", "6028"), DiscoverySeed("seat belt pad", "6028"), DiscoverySeed("cup holder insert", "6028"), DiscoverySeed("car detailing cloth", "6028"), DiscoverySeed("trunk organizer", "6028"), DiscoverySeed("car document holder", "6028")),
+  "Health & Beauty" to listOf(DiscoverySeed("comb set", "26395"), DiscoverySeed("soap holder", "26395"), DiscoverySeed("bath sponge", "26395"), DiscoverySeed("shower cap", "26395"), DiscoverySeed("hair ties", "26395"), DiscoverySeed("toothbrush holder", "26395")),
+  "Other" to listOf(DiscoverySeed("index cards", "25298"), DiscoverySeed("pencil case", "25298"), DiscoverySeed("craft stickers", "14339"), DiscoverySeed("yarn", "14339"), DiscoverySeed("pet food mat", "1281"), DiscoverySeed("pet grooming comb", "1281"))
+)
+
+private fun discoveryPrefs(context: Context) =
+  context.getSharedPreferences("FlipFinderDiscoveryV2", Context.MODE_PRIVATE)
+
+private fun discoveryKey(q: DiscoveryQuery): String = "${q.category}|${q.categoryId}|${q.keyword}"
+private fun initialDiscoveryOffset(context: Context, q: DiscoveryQuery): Int =
+  discoveryPrefs(context).getInt("offset:${discoveryKey(q)}", 0).let {
+    if (it in 0..9990 && it % DISCOVERY_PAGE_SIZE == 0) it else 0
+  }
+
 private fun automaticDiscovery(
-  categories: Set<String>, limit: Int, quantityMode: Boolean
+  context: Context, categories: Set<String>, limit: Int, quantityMode: Boolean
 ): List<DiscoveryQuery> {
+  val prefs = discoveryPrefs(context)
   val selected = productCategories.filter { it in categories && it in discoverySeeds }
   if (selected.isEmpty()) return emptyList()
+  val rotation = (prefs.getInt("rotation", 0) and Int.MAX_VALUE) % selected.size
+  val ordered = selected.drop(rotation) + selected.take(rotation)
   val streamsPerCategory = when {
     limit >= selected.size * 40 -> 4
     limit >= selected.size * 20 -> 2
     else -> 1
   }
-  val seeds = selected.associateWith { discoverySeeds.getValue(it).shuffled() }
-  val suffixes = listOf("lot", "pack", "multipack").shuffled()
-  // Round-robin across categories before starting another stream from each category.
   return (0 until streamsPerCategory).flatMap { stream ->
-    selected.map { category ->
-      val seed = seeds.getValue(category)[stream]
-      val bulk = quantityMode && stream != 1
-      val term = if (bulk) "${seed.term} ${suffixes[(if (stream == 0) 0 else stream - 1)]}"
-        else seed.term
+    ordered.map { category ->
+      val seeds = discoverySeeds.getValue(category) + extraDiscoverySeeds[category].orEmpty()
+      val variants = if (quantityMode) listOf("lot", "", "pack", "multipack") else listOf("")
+      val cycle = seeds.size * variants.size
+      val cursor = (prefs.getInt("seed:$category", 0) and Int.MAX_VALUE) % cycle
+      val index = (cursor + stream) % cycle
+      val seed = seeds[index % seeds.size]
+      val variant = variants[(index / seeds.size + index % variants.size) % variants.size]
+      val term = if (variant.isBlank()) seed.term else "${seed.term} $variant"
       DiscoveryQuery(term, category, seed.categoryId)
     }
   }
 }
+
+private fun advanceDiscoveryRotation(context: Context, queries: List<DiscoveryQuery>, quantityMode: Boolean) {
+  val prefs = discoveryPrefs(context)
+  val edit = prefs.edit()
+  edit.putInt("rotation", ((prefs.getInt("rotation", 0) and Int.MAX_VALUE) + 1) % 100_000)
+  queries.groupingBy { it.category }.eachCount().forEach { (category, count) ->
+    val seedCount = discoverySeeds.getValue(category).size + extraDiscoverySeeds[category].orEmpty().size
+    val cycle = seedCount * if (quantityMode) 4 else 1
+    val old = (prefs.getInt("seed:$category", 0) and Int.MAX_VALUE) % cycle
+    edit.putInt("seed:$category", (old + count) % cycle)
+  }
+  edit.apply()
+}
+
+private data class DiscoveredPage(val query: DiscoveryQuery, val offset: Int, val keys: Set<String>, val hasMore: Boolean)
+
+private fun readRecentListings(context: Context, now: Long): MutableMap<String, Long> {
+  val json = runCatching { JSONObject(discoveryPrefs(context).getString("recent", "{}") ?: "{}") }.getOrDefault(JSONObject())
+  val result = mutableMapOf<String, Long>()
+  val keys = json.keys()
+  while (keys.hasNext()) {
+    val key = keys.next()
+    val timestamp = json.optLong(key, 0)
+    if (timestamp in (now - RECENT_LISTING_MS)..now) result[key] = timestamp
+  }
+  return result
+}
+
+private fun discoveryProgress(context: Context, query: DiscoveryQuery, offset: Int): Set<String> {
+  val raw = discoveryPrefs(context).getString("progress:${discoveryKey(query)}", null) ?: return emptySet()
+  val json = runCatching { JSONObject(raw) }.getOrNull() ?: return emptySet()
+  if (json.optInt("offset", -1) != offset) return emptySet()
+  val keys = json.optJSONArray("keys") ?: return emptySet()
+  return (0 until minOf(keys.length(), DISCOVERY_PAGE_SIZE)).map { keys.optString(it) }.filter { it.isNotBlank() }.toSet()
+}
+
+private fun saveDiscoveryMemory(context: Context, pages: List<DiscoveredPage>, recent: Map<String, Long>) {
+  val prefs = discoveryPrefs(context)
+  val edit = prefs.edit()
+  // Keep per-page progress even after the 24-hour global duplicate window expires.
+  // Revisit partially consumed pages without repeatedly checking their first listing.
+  for ((query, queryPages) in pages.groupBy { it.query }) {
+    var offset = initialDiscoveryOffset(context, query)
+    var progress = discoveryProgress(context, query, offset)
+    for (page in queryPages.sortedBy { it.offset }) {
+      if (page.offset < offset) continue
+      if (page.offset != offset) break
+      progress = page.keys.filter { it in recent || it in progress }.toSet()
+      if (progress.size < page.keys.size) break
+      offset = if (page.hasMore && offset + DISCOVERY_PAGE_SIZE < 10000) offset + DISCOVERY_PAGE_SIZE else 0
+      progress = emptySet()
+      if (offset == 0) break
+    }
+    edit.putInt("offset:${discoveryKey(query)}", offset)
+    edit.putString("progress:${discoveryKey(query)}", JSONObject().put("offset", offset)
+      .put("keys", JSONArray(progress.toList())).toString())
+  }
+  val json = JSONObject()
+  val now = System.currentTimeMillis()
+  recent.entries.asSequence().filter { it.value in (now - RECENT_LISTING_MS)..now }
+    .sortedByDescending { it.value }.take(10_000).forEach { json.put(it.key, it.value) }
+  edit.putString("recent", json.toString()).apply()
+}
+
 
 val inventoryStatuses = listOf(
   "Watching", "Purchased", "Listed on Amazon", "Sold", "Not Profitable"
@@ -225,7 +330,10 @@ data class AmazonPriceResult(
   val lowestOffer: AmazonOffer?,
   val nextLowestFba: AmazonOffer?,
   val featuredPrice: Double?,
-  val offerCount: Int
+  val offerCount: Int,
+  val lowestFbm: AmazonOffer? = null,
+  val noCurrentOffer: Boolean = false,
+  val lowestFba: AmazonOffer? = null
 )
 
 data class ScannerDeal(
@@ -243,7 +351,13 @@ data class ScannerDeal(
   val category: String,
   val matchReason: String,
   val matchConfidence: MatchConfidence,
-  val quantityPlan: QuantityPlan? = null
+  val quantityPlan: QuantityPlan? = null,
+  val historicalPrices: List<PriceObservation> = emptyList(),
+  val basis: EstimateBasis = EstimateBasis.CURRENT,
+  val historyPeriod: HistoryPeriod = HistoryPeriod.D90,
+  val baseExtraPerSale: Double = 0.0,
+  val fbaExtraPerSale: Double = 0.0,
+  val fbmExtraPerSale: Double = 0.0
 ) {
   // The whole listing is purchased once. Only the cost of the units in
   // complete sellable packs is allocated to their estimated profit.
@@ -254,6 +368,100 @@ data class ScannerDeal(
   val leftoverInventoryCost: Double get() = buyingTotal - allocatedBuyingTotal
   val profitPerSale: Double get() = profit / sales
   val cashSurplus: Double get() = sellingPrice - buyingTotal - estimatedFee - otherCosts
+  val hasEstimate: Boolean get() = basis != EstimateBasis.UNPRICED
+
+  fun estimatedExtra(fulfillment: String): Double = baseExtraPerSale + when (fulfillment) {
+    "FBA" -> fbaExtraPerSale
+    "FBM" -> fbmExtraPerSale
+    else -> maxOf(fbaExtraPerSale, fbmExtraPerSale)
+  }
+
+  fun atPrice(price: Double, newBasis: EstimateBasis, fulfillment: String = "Unknown",
+    period: HistoryPeriod = historyPeriod): ScannerDeal {
+    val revenue = price * sales
+    val fee = revenue * feePercent / 100.0
+    val extra = estimatedExtra(fulfillment) * sales
+    val net = revenue - allocatedBuyingTotal - fee - extra
+    val investment = allocatedBuyingTotal + fee + extra
+    return copy(sellingPrice = revenue, estimatedFee = fee, otherCosts = extra,
+      profit = net, margin = if (revenue > 0) net / revenue * 100 else 0.0,
+      roi = if (investment > 0) net / investment * 100 else 0.0,
+      basis = newBasis, historyPeriod = period)
+  }
+
+  fun maximumItemPrice(targetPerPack: Double): Double =
+    sellingPrice - estimatedFee - otherCosts - (ebay.shipping ?: 0.0) - targetPerPack * sales
+}
+
+enum class EstimateBasis { CURRENT, HISTORICAL, UNPRICED }
+enum class HistoryPeriod(val label: String, val days: Int?) {
+  D30("30D", 30), D90("90D", 90), D180("180D", 180), Y1("1Y", 365), LIFETIME("Lifetime", null)
+}
+data class PriceObservation(val timestamp: Long, val price: Double)
+private data class PriceHistoryStats(val points: List<PriceObservation>, val median: Double,
+  val low: Double, val high: Double) {
+  val sufficientlySampled: Boolean get() = points.size >= MIN_HISTORY_DAYS
+}
+
+private fun historyStats(points: List<PriceObservation>, period: HistoryPeriod,
+  now: Long = System.currentTimeMillis()): PriceHistoryStats? {
+  // Exclude today's observation so the current offer never supplies its own historical evidence.
+  val today = now / DAY_MS
+  val firstDay = period.days?.let { today - it } ?: 0L
+  val selected = points.filter { it.timestamp / DAY_MS in firstDay until today && it.price.isFinite() && it.price > 0 }
+    .groupBy { it.timestamp / DAY_MS }.values.mapNotNull { it.maxByOrNull { sample -> sample.timestamp } }
+    .sortedBy { it.timestamp }
+  if (selected.isEmpty()) return null
+  val prices = selected.map { it.price }.sorted()
+  val mid = prices.size / 2
+  val median = if (prices.size % 2 == 0) prices[mid - 1] / 2 + prices[mid] / 2 else prices[mid]
+  return PriceHistoryStats(selected, median, prices.first(), prices.last())
+}
+
+private fun dateLabel(ms: Long): String =
+  DateTimeFormatter.ofPattern("MMM d, yyyy", Locale.US).withZone(ZoneId.systemDefault()).format(Instant.ofEpochMilli(ms))
+
+private class PriceObservationStore(context: Context) : SQLiteOpenHelper(
+  context.applicationContext, context.noBackupFilesDir.resolve("flipfinder_price_observations.db").absolutePath, null, 1
+) {
+  override fun onCreate(db: SQLiteDatabase) {
+    db.execSQL("CREATE TABLE observations (asin TEXT NOT NULL, day INTEGER NOT NULL, timestamp INTEGER NOT NULL, price REAL NOT NULL, PRIMARY KEY(asin, day))")
+    db.execSQL("CREATE INDEX observation_age ON observations(timestamp)")
+  }
+  override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+
+  fun record(asin: String, price: Double, timestamp: Long, retainDays: Int?) {
+    if (!asin.matches(Regex("[A-Z0-9]{10}")) || !price.isFinite() || price <= 0) return
+    val db = writableDatabase
+    db.beginTransaction()
+    try {
+      val values = ContentValues().apply {
+        put("asin", asin); put("day", timestamp / DAY_MS); put("timestamp", timestamp); put("price", price)
+      }
+      db.insertWithOnConflict("observations", null, values, SQLiteDatabase.CONFLICT_REPLACE)
+      if (retainDays != null) db.delete("observations", "day < ?", arrayOf((timestamp / DAY_MS - retainDays).toString()))
+      // Bounded storage: oldest observations are evicted only when the local cap is exceeded.
+      db.execSQL("DELETE FROM observations WHERE rowid IN (SELECT rowid FROM observations ORDER BY timestamp DESC,rowid DESC LIMIT -1 OFFSET $MAX_STORED_OBSERVATIONS)")
+      db.setTransactionSuccessful()
+    } finally { db.endTransaction() }
+  }
+
+  fun prior(asin: String, retainDays: Int?): List<PriceObservation> {
+    val day = System.currentTimeMillis() / DAY_MS
+    val start = retainDays?.let { day - it } ?: 0L
+    val result = mutableListOf<PriceObservation>()
+    readableDatabase.query("observations", arrayOf("timestamp", "price"), "asin=? AND day>=? AND day<?",
+      arrayOf(asin, start.toString(), day.toString()), null, null, "timestamp ASC").use { cursor ->
+      while (cursor.moveToNext()) result.add(PriceObservation(cursor.getLong(0), cursor.getDouble(1)))
+    }
+    return result
+  }
+
+  fun prune(retainDays: Int?) {
+    if (retainDays != null) writableDatabase.delete("observations", "day < ?",
+      arrayOf((System.currentTimeMillis() / DAY_MS - retainDays).toString()))
+  }
+  fun clear() { writableDatabase.delete("observations", null, null) }
 }
 
 enum class MatchConfidence(val label: String, val priority: Int) {
@@ -1456,9 +1664,13 @@ private fun parseAmazonPriceResponse(first: JSONObject): AmazonPriceResult {
   val body = first.optJSONObject("body")
     ?: throw IllegalStateException("Amazon pricing response had no body.")
   val offers = mutableListOf<AmazonOffer>()
-  val groups = body.optJSONArray("lowestPricedOffers") ?: JSONArray()
+  val groups = body.optJSONArray("lowestPricedOffers")
+    ?: throw IllegalStateException("Pricing response missing lowest offer data.")
+  var rawOfferCount = 0
   for (i in 0 until groups.length()) {
-    val offerList = groups.optJSONObject(i)?.optJSONArray("offers") ?: continue
+    val offerList = groups.optJSONObject(i)?.optJSONArray("offers")
+      ?: throw IllegalStateException("Pricing response missing offers array.")
+    rawOfferCount += offerList.length()
     for (j in 0 until offerList.length()) {
       val offer = offerList.optJSONObject(j) ?: continue
       val raw = offer.optString("fulfillmentType", offer.optString("fulfillmentChannel", ""))
@@ -1470,28 +1682,31 @@ private fun parseAmazonPriceResponse(first: JSONObject): AmazonPriceResult {
         else -> "Unknown"
       }
       val listingObject = offer.optJSONObject("listingPrice") ?: continue
-      val listing = nonnegative(listingObject.optString("amount")) ?: continue
+      val listing = nonnegative(listingObject.optString("amount"))?.takeIf { it > 0 } ?: continue
       val currency = listingObject.optString("currencyCode", "")
       if (currency != "USD") continue
       val shippingOptions = offer.optJSONArray("shippingOptions")
       var shipping = 0.0
       if (shippingOptions != null && shippingOptions.length() > 0) {
         val shippingPrice = shippingOptions.optJSONObject(0)?.optJSONObject("price")
-        if (shippingPrice != null) {
-          if (shippingPrice.optString("currencyCode", currency) != currency) continue
-          shipping = nonnegative(shippingPrice.optString("amount")) ?: continue
-        }
+        if (shippingPrice == null) continue
+        if (shippingPrice.optString("currencyCode", currency) != currency) continue
+        shipping = nonnegative(shippingPrice.optString("amount")) ?: continue
       }
-      offers.add(AmazonOffer(fulfillment, listing, shipping, listing + shipping, currency))
+      val total = listing + shipping
+      if (!total.isFinite()) continue
+      offers.add(AmazonOffer(fulfillment, listing, shipping, total, currency))
     }
   }
   val sorted = offers.sortedBy { it.totalPrice }
   val lowest = sorted.firstOrNull()
-    ?: throw IllegalStateException("Amazon did not return any valid USD New offers.")
-  val nextFba = if (lowest.fulfillment == "FBM")
+  val nextFba = if (lowest?.fulfillment == "FBM")
     sorted.firstOrNull { it.fulfillment == "FBA" } else null
   var featuredPrice: Double? = null
   val featured = body.optJSONArray("featuredBuyingOptions") ?: JSONArray()
+  if (body.has("featuredBuyingOptions") && !body.isNull("featuredBuyingOptions") &&
+      body.optJSONArray("featuredBuyingOptions") == null)
+    throw IllegalStateException("Malformed featured offer response.")
   for (i in 0 until featured.length()) {
     val segments = featured.optJSONObject(i)?.optJSONArray("segmentedFeaturedOffers") ?: continue
     for (j in 0 until segments.length()) {
@@ -1518,7 +1733,11 @@ private fun parseAmazonPriceResponse(first: JSONObject): AmazonPriceResult {
     }
     if (featuredPrice != null) break
   }
-  return AmazonPriceResult(lowest, nextFba, featuredPrice, offers.size)
+  if (lowest == null && (rawOfferCount > 0 || featured.length() > 0))
+    throw IllegalStateException("Pricing returned offers but no valid USD New total.")
+  return AmazonPriceResult(lowest, nextFba, featuredPrice, offers.size,
+    lowestFbm = sorted.firstOrNull { it.fulfillment == "FBM" }, noCurrentOffer = lowest == null,
+    lowestFba = sorted.firstOrNull { it.fulfillment == "FBA" })
 }
 
 fun loadDeals(context: Context): MutableList<Deal> {
@@ -1724,9 +1943,69 @@ private fun MetricLine(label: String, value: String, emphasized: Boolean = false
 }
 
 @Composable
-fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Unit, onUse: () -> Unit) {
+private fun HistoryTabs(selected: HistoryPeriod, onSelected: (HistoryPeriod) -> Unit) {
+  Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+    HistoryPeriod.values().forEach { period ->
+      FilterChip(selected = selected == period, onClick = { onSelected(period) }, label = { Text(period.label) })
+    }
+  }
+}
+
+@Composable
+private fun PriceHistoryPanel(result: ScannerDeal, defaultPeriod: HistoryPeriod) {
+  var period by remember(defaultPeriod) { mutableStateOf(defaultPeriod) }
+  HistoryTabs(period) { period = it }
+  val stats = remember(result.historicalPrices, period) { historyStats(result.historicalPrices, period) }
+  if (stats == null) {
+    Text("No earlier daily observations for this period.", style = MaterialTheme.typography.bodySmall)
+    Text("History begins with recorded observations. Lifetime means all retained local data, not the ASIN’s full marketplace history.", style = MaterialTheme.typography.bodySmall)
+    return
+  }
+  MetricLine("Median observed price", money(stats.median))
+  MetricLine("Observed low / high", "${money(stats.low)} / ${money(stats.high)}")
+  MetricLine("Observed price range", percent((stats.high - stats.low) / stats.median * 100.0))
+  MetricLine("Latest earlier observation", money(stats.points.last().price))
+  Text("${stats.points.size} observed days · ${dateLabel(stats.points.first().timestamp)} – ${dateLabel(stats.points.last().timestamp)}",
+    style = MaterialTheme.typography.labelSmall)
+  if (stats.sufficientlySampled) {
+    val historical = result.atPrice(stats.median, EstimateBasis.HISTORICAL, period = period)
+    MetricLine("Historical potential per pack", money(historical.profitPerSale),
+      color = if (historical.profitPerSale > 0) Color(0xFF4ADE80) else MaterialTheme.colorScheme.error)
+    if (result.quantityPlan != null) MetricLine("Historical cash after lot", money(historical.cashSurplus))
+  } else Text("Not enough earlier observed days for a historical opportunity.", style = MaterialTheme.typography.bodySmall)
+  if (stats.points.size >= 2) {
+    val graphColor = MaterialTheme.colorScheme.primary
+    val gridColor = MaterialTheme.colorScheme.outlineVariant
+    Canvas(Modifier.fillMaxWidth().height(84.dp).padding(vertical = 4.dp)) {
+      val low = stats.low
+      val span = (stats.high - low).takeIf { it > 0 } ?: 1.0
+      val first = stats.points.first().timestamp
+      val duration = (stats.points.last().timestamp - first).coerceAtLeast(1L).toDouble()
+      val pad = 5.dp.toPx()
+      val w = (size.width - 2 * pad).coerceAtLeast(1f)
+      val h = (size.height - 2 * pad).coerceAtLeast(1f)
+      for (i in 0..2) {
+        val y = pad + h * i / 2f
+        drawLine(gridColor, Offset(pad, y), Offset(pad + w, y), strokeWidth = 1.dp.toPx())
+      }
+      // Only observed dots; no interpolated sales or prices between samples.
+      stats.points.forEach { point ->
+        val x = pad + w * ((point.timestamp - first) / duration).toFloat()
+        val y = pad + h * (if (stats.high == low) 0.5f else (1 - (point.price - low) / span).toFloat())
+        drawCircle(graphColor, radius = 2.5.dp.toPx(), center = Offset(x, y))
+      }
+    }
+  }
+  Text("Observed offer prices, not completed sales. No recovery or demand is guaranteed. Earlier days only; gaps are not filled.",
+    style = MaterialTheme.typography.bodySmall)
+}
+
+@Composable
+fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Unit, onUse: () -> Unit,
+  defaultPeriod: HistoryPeriod = HistoryPeriod.D90, targetPerPack: Double = 0.0) {
   var matchExpanded by remember { mutableStateOf(false) }
   var breakdownExpanded by remember { mutableStateOf(false) }
+  var priceHistoryExpanded by remember { mutableStateOf(false) }
   val plan = result.quantityPlan
   val confidenceColor = when (result.matchConfidence) {
     MatchConfidence.HIGH -> Color(0xFF4ADE80)
@@ -1748,8 +2027,13 @@ fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Un
             tint = confidenceColor, modifier = Modifier.size(18.dp))
         }
         Spacer(Modifier.weight(1f))
-        if (plan != null) Text("Quantity adjusted", style = MaterialTheme.typography.labelSmall,
-          color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(when {
+          result.pricing.noCurrentOffer -> "No current offer"
+          result.basis == EstimateBasis.HISTORICAL -> "Historical opportunity"
+          plan != null -> "Quantity adjusted"
+          else -> "Current opportunity"
+        }, style = MaterialTheme.typography.labelSmall,
+          color = if (result.basis != EstimateBasis.CURRENT) Color(0xFFFBBF24) else MaterialTheme.colorScheme.onSurfaceVariant)
       }
       if (matchExpanded) {
         Text(result.matchReason, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium)
@@ -1774,9 +2058,19 @@ fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Un
             maxLines = 2, overflow = TextOverflow.Ellipsis)
         }
       }
-      MetricLine("Hypothetical profit", money(result.profit), true, profitColor)
-      Text("Margin ${percent(result.margin)}  ·  ROI ${percent(result.roi)}",
-        style = MaterialTheme.typography.bodyMedium, maxLines = 1)
+      if (result.hasEstimate) {
+        MetricLine(if (result.basis == EstimateBasis.HISTORICAL) "Historical potential (${result.historyPeriod.label})" else "Hypothetical profit",
+          money(result.profit), true, profitColor)
+        Text("Margin ${percent(result.margin)}  ·  ROI ${percent(result.roi)}",
+          style = MaterialTheme.typography.bodyMedium, maxLines = 1)
+        if (result.basis == EstimateBasis.HISTORICAL) {
+          MetricLine("Historical median / pack", money(result.sellingPrice / result.sales))
+          val current = result.pricing.lowestOffer
+          if (current != null) MetricLine("Current profit", money(result.atPrice(current.totalPrice, EstimateBasis.CURRENT, current.fulfillment).profit))
+          else Text("No current offer returned; estimate uses earlier prices.", color = Color(0xFFFBBF24), style = MaterialTheme.typography.bodySmall)
+        }
+      } else Text("Unpriced · no usable historical estimate", color = Color(0xFFFBBF24), style = MaterialTheme.typography.bodyMedium)
+
       HorizontalDivider()
       Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -1786,18 +2080,23 @@ fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Un
         }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
           Text(if (plan != null) "Amazon · ${plan.amazonUnits}/pack" else "Amazon", style = MaterialTheme.typography.labelMedium)
-          Text(money(result.sellingPrice / result.sales), style = MaterialTheme.typography.titleMedium)
-          Text(if (plan != null) "Per pack · lowest offer" else "Lowest New offer", style = MaterialTheme.typography.labelSmall)
+          Text(result.pricing.lowestOffer?.let { money(it.totalPrice) } ?: "Unavailable", style = MaterialTheme.typography.titleMedium)
+          Text(if (plan != null) "Per pack · live offer" else "Lowest New offer", style = MaterialTheme.typography.labelSmall)
         }
       }
       if (plan != null) {
         MetricLine("Sellable packs", "${plan.sellablePacks}" + (if (plan.leftovers > 0) " · ${plan.leftovers} leftover" else ""))
-        MetricLine("Profit per pack", money(result.profitPerSale), color = if (result.profitPerSale < 0)
-          MaterialTheme.colorScheme.error else Color(0xFF4ADE80))
-        if (plan.leftovers > 0) MetricLine("Cash after full lot cost", money(result.cashSurplus),
-          color = if (result.cashSurplus < 0) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface)
+        if (result.hasEstimate) {
+          MetricLine("Profit per pack", money(result.profitPerSale), color = if (result.profitPerSale < 0)
+            MaterialTheme.colorScheme.error else Color(0xFF4ADE80))
+          MetricLine("Cash after full lot cost", money(result.cashSurplus),
+            color = if (result.cashSurplus < 0) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface)
+        }
       }
       HorizontalDivider()
+      CompactHeader("Price history", priceHistoryExpanded, { priceHistoryExpanded = !priceHistoryExpanded },
+        "${result.historicalPrices.size} prior days")
+      if (priceHistoryExpanded) PriceHistoryPanel(result, defaultPeriod)
       CompactHeader("Listing details", expanded, onExpand)
       if (expanded) {
         Text("eBay listing", style = MaterialTheme.typography.titleSmall)
@@ -1836,14 +2135,28 @@ fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Un
           MetricLine("Shipping", money(lowest.shipping))
           MetricLine("Total", money(lowest.totalPrice))
         }
-        result.pricing.nextLowestFba?.let { MetricLine("Next lowest FBA offer", money(it.totalPrice)) }
+        val fba = result.pricing.lowestFba
+        val fbm = result.pricing.lowestFbm
+        fba?.let {
+          val scenario = result.atPrice(it.totalPrice, EstimateBasis.CURRENT, "FBA")
+          MetricLine("FBA price / profit per pack", "${money(it.totalPrice)} / ${money(scenario.profitPerSale)}")
+        }
+        fbm?.let {
+          val scenario = result.atPrice(it.totalPrice, EstimateBasis.CURRENT, "FBM")
+          MetricLine("FBM price / profit per pack", "${money(it.totalPrice)} / ${money(scenario.profitPerSale)}")
+        }
+        if (result.pricing.noCurrentOffer) Text("No current offer returned. Not proof that all sellers are absent.",
+          style = MaterialTheme.typography.bodySmall)
         result.pricing.featuredPrice?.let { MetricLine("Featured offer reference", money(it)) }
         MetricLine("Offers returned", result.pricing.offerCount.toString())
       }
       HorizontalDivider()
       CompactHeader("Profit breakdown", breakdownExpanded, { breakdownExpanded = !breakdownExpanded })
-      if (breakdownExpanded) {
-        MetricLine("Total revenue", money(result.sellingPrice))
+      if (breakdownExpanded && !result.hasEstimate) {
+        Text("Profit cannot be estimated without a current offer or sufficient dated history.", style = MaterialTheme.typography.bodySmall)
+      }
+      if (breakdownExpanded && result.hasEstimate) {
+        MetricLine(if (result.basis == EstimateBasis.HISTORICAL) "Scenario total revenue" else "Total revenue", money(result.sellingPrice))
         MetricLine("eBay cost with shipping", money(result.buyingTotal))
         MetricLine("Amazon fees (${percent(result.feePercent)})", money(result.estimatedFee))
         MetricLine("Other estimated costs", money(result.otherCosts))
@@ -1859,17 +2172,47 @@ fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Un
         }
         MetricLine(if (plan != null) "Profit on complete packs" else "Estimated net profit", money(result.profit), true, profitColor)
         if (plan != null && plan.leftovers > 0) MetricLine("Cash after full lot cost", money(result.cashSurplus))
+        val maxItem = result.maximumItemPrice(targetPerPack)
+        MetricLine("Max eBay item cost at ${money(targetPerPack)}/pack target",
+          if (maxItem >= 0) money(maxItem) else "Target unattainable")
+        val lower = result.atPrice((result.sellingPrice / result.sales) * 0.9, result.basis,
+          if (result.basis == EstimateBasis.CURRENT) result.pricing.lowestOffer?.fulfillment.orEmpty() else "Unknown")
+        MetricLine("Profit if price drops 10% / pack", money(lower.profitPerSale))
+        Text("Scenarios use entered fees and costs; they are not fee quotes or sale forecasts.", style = MaterialTheme.typography.bodySmall)
       }
-      if (expanded || breakdownExpanded) Button(onClick = onUse, modifier = Modifier.fillMaxWidth()) {
-        Text(if (plan != null) "Use Per-Pack Estimate in Calculator" else "Use in Calculator")
+      if (result.hasEstimate && (expanded || breakdownExpanded)) Button(onClick = onUse, modifier = Modifier.fillMaxWidth()) {
+        Text(if (result.basis == EstimateBasis.HISTORICAL) "Use Historical Estimate" else if (plan != null) "Use Per-Pack Estimate in Calculator" else "Use in Calculator")
       }
     }
   }
 }
 
+private data class ScanHistoryEntry(val timestamp: Long, val label: String, val checked: Int,
+  val matches: Int, val summary: String)
+private fun scanHistoryPrefs(context: Context) =
+  context.getSharedPreferences("FlipFinderScanHistory", Context.MODE_PRIVATE)
+private fun loadScanHistory(context: Context): List<ScanHistoryEntry> {
+  val array = runCatching { JSONArray(scanHistoryPrefs(context).getString("entries", "[]")) }.getOrDefault(JSONArray())
+  return (0 until minOf(array.length(), 20)).mapNotNull { index ->
+    val row = array.optJSONObject(index) ?: return@mapNotNull null
+    ScanHistoryEntry(row.optLong("timestamp"), row.optString("label"), row.optInt("checked"),
+      row.optInt("matches"), row.optString("summary"))
+  }
+}
+private fun persistScanHistory(context: Context, entries: List<ScanHistoryEntry>) {
+  val array = JSONArray()
+  entries.take(20).forEach { row ->
+    array.put(JSONObject().put("timestamp", row.timestamp).put("label", row.label)
+      .put("checked", row.checked).put("matches", row.matches).put("summary", row.summary))
+  }
+  scanHistoryPrefs(context).edit().putString("entries", array.toString()).apply()
+}
+
 private data class ScanConfig(
   val queries: List<DiscoveryQuery>, val limit: Int, val quantityMode: Boolean,
-  val feeRate: Double, val extraCosts: Double
+  val feeRate: Double, val extraCosts: Double,
+  val automatic: Boolean, val recordHistory: Boolean, val retainHistoryDays: Int?,
+  val fbaExtra: Double, val fbmExtra: Double
 )
 
 // One scan per process. UI can be recreated without restarting the scan.
@@ -1885,6 +2228,40 @@ private object ScanRuntime {
   var pricingStage by mutableStateOf(false)
   var generation by mutableStateOf(0)
   var pending: ScanConfig? = null
+  var history by mutableStateOf(listOf<ScanHistoryEntry>())
+    private set
+  private var historyLoaded = false
+  private var activeHistoryLabel = ""
+  private var activeHistoryStarted = 0L
+
+  fun ensureHistory(context: Context) {
+    if (!historyLoaded) {
+      history = loadScanHistory(context)
+      historyLoaded = true
+    }
+  }
+  fun clearHistory(context: Context) {
+    if (scanning) return
+    ensureHistory(context)
+    history = emptyList()
+    persistScanHistory(context, history)
+  }
+  fun clearResults() {
+    if (scanning) return
+    scannerResults = emptyList()
+    searchMessage = ""
+    scannedCount = 0
+    candidateCount = 0
+  }
+  fun archive(context: Context) {
+    if (activeHistoryStarted == 0L) return
+    ensureHistory(context)
+    val entry = ScanHistoryEntry(activeHistoryStarted, activeHistoryLabel,
+      scannedCount, scannerResults.size, searchMessage)
+    history = (listOf(entry) + history).take(20)
+    persistScanHistory(context, history)
+    activeHistoryStarted = 0L
+  }
 
   fun start(context: Context, config: ScanConfig): Boolean {
     if (scanning) return false
@@ -1897,6 +2274,10 @@ private object ScanRuntime {
     candidateCount = 0
     generation++
     pending = config
+    ensureHistory(context)
+    activeHistoryLabel = if (config.automatic) "Automatic · ${config.queries.map { it.category }.distinct().size} categories"
+      else "Keyword · ${config.queries.firstOrNull()?.keyword.orEmpty()}"
+    activeHistoryStarted = System.currentTimeMillis()
     searchMessage = "Starting scan..."
     return try {
       context.startForegroundService(Intent(context, ScanForegroundService::class.java)
@@ -1905,6 +2286,7 @@ private object ScanRuntime {
     } catch (e: Exception) {
       pending = null
       searchMessage = "Could not start background scan: ${e.message ?: e.javaClass.simpleName}"
+      archive(context)
       end()
       false
     }
@@ -1932,8 +2314,14 @@ private object ScanRuntime {
     pricingStage = false
   }
 
-  suspend fun run(config: ScanConfig) {
+  suspend fun run(context: Context, config: ScanConfig) {
     val (queries, limit, quantityMode, feeRate, extraCosts) = config
+    val priceStore = PriceObservationStore(context)
+    val recentListings = if (config.automatic) readRecentListings(context, System.currentTimeMillis()) else mutableMapOf<String, Long>()
+    val discoveredPages = mutableListOf<DiscoveredPage>()
+    val coverage = linkedMapOf<String, Int>()
+    var historyWarning = ""
+    if (config.automatic) advanceDiscoveryRotation(context, queries, quantityMode)
     val runGeneration = generation
     searchMessage = "Searching eBay..."
     var checked = 0
@@ -1971,14 +2359,19 @@ private object ScanRuntime {
       }
     )
     try {
+      withContext(Dispatchers.IO) {
+        try { priceStore.prune(config.retainHistoryDays) }
+        catch (e: Exception) { historyWarning = "Local pricing history unavailable: ${e.javaClass.simpleName}" }
+      }
       // Each query retains its own offset and fixed page size.
       // Revisit queries round-robin; deduplicate globally before checking.
       val groups = List(queries.size) { mutableListOf<ScanCandidate>() }
-      val offsets = IntArray(queries.size)
+      val offsets = IntArray(queries.size) { index ->
+        if (config.automatic) initialDiscoveryOffset(context, queries[index]) else 0
+      }
       val active = BooleanArray(queries.size) { true }
       val fingerprints = List(queries.size) { mutableSetOf<String>() }
-      val pageSize = minOf(EBAY_PAGE_MAX,
-        if (queries.size == 1) limit else maxOf(10, (limit + queries.size - 1) / queries.size))
+      val pageSize = if (config.automatic) DISCOVERY_PAGE_SIZE else minOf(EBAY_PAGE_MAX, limit)
       // Bounded discovery protects against repeated/empty/overlapping pages.
       val pageBudget = minOf(100, maxOf(20,
         3 * ((limit + pageSize - 1) / pageSize) + queries.size))
@@ -2002,7 +2395,12 @@ private object ScanRuntime {
               active[index] = false
               continue
             }
-            groups[index].addAll(page.listings.map { ScanCandidate(it, query.category) })
+            if (config.automatic) discoveredPages.add(DiscoveredPage(query, offset,
+              page.listings.map { listingKey(it) }.toSet(), page.hasMore))
+            val previouslyChecked = if (config.automatic) discoveryProgress(context, query, offset) else emptySet()
+            groups[index].addAll(page.listings.filter {
+              !config.automatic || (listingKey(it) !in recentListings && listingKey(it) !in previouslyChecked)
+            }.map { ScanCandidate(it, query.category) })
             offsets[index] += pageSize
             active[index] = page.hasMore && offsets[index] < 10000
             uniqueCandidates = balancedCandidates(groups, limit).size
@@ -2029,17 +2427,23 @@ private object ScanRuntime {
       val catalogCache = mutableMapOf<String, List<AmazonProduct>>()
       val priceCache = mutableMapOf<String, AmazonPriceResult>()
       val priceFailureCache = mutableMapOf<String, String>()
+      val historyCache = mutableMapOf<String, List<PriceObservation>>()
       var pendingTotal = 0
       var unpricedOnStop = 0
       for ((waveIndex, wave) in candidates.chunked(SCAN_WAVE_SIZE).withIndex()) {
         if (stopRequested || haltReason.isNotBlank()) break
         val pending = mutableListOf<PendingMatch>()
+        val waveChecked = mutableSetOf<String>()
+        val waveRetry = mutableSetOf<String>()
         pricingStage = false
         for (candidate in wave) {
           if (stopRequested) break
           var listing = candidate.listing
           checked++
           scannedCount = checked
+          val candidateKey = listingKey(listing)
+          waveChecked.add(candidateKey)
+          coverage[candidate.category] = (coverage[candidate.category] ?: 0) + 1
           val checking = "Checking $checked of ${candidates.size}: ${listing.title}"
           searchMessage = checking
           if (listing.restricted) {
@@ -2070,6 +2474,7 @@ private object ScanRuntime {
             throw e
           } catch (e: Exception) {
             detailErrors++
+            waveRetry.add(candidateKey)
             lastError = e.message.orEmpty().take(200)
             if (e is WorkerRequestException && e.throttled) {
               haltReason = "eBay detail request allowance reached."
@@ -2109,6 +2514,7 @@ private object ScanRuntime {
               onStage = { searchMessage = "$checking — $it" },
               onError = {
                 catalogErrors++
+                waveRetry.add(candidateKey)
                 lastError = it
               }
             )
@@ -2128,6 +2534,7 @@ private object ScanRuntime {
           } catch (e: Exception) {
             // A retry-exhausted throttling error was already counted by lookup.
             if (e !is WorkerRequestException || !e.throttled) catalogErrors++
+            waveRetry.add(candidateKey)
             lastError = e.message.orEmpty().take(200)
             if (e is WorkerRequestException && e.throttled) {
               haltReason = "Amazon catalog request allowance reached after retry."
@@ -2137,39 +2544,35 @@ private object ScanRuntime {
         }
 
         val byAsin = pending.groupBy { it.match.product.asin.uppercase(Locale.US) }
-        fun applyPrice(asin: String, pricing: AmazonPriceResult?, error: String = "") {
+        suspend fun applyPrice(asin: String, pricing: AmazonPriceResult?, error: String = "") {
           val rows = byAsin[asin].orEmpty()
-          val offer = pricing?.lowestOffer
-          if (pricing == null || offer == null) {
+          if (pricing == null || (pricing.lowestOffer == null && !pricing.noCurrentOffer)) {
             pricingErrors += rows.size
+            rows.forEach { waveRetry.add(listingKey(it.candidate.listing)) }
             lastError = error.ifBlank { "No valid pricing returned for $asin" }
             return
           }
-          val added = mutableListOf<ScannerDeal>()
-          for (row in rows) {
+          val offer = pricing.lowestOffer
+          val prior = historyCache[asin] ?: withContext(Dispatchers.IO) {
+            try {
+              if (offer != null && config.recordHistory)
+                priceStore.record(asin, offer.totalPrice, System.currentTimeMillis(), config.retainHistoryDays)
+              priceStore.prior(asin, config.retainHistoryDays)
+            } catch (e: Exception) {
+              historyWarning = "Local pricing history unavailable: ${e.javaClass.simpleName}"
+              emptyList()
+            }
+          }.also { historyCache[asin] = it }
+          val added = rows.mapNotNull { row ->
             val listing = row.candidate.listing
-            val shippingCost = listing.shipping ?: continue
-            val buyingTotal = listing.price + shippingCost
+            val shippingCost = listing.shipping ?: return@mapNotNull null
             val plan = row.match.quantityPlan
-            val sales = plan?.sellablePacks ?: 1
-            val sellingPrice = offer.totalPrice * sales
-            val fee = sellingPrice * feeRate / 100.0
-            val allExtraCosts = extraCosts * sales
-            val allocatedBuyingCost = if (plan != null)
-              buyingTotal * ((plan.sellablePacks * plan.amazonUnits).toDouble() / plan.ebayUnits)
-              else buyingTotal
-            val profit = sellingPrice - allocatedBuyingCost - fee - allExtraCosts
-            val margin = if (sellingPrice > 0.0)
-              profit / sellingPrice * 100.0 else 0.0
-            val investment = allocatedBuyingCost + fee + allExtraCosts
-            val roi = if (investment > 0.0)
-              profit / investment * 100.0 else 0.0
-            val deal = ScannerDeal(
-              listing, row.match.product, pricing, buyingTotal,
-              sellingPrice, fee, profit, margin, feeRate, allExtraCosts,
-              roi, row.candidate.category, row.match.reason, row.match.confidence, plan
-            )
-            added.add(deal)
+            val deal = ScannerDeal(listing, row.match.product, pricing, listing.price + shippingCost,
+              0.0, 0.0, 0.0, 0.0, feeRate, 0.0, 0.0, row.candidate.category, row.match.reason,
+              row.match.confidence, plan, prior, EstimateBasis.UNPRICED, HistoryPeriod.D90,
+              extraCosts, config.fbaExtra, config.fbmExtra)
+            if (offer == null) deal
+            else deal.atPrice(offer.totalPrice, EstimateBasis.CURRENT, offer.fulfillment)
           }
           scannerResults = scannerResults + added
         }
@@ -2198,7 +2601,7 @@ private object ScanRuntime {
             if (stopRequested) break
             for (asin in asins) {
               val pricing = batch.prices[asin]
-              if (pricing?.lowestOffer != null) {
+              if (pricing != null) {
                 priceCache[asin] = pricing
                 applyPrice(asin, pricing)
               } else {
@@ -2230,6 +2633,12 @@ private object ScanRuntime {
         }
         pricingStage = false
         if (haltReason.isNotBlank() || stopRequested) break
+        if (config.automatic) {
+          val finishedAt = System.currentTimeMillis()
+          (waveChecked - waveRetry).forEach { recentListings[it] = finishedAt }
+          // Checkpoint after each complete wave, not only on normal completion.
+          runCatching { saveDiscoveryMemory(context, discoveredPages, recentListings) }
+        }
       }
       if (stopRequested || haltReason.isNotBlank())
         unpricedOnStop = (pendingTotal - scannerResults.size - pricingErrors).coerceAtLeast(0)
@@ -2239,7 +2648,7 @@ private object ScanRuntime {
         else "Scan finished.") +
         " Checked $checked of ${candidates.size} unique discovered eBay listings (limit $limit, $searchPages pages, ${queries.size} search streams). " +
         (if (pageBudgetReached) "Discovery page safety limit reached. " else "") +
-        "${scannerResults.size} potential matches (" +
+        "${scannerResults.size} potential matches (${scannerResults.count { it.pricing.noCurrentOffer }} with no current offer returned; " +
         "${scannerResults.count { it.matchConfidence == MatchConfidence.HIGH }} high, " +
         "${scannerResults.count { it.matchConfidence == MatchConfidence.MEDIUM }} medium, " +
         "${scannerResults.count { it.matchConfidence == MatchConfidence.LOW }} low), " +
@@ -2255,12 +2664,17 @@ private object ScanRuntime {
         (if (connectionRetries > 0 || connectionPauses > 0)
           " $connectionRetries automatic connection retries, $connectionPauses connection pauses." else "") +
         (if (unpricedOnStop > 0) " $unpricedOnStop discovered matches not priced before scan ended." else "") +
+        (if (coverage.isNotEmpty()) " Coverage: " + coverage.entries.joinToString(" · ") { "${it.key} ${it.value}" } + "." else "") +
+        (if (config.automatic) " Keywords: " + queries.joinToString(" · ") { it.keyword } + "." else "") +
+        (if (historyWarning.isNotBlank()) " $historyWarning." else "") +
         (if (lastError.isNotBlank()) " Last error: $lastError" else "")
     } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {
       searchMessage = "Scan failed: ${e.message ?: "Unknown error"}"
     } finally {
+      if (config.automatic) runCatching { saveDiscoveryMemory(context, discoveredPages, recentListings) }
+      runCatching { priceStore.close() }
       if (generation == runGeneration) {
         networkPaused = false
         pricingStage = false
@@ -2325,7 +2739,7 @@ class ScanForegroundService : Service() {
     val checked = ScanRuntime.scannedCount
     val total = ScanRuntime.candidateCount
     val totalLabel = if (total > 0) total.toString() else "…"
-    val summary = "$checked/$totalLabel checked · ${ScanRuntime.scannerResults.size} priced matches"
+    val summary = "$checked/$totalLabel checked · ${ScanRuntime.scannerResults.size} matches"
     val builder = Notification.Builder(this, ACTIVE_CHANNEL)
       .setSmallIcon(android.R.drawable.ic_menu_search)
       .setContentTitle(if (ScanRuntime.networkPaused) "FlipFinder scan paused" else "FlipFinder scanning")
@@ -2399,9 +2813,9 @@ class ScanForegroundService : Service() {
         val runId = ScanRuntime.generation
         scanJob = serviceScope.launch {
           try {
-            val completed = withTimeoutOrNull(MAX_SCAN_MS) { ScanRuntime.run(config); true }
+            val completed = withTimeoutOrNull(MAX_SCAN_MS) { ScanRuntime.run(applicationContext, config); true }
             if (completed == null) ScanRuntime.searchMessage =
-              "Scan reached its 5-hour limit. ${ScanRuntime.scannerResults.size} priced matches retained."
+              "Scan reached its 5-hour limit. ${ScanRuntime.scannerResults.size} matches retained."
           } catch (e: CancellationException) {
             throw e
           } catch (e: Exception) {
@@ -2421,6 +2835,7 @@ class ScanForegroundService : Service() {
     finished = true
     notificationJob?.cancel()
     keepCpuAwake(false)
+    ScanRuntime.archive(applicationContext)
     ScanRuntime.end()
     if (startedForeground) {
       stopForeground(STOP_FOREGROUND_REMOVE)
@@ -2436,7 +2851,7 @@ class ScanForegroundService : Service() {
       notifySafely(COMPLETE_ID, Notification.Builder(this, COMPLETE_CHANNEL)
         .setSmallIcon(android.R.drawable.ic_menu_search)
         .setContentTitle(title)
-        .setContentText("${ScanRuntime.scannerResults.size} priced matches · ${ScanRuntime.scannedCount} checked")
+        .setContentText("${ScanRuntime.scannerResults.size} matches · ${ScanRuntime.scannedCount} checked")
         .setStyle(Notification.BigTextStyle().bigText(message))
         .setContentIntent(openApp()).setAutoCancel(true).setVisibility(Notification.VISIBILITY_PRIVATE).build())
     }
@@ -2445,14 +2860,15 @@ class ScanForegroundService : Service() {
 
   // API 35: stop promptly if Android exhausts its shared data-sync allowance.
   override fun onTimeout(startId: Int, fgsType: Int) {
-    ScanRuntime.searchMessage = "Android background time limit reached. ${ScanRuntime.scannerResults.size} priced matches retained."
+    ScanRuntime.searchMessage = "Android background time limit reached. ${ScanRuntime.scannerResults.size} matches retained."
     finish(announce = true)
     scanJob?.cancel()
   }
 
   override fun onDestroy() {
     if (!finished && ScanRuntime.scanning) {
-      ScanRuntime.searchMessage = "Android stopped the scan service. ${ScanRuntime.scannerResults.size} priced matches retained while the app process is alive."
+      ScanRuntime.searchMessage = "Android stopped the scan service. ${ScanRuntime.scannerResults.size} matches retained while the app process is alive."
+      ScanRuntime.archive(applicationContext)
       ScanRuntime.end()
     }
     finished = true
@@ -2594,6 +3010,39 @@ class MainActivity : ComponentActivity() {
         var matchPriorityFilter by remember { mutableStateOf(setting("matchPriorityFilter", "Medium and High")) }
         var scannerFee by remember { mutableStateOf(setting("scannerFee", AMAZON_FEE_PERCENT.toString())) }
         var scannerOtherCosts by remember { mutableStateOf(setting("scannerOtherCosts", "0")) }
+        var scannerFbaExtra by remember { mutableStateOf(setting("scannerFbaExtra", "0")) }
+        var scannerFbmExtra by remember { mutableStateOf(setting("scannerFbmExtra", "0")) }
+        var showCurrentOpportunity by remember { mutableStateOf(prefs.getBoolean("showCurrentOpportunity", true)) }
+        var showHistoricalOpportunity by remember { mutableStateOf(prefs.getBoolean("showHistoricalOpportunity", true)) }
+        var showNoOffer by remember { mutableStateOf(prefs.getBoolean("showNoOffer", true)) }
+        var historyPeriod by remember { mutableStateOf(HistoryPeriod.values().firstOrNull { it.name == setting("historyPeriod", "D90") } ?: HistoryPeriod.D90) }
+        var recordHistory by remember { mutableStateOf(prefs.getBoolean("recordHistory", false)) }
+        var retainLifetime by remember { mutableStateOf(prefs.getBoolean("retainLifetime", false)) }
+        var useRankFilter by remember { mutableStateOf(prefs.getBoolean("useRankFilter", false)) }
+        var maxRank by remember { mutableStateOf(setting("maxRank", "100000")) }
+        var opportunitiesExpanded by remember { mutableStateOf(false) }
+        var priceDataMessage by remember { mutableStateOf("") }
+        var priceDataBusy by remember { mutableStateOf(false) }
+        var confirmAction by remember { mutableStateOf("") }
+        var resultsExpanded by remember(ScanRuntime.generation) { mutableStateOf(true) }
+        var historyExpanded by remember { mutableStateOf(false) }
+        val historyEntryExpanded = remember { mutableStateMapOf<Long, Boolean>() }
+        LaunchedEffect(Unit) { ScanRuntime.ensureHistory(context) }
+        LaunchedEffect(retainLifetime, scanning) {
+          if (!retainLifetime && !scanning) {
+            val boundary = System.currentTimeMillis() / DAY_MS - 365
+            ScanRuntime.scannerResults = ScanRuntime.scannerResults.map { row ->
+              row.copy(historicalPrices = row.historicalPrices.filter { it.timestamp / DAY_MS >= boundary })
+            }
+            // Disk pruning is also performed before every scan/record.
+            if (context.noBackupFilesDir.resolve("flipfinder_price_observations.db").exists()) {
+              withContext(Dispatchers.IO) {
+                runCatching { PriceObservationStore(context).use { db -> db.prune(365) } }
+              }
+            }
+          }
+        }
+        val scanHistory = ScanRuntime.history
 
         var useBuyingPriceRange by remember { mutableStateOf(prefs.getBoolean("useBuyingPriceRange", false)) }
         var ebayPriceRange by remember {
@@ -2662,7 +3111,9 @@ class MainActivity : ComponentActivity() {
           ebayPriceRange.endInclusive, useMinimumProfit, minimumScannerProfit,
           useMinimumMargin, minimumScannerMargin, requireBothFilters, includeQuantityMatches,
           scannerSort, scannerSortDescending, filterMinimumProfit, filterMinimumROI,
-          filterCategory, sortDescending, targetProfit
+          filterCategory, sortDescending, targetProfit, scannerFbaExtra, scannerFbmExtra,
+          showCurrentOpportunity, showHistoricalOpportunity, showNoOffer, historyPeriod,
+          recordHistory, retainLifetime, useRankFilter, maxRank
         )
         val lastSavedSnapshot = remember { arrayOfNulls<List<Any>>(1) }
         SideEffect {
@@ -2691,6 +3142,16 @@ class MainActivity : ComponentActivity() {
               .putString("filterCategory", filterCategory)
               .putBoolean("savedSortDescending", sortDescending)
               .putString("targetProfit", targetProfit)
+              .putString("scannerFbaExtra", scannerFbaExtra)
+              .putString("scannerFbmExtra", scannerFbmExtra)
+              .putBoolean("showCurrentOpportunity", showCurrentOpportunity)
+              .putBoolean("showHistoricalOpportunity", showHistoricalOpportunity)
+              .putBoolean("showNoOffer", showNoOffer)
+              .putString("historyPeriod", historyPeriod.name)
+              .putBoolean("recordHistory", recordHistory)
+              .putBoolean("retainLifetime", retainLifetime)
+              .putBoolean("useRankFilter", useRankFilter)
+              .putString("maxRank", maxRank)
               .apply()
             lastSavedSnapshot[0] = settingsSnapshot
           }
@@ -2771,58 +3232,69 @@ class MainActivity : ComponentActivity() {
 
         val visibleScannerResults = remember(scannerResults, useBuyingPriceRange, ebayPriceRange,
           useMinimumProfit, minimumScannerProfit, useMinimumMargin, minimumScannerMargin,
-          requireBothFilters, matchPriorityFilter, includeQuantityMatches, scannerSort, scannerSortDescending) {
-          scannerResults.filter { result ->
-          val pricePass = !useBuyingPriceRange ||
-            (result.ebay.price >= ebayPriceRange.start &&
-              result.ebay.price <= ebayPriceRange.endInclusive)
-          val profitPass = result.profitPerSale >= (finiteNumber(minimumScannerProfit) ?: 0.0)
-          val marginPass = result.margin >= (finiteNumber(minimumScannerMargin) ?: 0.0)
-          val filterPass = when {
-            useMinimumProfit && useMinimumMargin ->
-              if (requireBothFilters) profitPass && marginPass else profitPass || marginPass
-            useMinimumProfit -> profitPass
-            useMinimumMargin -> marginPass
-            else -> true
+          requireBothFilters, matchPriorityFilter, includeQuantityMatches, scannerSort, scannerSortDescending,
+          showCurrentOpportunity, showHistoricalOpportunity, showNoOffer, historyPeriod, useRankFilter, maxRank) {
+          fun passesProfit(result: ScannerDeal): Boolean {
+            if (!result.hasEstimate || result.profitPerSale <= 0.0) return false
+            val profitPass = result.profitPerSale >= (finiteNumber(minimumScannerProfit) ?: 0.0)
+            val marginPass = result.margin >= (finiteNumber(minimumScannerMargin) ?: 0.0)
+            return when {
+              useMinimumProfit && useMinimumMargin -> if (requireBothFilters) profitPass && marginPass else profitPass || marginPass
+              useMinimumProfit -> profitPass
+              useMinimumMargin -> marginPass
+              else -> true
+            }
           }
-          val confidencePass = when (matchPriorityFilter) {
-            "High only" -> result.matchConfidence == MatchConfidence.HIGH
-            "Medium and High" -> result.matchConfidence != MatchConfidence.LOW
-            else -> true
+          val results = scannerResults.mapNotNull { raw ->
+            val pricePass = !useBuyingPriceRange || (raw.ebay.price >= ebayPriceRange.start && raw.ebay.price <= ebayPriceRange.endInclusive)
+            val confidencePass = when (matchPriorityFilter) {
+              "High only" -> raw.matchConfidence == MatchConfidence.HIGH
+              "Medium and High" -> raw.matchConfidence != MatchConfidence.LOW
+              else -> true
+            }
+            val rankPass = !useRankFilter || ((raw.amazon.rank ?: Int.MAX_VALUE) <= (positiveInteger(maxRank) ?: 100000) && raw.amazon.rank != null)
+            if (!pricePass || !rankPass || !(if (raw.quantityPlan != null) includeQuantityMatches else confidencePass)) return@mapNotNull null
+
+            val stats = historyStats(raw.historicalPrices, historyPeriod)
+            val hypothetical = stats?.takeIf { it.sufficientlySampled }?.let {
+              raw.atPrice(it.median, EstimateBasis.HISTORICAL, period = historyPeriod)
+            }
+            val live = raw.pricing.lowestOffer?.let { raw.atPrice(it.totalPrice, EstimateBasis.CURRENT, it.fulfillment, historyPeriod) }
+            when {
+              live != null && showCurrentOpportunity && passesProfit(live) -> live
+              raw.pricing.noCurrentOffer && showNoOffer && hypothetical != null && passesProfit(hypothetical) -> hypothetical
+              // No-offer research candidates are unpriced, not profitable, and cannot pass numeric profit/margin filters.
+              raw.pricing.noCurrentOffer && showNoOffer && !useMinimumProfit && !useMinimumMargin -> raw.copy(basis = EstimateBasis.UNPRICED, historyPeriod = historyPeriod)
+              live != null && showHistoricalOpportunity && hypothetical != null && passesProfit(hypothetical) &&
+                hypothetical.profitPerSale > live.profitPerSale -> hypothetical
+              else -> null
+            }
           }
-          pricePass && filterPass && (if (result.quantityPlan != null)
-            includeQuantityMatches else confidencePass)
-        }.let { results ->
+          fun orderedNumeric(selector: (ScannerDeal) -> Double): List<ScannerDeal> {
+            val priced = results.filter { it.hasEstimate }
+            return (if (scannerSortDescending) priced.sortedByDescending(selector) else priced.sortedBy(selector)) +
+              results.filterNot { it.hasEstimate }
+          }
           when (scannerSort) {
-            ScannerSort.PROFIT -> if (scannerSortDescending)
-              results.sortedByDescending { it.profitPerSale } else results.sortedBy { it.profitPerSale }
+            ScannerSort.PROFIT -> orderedNumeric { it.profitPerSale }
             ScannerSort.RANK -> {
-              // Sort on the primary main-category rank; missing ranks remain last.
               val ranked = results.filter { it.amazon.rank != null }
-              val ordered = if (scannerSortDescending)
-                ranked.sortedByDescending { it.amazon.rank }
+              val ordered = if (scannerSortDescending) ranked.sortedByDescending { it.amazon.rank }
                 else ranked.sortedBy { it.amazon.rank }
               ordered + results.filter { it.amazon.rank == null }
             }
-            ScannerSort.NAME -> if (scannerSortDescending)
-              results.sortedByDescending { it.amazon.title.lowercase(Locale.US) }
+            ScannerSort.NAME -> if (scannerSortDescending) results.sortedByDescending { it.amazon.title.lowercase(Locale.US) }
               else results.sortedBy { it.amazon.title.lowercase(Locale.US) }
-            ScannerSort.BUYING_PRICE -> if (scannerSortDescending)
-              results.sortedByDescending { it.buyingTotal }
+            ScannerSort.BUYING_PRICE -> if (scannerSortDescending) results.sortedByDescending { it.buyingTotal }
               else results.sortedBy { it.buyingTotal }
-            ScannerSort.MARGIN -> if (scannerSortDescending)
-              results.sortedByDescending { it.margin } else results.sortedBy { it.margin }
-            ScannerSort.ROI -> if (scannerSortDescending)
-              results.sortedByDescending { it.roi } else results.sortedBy { it.roi }
+            ScannerSort.MARGIN -> orderedNumeric { it.margin }
+            ScannerSort.ROI -> orderedNumeric { it.roi }
             ScannerSort.MATCH_PRIORITY -> if (scannerSortDescending)
-              results.sortedWith(compareByDescending<ScannerDeal> { it.matchConfidence.priority }
-                .thenByDescending { it.profitPerSale })
-              else results.sortedWith(compareBy<ScannerDeal> { it.matchConfidence.priority }
-                .thenByDescending { it.profitPerSale })
+              results.sortedWith(compareByDescending<ScannerDeal> { it.matchConfidence.priority }.thenByDescending { it.hasEstimate }.thenByDescending { it.profitPerSale })
+              else results.sortedWith(compareBy<ScannerDeal> { it.matchConfidence.priority }.thenByDescending { it.hasEstimate }.thenByDescending { it.profitPerSale })
           }
         }
 
-        }
 
         // Header is outside the scroll container and remains visible at all times.
         CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.onBackground) {
@@ -2858,7 +3330,7 @@ class MainActivity : ComponentActivity() {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                           CompactHeader("Choose categories", categoriesExpanded, { categoriesExpanded = !categoriesExpanded },
                             "${selectedCategories.size}/${productCategories.size}", Modifier.weight(1f))
-                          HelpTip("Automatic search", "Automatic searches rotate product keywords within each selected category. Quantity matching prioritizes multipack and lot searches. Each scan explores a sample, not the entire catalog.")
+                          HelpTip("Automatic search", "Rotates category order and keyword streams across searches. Remembers partially and fully explored pages and skips recently checked listings for 24 hours. Quantity mode includes bulk terms. Manual keyword searches do not use this memory. Each scan samples the catalog.")
                         }
                         if (categoriesExpanded) {
                           HorizontalDivider()
@@ -2879,7 +3351,7 @@ class MainActivity : ComponentActivity() {
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(0.dp)) {
                       Row(verticalAlignment = Alignment.CenterVertically) {
                         Text("Listings to Check", style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f))
-                        HelpTip("Listings to Check", "Category searches share the scan limit. Unique listings are collected across pages. Large scans take longer; priced matches appear in groups.")
+                        HelpTip("Listings to Check", "Category searches share the scan limit. Unique listings are collected across pages. Large scans take longer; matches appear in groups.")
                       }
                       CompactDropdown(scanLimit.toString(), scanSizes.map { it.toString() }, { scanLimit = it.toInt() }, enabled = !scanning)
                     }
@@ -2920,6 +3392,11 @@ class MainActivity : ComponentActivity() {
                           CompactMoney("Amazon fee (%)", scannerFee, !scanning, Modifier.weight(1f)) { scannerFee = it }
                           CompactMoney("Other costs (\$)", scannerOtherCosts, !scanning, Modifier.weight(1f)) { scannerOtherCosts = it }
                         }
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                          CompactMoney("Extra FBA / sale", scannerFbaExtra, !scanning, Modifier.weight(1f)) { scannerFbaExtra = it }
+                          CompactMoney("Extra FBM / sale", scannerFbmExtra, !scanning, Modifier.weight(1f)) { scannerFbmExtra = it }
+                        }
+                        Text("General costs plus the fulfillment-specific amount; enter costs in USD.", style = MaterialTheme.typography.labelSmall)
                         HorizontalDivider()
                         Row(verticalAlignment = Alignment.CenterVertically) {
                           CompactCheck("Quantity Matching", includeQuantityMatches, { includeQuantityMatches = it }, !scanning, Modifier.weight(1f))
@@ -2938,6 +3415,11 @@ class MainActivity : ComponentActivity() {
                           CompactCheck("Min. Margin (%)", useMinimumMargin, { useMinimumMargin = it }, modifier = Modifier.weight(1f))
                           CompactMoney("Percent", minimumScannerMargin, useMinimumMargin, Modifier.width(100.dp)) { minimumScannerMargin = it }
                         }
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                          CompactCheck("Max main rank", useRankFilter, { useRankFilter = it }, modifier = Modifier.weight(1f))
+                          CompactMoney("Rank", maxRank, useRankFilter, Modifier.width(108.dp)) { maxRank = it }
+                          HelpTip("Main rank", "Filters on the broad Amazon category rank. Missing ranks are excluded when enabled. Ranks across categories are not equivalent and do not prove sales.")
+                        }
                         if (useMinimumProfit && useMinimumMargin) Row(verticalAlignment = Alignment.CenterVertically) {
                           RadioButton(requireBothFilters, { requireBothFilters = true })
                           Text("Both", style = MaterialTheme.typography.bodyMedium)
@@ -2945,6 +3427,37 @@ class MainActivity : ComponentActivity() {
                           RadioButton(!requireBothFilters, { requireBothFilters = false })
                           Text("Either", style = MaterialTheme.typography.bodyMedium)
                         }
+                      }
+                    }
+                  }
+
+                  Card(Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(horizontal = 10.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                      CompactHeader("Opportunity Types", opportunitiesExpanded, { opportunitiesExpanded = !opportunitiesExpanded },
+                        listOf(showCurrentOpportunity, showHistoricalOpportunity, showNoOffer).count { it }.toString() + "/3")
+                      if (opportunitiesExpanded) {
+                        CompactCheck("Currently profitable", showCurrentOpportunity, { showCurrentOpportunity = it })
+                        CompactCheck("Historically profitable", showHistoricalOpportunity, { showHistoricalOpportunity = it })
+                        CompactCheck("No current offer", showNoOffer, { showNoOffer = it })
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                          Text("Historical pricing period", style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f))
+                          HelpTip("Historical opportunities", "Historical calculations use the median of at least two earlier observed days, not today’s price. No-offer candidates without sufficient data are unpriced and excluded by active numerical filters. Successful empty offer responses are distinct from pricing errors.")
+                        }
+                        HistoryTabs(historyPeriod) { historyPeriod = it }
+                        HorizontalDivider()
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                          CompactCheck("Record observed prices", recordHistory, { recordHistory = it },
+                            enabled = !scanning && !amazonPriceLoading && !priceDataBusy, modifier = Modifier.weight(1f))
+                          HelpTip("Local price history", "Optional local storage of the lowest observed price for the ASIN, once per UTC day. No past prices are downloaded. Enable only when permitted by your data provider’s terms and keep data only while needed. Data can be erased here. Lifetime means all retained observations, up to a storage cap of 100,000 total samples.")
+                        }
+                        CompactCheck("Retain beyond one year", retainLifetime, { retainLifetime = it },
+                          enabled = !scanning && !amazonPriceLoading && !priceDataBusy)
+                        Text(if (retainLifetime) "Retention: all available local observations (storage cap applies)."
+                          else "Retention: up to 365 days. Lifetime shows all retained observations.", style = MaterialTheme.typography.labelSmall)
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                          TextButton(onClick = { confirmAction = "prices" }, enabled = !scanning && !amazonPriceLoading && !priceDataBusy) { Text("Clear price history") }
+                        }
+                        if (priceDataMessage.isNotBlank()) Text(priceDataMessage, style = MaterialTheme.typography.bodySmall)
                       }
                     }
                   }
@@ -2958,16 +3471,19 @@ class MainActivity : ComponentActivity() {
                         val mode = automaticMode
                         val limit = scanLimit
                         val quantityMode = includeQuantityMatches
-                        val queries = if (mode) automaticDiscovery(selectedCategories, limit, quantityMode)
+                        val queries = if (mode) automaticDiscovery(context, selectedCategories, limit, quantityMode)
                           else listOf(DiscoveryQuery(productSearch.trim(), "Other"))
                         val feeRate = validFee(scannerFee)
                         val extraCosts = nonnegative(scannerOtherCosts)
+                        val fbaExtra = nonnegative(scannerFbaExtra)
+                        val fbmExtra = nonnegative(scannerFbmExtra)
                         if (queries.isEmpty() || queries.any { it.keyword.isBlank() }) {
                           ScanRuntime.searchMessage = "Select at least one category or enter a keyword."
-                        } else if (feeRate == null || extraCosts == null) {
+                        } else if (feeRate == null || extraCosts == null || fbaExtra == null || fbmExtra == null) {
                           ScanRuntime.searchMessage = "Enter a fee from 0–100% and nonnegative other costs."
                         } else {
-                          if (ScanRuntime.start(context, ScanConfig(queries, limit, quantityMode, feeRate, extraCosts))) {
+                          if (ScanRuntime.start(context, ScanConfig(queries, limit, quantityMode, feeRate, extraCosts,
+                              mode, recordHistory, if (retainLifetime) null else 365, fbaExtra, fbmExtra))) {
                             if (Build.VERSION.SDK_INT >= 33 &&
                               context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED &&
                               !prefs.getBoolean("notificationPermissionAsked", false)) {
@@ -2978,7 +3494,7 @@ class MainActivity : ComponentActivity() {
                         }
                       }
                     },
-                    enabled = if (scanning) !stopRequested else !amazonSearching && !amazonPriceLoading,
+                    enabled = if (scanning) !stopRequested else !amazonSearching && !amazonPriceLoading && !priceDataBusy,
                     colors = ButtonDefaults.buttonColors(containerColor = ScanButtonColor, contentColor = Color.White),
                     modifier = Modifier.fillMaxWidth()
                   ) {
@@ -3021,14 +3537,16 @@ class MainActivity : ComponentActivity() {
                     }
                   }
 
-                  if (scannerResults.isNotEmpty()) {
-                    HorizontalDivider()
+                  HorizontalDivider()
+                  Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                    CompactHeader("Search Results", resultsExpanded, { resultsExpanded = !resultsExpanded },
+                      "${visibleScannerResults.size}", Modifier.weight(1f))
+                    TextButton(onClick = { confirmAction = "results" }, enabled = !scanning && scannerResults.isNotEmpty()) { Text("Clear") }
+                  }
+                  if (resultsExpanded && scannerResults.isNotEmpty()) {
                     Row(verticalAlignment = Alignment.CenterVertically,
-                      horizontalArrangement = Arrangement.SpaceBetween,
-                      modifier = Modifier.fillMaxWidth()) {
-                      Text("SEARCH RESULTS (${visibleScannerResults.size})",
-                        style = MaterialTheme.typography.titleLarge,
-                        modifier = Modifier.weight(1f))
+                      horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
+                      Text("${visibleScannerResults.size}/${scannerResults.size} matches", style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
                       Box {
                         TextButton(onClick = { sortMenuExpanded = true }) { Text("Sort ▼") }
                         DropdownMenu(sortMenuExpanded, { sortMenuExpanded = false }) {
@@ -3069,7 +3587,7 @@ class MainActivity : ComponentActivity() {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                       Text("${visibleScannerResults.size}/${scannerResults.size} matches · showing ${minOf(resultDisplayLimit, visibleScannerResults.size)}",
                         style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
-                      HelpTip("Result sorting", "Sorting and filtering do not rerun the scan. Quantity-adjusted profit sorts by profit per sellable pack. Rank sorts by primary Amazon category rank, with missing ranks last. Ranks in different categories are not directly comparable.")
+                      HelpTip("Result sorting", "Filters and sorting do not rerun the scan. Profit, margin and ROI use each row’s labeled current or historical scenario; unpriced rows are last. Profit sorts per sellable pack. Category ranks are not directly comparable.")
                     }
 
                     visibleScannerResults.take(resultDisplayLimit).forEach { result ->
@@ -3077,6 +3595,8 @@ class MainActivity : ComponentActivity() {
                       key(resultKey) {
                         ScannerResultCard(
                           result = result,
+                          defaultPeriod = historyPeriod,
+                          targetPerPack = if (useMinimumProfit) finiteNumber(minimumScannerProfit) ?: 0.0 else currentTarget ?: 0.0,
                           expanded = expandedResults[resultKey] == true,
                           onExpand = { expandedResults[resultKey] = expandedResults[resultKey] != true },
                           onUse = {
@@ -3092,7 +3612,7 @@ class MainActivity : ComponentActivity() {
                             ebayUrl = result.ebay.url
                             amazonUrl = result.amazon.url
                             selectedAmazonAsin = result.amazon.asin
-                            amazonPriceResult = result.pricing
+                            amazonPriceResult = if (result.basis == EstimateBasis.HISTORICAL) null else result.pricing
                             dealCategory = result.category
                             if (plan != null) {
                               notes = "Quantity-adjusted estimate per Amazon pack: one eBay lot of ${plan.ebayUnits} units " +
@@ -3103,10 +3623,16 @@ class MainActivity : ComponentActivity() {
                                 "Verify retail packaging."
                               amazonPriceMessage = "Hypothetical per-pack selling price and allocated costs copied to calculator."
                             } else {
-                              if (notes.startsWith("Quantity-adjusted estimate")) notes = ""
+                              if (notes.startsWith("Quantity-adjusted estimate") || notes.startsWith("Historical ")) notes = ""
                               amazonPriceMessage = "Scanner offer price copied to calculator."
                             }
-                            saveMessage = if (plan != null) "Quantity-adjusted per-pack estimate copied. Verify the " +
+                            if (result.basis == EstimateBasis.HISTORICAL) {
+                              notes = "Historical ${result.historyPeriod.label} median scenario, not a current offer or completed sale. " +
+                                (if (plan != null) notes else "")
+                              amazonPriceMessage = "Historical scenario copied; live selling price is not assumed."
+                            }
+                            saveMessage = if (result.basis == EstimateBasis.HISTORICAL) "Historical scenario copied. Price recovery and sales are not guaranteed."
+                              else if (plan != null) "Quantity-adjusted per-pack estimate copied. Verify the " +
                               "unit, count, packaging and applicable costs before relying on it."
                               else "Selected ${result.matchConfidence.label.lowercase(Locale.US)} priority result. Verify the exact product before relying on the estimate."
                           }
@@ -3121,6 +3647,35 @@ class MainActivity : ComponentActivity() {
                     }
                     if (visibleScannerResults.isEmpty()) {
                       Text("Matches were found, but none meet all active filters.")
+                    }
+                  }
+
+                  if (resultsExpanded && scannerResults.isEmpty()) {
+                    Text(if (scanning) "Waiting for matches…" else "No results to display.", style = MaterialTheme.typography.bodySmall)
+                  }
+                  HorizontalDivider()
+                  Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                    CompactHeader("Search History", historyExpanded, { historyExpanded = !historyExpanded },
+                      "${scanHistory.size}/20", Modifier.weight(1f))
+                    TextButton(onClick = { confirmAction = "history" }, enabled = !scanning && scanHistory.isNotEmpty()) { Text("Clear") }
+                  }
+                  if (historyExpanded) {
+                    if (scanHistory.isEmpty()) Text("No completed search history yet.", style = MaterialTheme.typography.bodySmall)
+                    scanHistory.forEach { entry ->
+                      key(entry.timestamp) {
+                        Card(Modifier.fillMaxWidth()) {
+                          Column(Modifier.padding(horizontal = 10.dp, vertical = 4.dp)) {
+                            CompactHeader(entry.label, historyEntryExpanded[entry.timestamp] == true,
+                              { historyEntryExpanded[entry.timestamp] = historyEntryExpanded[entry.timestamp] != true })
+                            Text("${dateLabel(entry.timestamp)} · ${DateTimeFormatter.ofPattern("h:mm a", Locale.US).withZone(ZoneId.systemDefault()).format(Instant.ofEpochMilli(entry.timestamp))} · ${entry.checked} checked · ${entry.matches} matches",
+                              style = MaterialTheme.typography.labelSmall)
+                            if (historyEntryExpanded[entry.timestamp] == true) Text(entry.summary, style = MaterialTheme.typography.bodySmall)
+                          }
+                        }
+                      }
+                    }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                      TextButton(onClick = { confirmAction = "discovery" }, enabled = !scanning) { Text("Reset discovery memory") }
                     }
                   }
 
@@ -3227,9 +3782,24 @@ class MainActivity : ComponentActivity() {
                             if (selectedAmazonAsin == requestedAsin) {
                               amazonPriceResult = result
                               val lowest = result.lowestOffer
-                                ?: throw IllegalStateException("No lowest offer returned.")
-                              amazonPrice = "%.2f".format(Locale.US, lowest.totalPrice)
-                              amazonPriceMessage = "Amazon pricing loaded. Select an offer below."
+                              if (lowest == null) {
+                                amazonPrice = ""
+                                amazonPriceMessage = "No current valid New offer returned."
+                              } else {
+                                amazonPrice = "%.2f".format(Locale.US, lowest.totalPrice)
+                                amazonPriceMessage = "Amazon pricing loaded. Select an offer below."
+                                if (recordHistory) {
+                                  val warning = withContext(Dispatchers.IO) {
+                                    runCatching {
+                                      PriceObservationStore(context).use { db ->
+                                        db.record(requestedAsin.uppercase(Locale.US), lowest.totalPrice, System.currentTimeMillis(),
+                                          if (retainLifetime) null else 365)
+                                      }
+                                    }.exceptionOrNull()
+                                  }
+                                  if (warning != null) amazonPriceMessage += " Local history could not be recorded."
+                                }
+                              }
                             }
                           } catch (e: CancellationException) {
                             throw e
@@ -3242,7 +3812,7 @@ class MainActivity : ComponentActivity() {
                           }
                         }
                       },
-                      enabled = !amazonPriceLoading && !scanning && !amazonSearching,
+                      enabled = !amazonPriceLoading && !scanning && !amazonSearching && !priceDataBusy,
                       modifier = Modifier.fillMaxWidth()
                     ) {
                       Text(if (amazonPriceLoading) "Getting Amazon Prices..." else "Get Amazon Prices")
@@ -3487,6 +4057,48 @@ class MainActivity : ComponentActivity() {
             } // Weighted content box
           } // Fixed header + content
         } // Content color provider
+
+        if (confirmAction.isNotBlank()) {
+          val action = confirmAction
+          val title = when (action) {
+            "results" -> "Clear search results?"
+            "history" -> "Clear search history?"
+            "discovery" -> "Reset discovery memory?"
+            else -> "Clear observed price history?"
+          }
+          val message = when (action) {
+            "results" -> "Current results will be removed. Saved deals, search history and discovery memory will be kept."
+            "history" -> "The previous scan summaries will be removed. Results, saved deals and discovery memory will be kept."
+            "discovery" -> "Keyword rotation, exploration pages and recent listing memory will reset. Existing results, price history and saved deals will be kept."
+            else -> "All locally recorded price observations will be erased. Saved deals and search history will be kept. Historical opportunities will be removed from current results."
+          }
+          AlertDialog(onDismissRequest = { confirmAction = "" }, title = { Text(title) },
+            text = { Text(message) }, confirmButton = {
+              TextButton(onClick = {
+                confirmAction = ""
+                if (!ScanRuntime.scanning) when (action) {
+                  "results" -> { ScanRuntime.clearResults(); expandedResults.clear(); resultDisplayLimit = RESULT_DISPLAY_STEP }
+                  "history" -> { ScanRuntime.clearHistory(context); historyEntryExpanded.clear() }
+                  "discovery" -> { discoveryPrefs(context).edit().clear().apply() }
+                  "prices" -> {
+                    if (!amazonPriceLoading && !priceDataBusy) {
+                      priceDataBusy = true
+                      scope.launch {
+                        try {
+                          withContext(Dispatchers.IO) { PriceObservationStore(context).use { db -> db.clear() } }
+                          ScanRuntime.scannerResults = ScanRuntime.scannerResults.map { it.copy(historicalPrices = emptyList()) }
+                          priceDataMessage = "Observed price history cleared."
+                        } catch (e: Exception) {
+                          priceDataMessage = "Could not clear price history: ${e.javaClass.simpleName}"
+                        } finally { priceDataBusy = false }
+                      }
+                    }
+                  }
+                  else -> Unit
+                }
+              }) { Text("Confirm") }
+            }, dismissButton = { TextButton(onClick = { confirmAction = "" }) { Text("Cancel") } })
+        }
 
         // -----------------------------------------------------
         // EDIT DEAL DIALOG
