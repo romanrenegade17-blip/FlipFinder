@@ -102,6 +102,11 @@ import java.util.Locale
 private const val WORKER_URL =
   "https://flipfinder-api.timsgleasman.workers.dev/"
 private const val AMAZON_FEE_PERCENT = 15.0
+// Additional conservative title screening alongside marketplace adult-only flags.
+private val excludedResearchProduct = Regex(
+  """\b(?:firearm|firearms|ammunition|handgun|rifle|shotgun|gun|knife|knives|weapon|weapons|taser|pepper spray|vape|vaping|nicotine|tobacco|cigarette|cigar|alcohol|whiskey|whisky|vodka|beer|wine|cannabis|marijuana|thc|cbd|pornography|adult toy|sex toy|gambling|lottery|prescription|steroid|supplement|fireworks|explosive)\b""",
+  RegexOption.IGNORE_CASE)
+private fun excludedResearchTitle(value: String): Boolean = excludedResearchProduct.containsMatchIn(value)
 private val scanSizes = listOf(10, 20, 30, 50, 100, 200, 300, 500)
 private const val EBAY_PAGE_MAX = 50
 private const val SCAN_WAVE_SIZE = 50
@@ -363,6 +368,50 @@ data class AmazonPriceResult(
   val observedAt: Long = System.currentTimeMillis()
 )
 
+// Public US referral schedule, checked December 19, 2026.
+// Ranking categories are NOT authoritative fee categories; infer only from clear names.
+private data class ReferralEstimate(val dollars: Double, val description: String, val inferred: Boolean)
+private fun referralEstimate(categoryNames: List<String>, price: Double, fallback: Double, automatic: Boolean): ReferralEstimate {
+  fun rounded(amount: Double) = Math.round(amount * 100.0) / 100.0
+  fun rate(percent: Double, minimum: Double = 0.30, closing: Double = 0.0) =
+    rounded(maxOf(price * percent / 100.0, minimum) + closing)
+  fun tier(first: Double, threshold: Double, next: Double) =
+    rounded(maxOf(0.30, minOf(price, threshold) * first / 100.0 + maxOf(0.0, price - threshold) * next / 100.0))
+  if (!automatic) return ReferralEstimate(rounded(price * fallback / 100.0), "Manual percentage", false)
+  val categories = categoryNames.map { it.lowercase(Locale.US).replace(Regex("[^a-z0-9]+"), " ").trim() }.toSet()
+  fun has(vararg names: String) = names.any { it in categories }
+  fun estimate(name: String, dollars: Double) = ReferralEstimate(dollars, "$name (inferred)", true)
+  return when {
+    has("amazon device accessories") -> estimate("Device accessories · 45%", rate(45.0))
+    has("electronics accessories", "computer accessories", "cell phone accessories",
+      "camera accessories") -> estimate("Electronics accessories · tiered", tier(15.0, 100.0, 8.0))
+    has("base equipment power tools", "power tools") -> estimate("Power tools · 12%", rate(12.0))
+    has("video game consoles", "game consoles") -> estimate("Consoles · 8%", rate(8.0, 0.0))
+    has("computers", "consumer electronics", "full size appliances", "appliances full size") ->
+      estimate("Computers / electronics · 8%", rate(8.0))
+    has("automotive", "automotive and powersports", "industrial scientific", "industrial and scientific",
+      "business industrial and scientific supplies") -> estimate("Automotive / industrial · 12%", rate(12.0))
+    has("clothing", "clothing and accessories", "apparel") ->
+      estimate("Clothing · price based", rate(if (price <= 15.0) 5.0 else if (price <= 20.0) 10.0 else 17.0))
+    has("footwear", "shoes") -> estimate("Footwear · 15%", rate(15.0))
+    has("beauty", "beauty personal care", "beauty health and personal care",
+      "health and personal care", "health and beauty") ->
+      estimate("Beauty / personal care · price based", rate(if (price <= 10.0) 8.0 else 15.0))
+    has("baby products") -> estimate("Baby products · price based", rate(if (price <= 10.0) 8.0 else 15.0))
+    has("books", "dvd", "movies tv", "music", "software") ->
+      estimate("Media · 15% + closing fee", rate(15.0, 0.0, 1.80))
+    has("video games", "video games and gaming accessories") -> estimate("Video games · 15%", rate(15.0, 0.0))
+    has("furniture") -> estimate("Furniture · tiered", tier(15.0, 200.0, 10.0))
+    has("jewelry") -> estimate("Jewelry · tiered", tier(20.0, 250.0, 5.0))
+    has("watches") -> estimate("Watches · tiered", tier(16.0, 1500.0, 3.0))
+    has("toys games", "toys and games", "home kitchen", "home and kitchen",
+      "sports outdoors", "sports and outdoors", "tools home improvement", "tools and home improvement",
+      "office products", "musical instruments", "lawn garden", "patio lawn garden", "arts crafts sewing") ->
+      estimate("Standard category · 15%", rate(15.0))
+    else -> ReferralEstimate(rate(fallback), "Uncertain fee category · fallback", false)
+  }
+}
+
 data class ScannerDeal(
   val ebay: EbayListing,
   val amazon: AmazonProduct,
@@ -384,7 +433,12 @@ data class ScannerDeal(
   val historyPeriod: HistoryPeriod = HistoryPeriod.D90,
   val baseExtraPerSale: Double = 0.0,
   val fbaExtraPerSale: Double = 0.0,
-  val fbmExtraPerSale: Double = 0.0
+  val fbmExtraPerSale: Double = 0.0,
+  val autoReferralFees: Boolean = false,
+  val referralRateInput: Double = feePercent,
+  val referralDescription: String = "Manual percentage",
+  val inferredReferral: Boolean = false,
+  val fulfillmentAssumption: String = "Unknown"
 ) {
   // The whole listing is purchased once. Only the cost of the units in
   // complete sellable packs is allocated to their estimated profit.
@@ -406,14 +460,44 @@ data class ScannerDeal(
   fun atPrice(price: Double, newBasis: EstimateBasis, fulfillment: String = "Unknown",
     period: HistoryPeriod = historyPeriod): ScannerDeal {
     val revenue = price * sales
-    val fee = revenue * feePercent / 100.0
+    val categories = (amazon.subcategoryRanks + amazon.mainCategoryRanks).map { it.category }
+    val referral = referralEstimate(categories, price, referralRateInput, autoReferralFees)
+    // Minimum and closing fees apply to each sellable Amazon pack, not the whole lot.
+    val fee = referral.dollars * sales
     val extra = estimatedExtra(fulfillment) * sales
     val net = revenue - allocatedBuyingTotal - fee - extra
     val investment = allocatedBuyingTotal + fee + extra
     return copy(sellingPrice = revenue, estimatedFee = fee, otherCosts = extra,
+      feePercent = if (revenue > 0) fee / revenue * 100.0 else 0.0,
+      referralDescription = referral.description, inferredReferral = referral.inferred,
+      fulfillmentAssumption = fulfillment,
       profit = net, margin = if (revenue > 0) net / revenue * 100 else 0.0,
       roi = if (investment > 0) net / investment * 100 else 0.0,
       basis = newBasis, historyPeriod = period)
+  }
+
+  val fulfillmentCostMissing: Boolean get() = when (fulfillmentAssumption) {
+    "FBA" -> fbaExtraPerSale <= 0.0
+    "FBM" -> fbmExtraPerSale <= 0.0
+    else -> fbaExtraPerSale <= 0.0 || fbmExtraPerSale <= 0.0
+  }
+
+  // A research review score, not a sale likelihood or a comparison of ranks
+  // across categories. Missing costs and weak matching reduce the score.
+  val reviewScore: Int get() {
+    if (!hasEstimate || profitPerSale <= 0.0) return 0
+    val identity = when (matchConfidence) {
+      MatchConfidence.HIGH -> 30.0
+      MatchConfidence.MEDIUM -> 20.0
+      MatchConfidence.LOW -> 8.0
+    }
+    val net = (profitPerSale / 40.0).coerceIn(0.0, 1.0) * 25.0
+    val m = (margin / 30.0).coerceIn(0.0, 1.0) * 20.0
+    val r = (roi / 60.0).coerceIn(0.0, 1.0) * 15.0
+    val estimates = (if (basis == EstimateBasis.CURRENT) 4.0 else 0.0) +
+      (if (!fulfillmentCostMissing) 4.0 else 0.0) +
+      (if (!autoReferralFees || inferredReferral) 2.0 else 0.0)
+    return (identity + net + m + r + estimates).toInt().coerceIn(0, 100)
   }
 
   fun maximumItemPrice(targetPerPack: Double): Double =
@@ -595,7 +679,7 @@ private data class BatchPriceResult(
 )
 
 enum class ScannerSort {
-  PROFIT, RANK, NAME, BUYING_PRICE, MARGIN, ROI, MATCH_PRIORITY
+  PROFIT, RANK, NAME, BUYING_PRICE, MARGIN, ROI, MATCH_PRIORITY, REVIEW_SCORE
 }
 
 data class Deal(
@@ -986,7 +1070,7 @@ private suspend fun searchEbayPage(query: DiscoveryQuery, limit: Int, offset: In
         alternativeListing = alternativeListing(title,
           item.optString("brand", "").takeIf { knownValue(it).isNotBlank() }
             ?: ebayAspect(item, "Brand")),
-        restricted = item.optBoolean("adultOnly", false),
+        restricted = item.optBoolean("adultOnly", false) || excludedResearchTitle(title),
         quantityEvidence = ebayQuantityEvidence(item, title),
         ambiguousLot = mixedLot.containsMatchIn(title)
       )
@@ -1078,7 +1162,7 @@ private suspend fun fetchEbayDetails(listing: EbayListing): EbayListing {
     alternativeListing = listing.alternativeListing || alternativeListing(title, brand) ||
       alternativeListing(root.optString("shortDescription", ""), brand),
     detailed = true,
-    restricted = listing.restricted || root.optBoolean("adultOnly", false),
+    restricted = listing.restricted || root.optBoolean("adultOnly", false) || excludedResearchTitle(title),
     quantityEvidence = mergeQuantityEvidence(listing.quantityEvidence, ebayQuantityEvidence(root, title)),
     ambiguousLot = listing.ambiguousLot || mixedLot.containsMatchIn(title) ||
       mixedLot.containsMatchIn(root.optString("shortDescription", ""))
@@ -1164,6 +1248,7 @@ private suspend fun searchAmazonPath(
     val title = summary?.optString("itemName", "")?.takeIf { it.isNotBlank() }
       ?: attributeValues(item, "item_name").firstOrNull()
       ?: item.optString("title", "Amazon product")
+    if (excludedResearchTitle(title)) continue
     val brand = summary?.optString("brand", "")?.takeIf { knownValue(it).isNotBlank() }
       ?: attributeValues(item, "brand").firstOrNull() ?: item.optString("brand", "")
     val models = (listOf(summary?.optString("modelNumber", "").orEmpty(),
@@ -1700,6 +1785,56 @@ private fun balancedCandidates(
     }
   }
   return results
+}
+
+// Rank locally available summaries by evidence quality, then keep the
+// existing round-robin category diversity. No extra network requests.
+private fun listingEvidence(listing: EbayListing, preferQuantity: Boolean): Int {
+  if (listing.restricted || listing.choiceListing || listing.alternativeListing ||
+      listing.ambiguousLot || !isFactoryNew(listing) || listing.currency != "USD") return -100
+  var score = 0
+  if (listing.identifiers.size == 1) score += 7
+  if (knownValue(listing.brand).isNotBlank()) score += 2
+  if (modelValue(listing.model).isNotBlank()) score += 3
+  if (listing.shipping != null) score += 3
+  if (preferQuantity && !listing.quantityEvidence.conflict && (listing.quantityEvidence.count ?: 0) > 1) score += 4
+  return score
+}
+
+// Match yield from previous completed waves only. Small samples use a
+// neutral prior; local quality learning never predicts actual resale demand.
+private fun categoryMatchYield(context: Context, category: String): Double {
+  val prefs = discoveryPrefs(context)
+  val n = prefs.getFloat("yieldN:$category", 0f).toDouble()
+  val hits = prefs.getFloat("yieldHits:$category", 0f).toDouble().coerceIn(0.0, n.coerceAtLeast(0.0))
+  return if (n < 8.0) 0.25 else (hits + 2.0) / (n + 8.0)
+}
+
+private fun updateMatchYield(context: Context, checked: List<ScanCandidate>, results: List<ScannerDeal>) {
+  val prefs = discoveryPrefs(context)
+  val editor = prefs.edit()
+  val pricedMatches = results.filter {
+    it.matchConfidence != MatchConfidence.LOW && it.basis == EstimateBasis.CURRENT
+  }.map { listingKey(it.ebay) }.toSet()
+  for ((category, rows) in checked.groupBy { it.category }) {
+    val unique = rows.distinctBy { listingKey(it.listing) }
+    val count = unique.size
+    val hits = unique.count { listingKey(it.listing) in pricedMatches }
+    val n = prefs.getFloat("yieldN:$category", 0f)
+    val priorHits = prefs.getFloat("yieldHits:$category", 0f)
+    editor.putFloat("yieldN:$category", n * 0.90f + count)
+    editor.putFloat("yieldHits:$category", priorHits * 0.90f + hits)
+  }
+  editor.apply()
+}
+
+private fun researchCandidates(context: Context, groups: List<List<ScanCandidate>>, limit: Int,
+  preferQuantity: Boolean, adaptive: Boolean): List<ScanCandidate> {
+  val ordered = groups.map { rows -> rows.sortedByDescending { listingEvidence(it.listing, preferQuantity) } }
+  val byYield = if (adaptive) ordered.sortedByDescending {
+    it.firstOrNull()?.category?.let { category -> categoryMatchYield(context, category) } ?: 0.0
+  } else ordered
+  return balancedCandidates(byYield, limit)
 }
 
 suspend fun fetchAmazonPrice(
@@ -2900,6 +3035,11 @@ fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Un
           money(result.profit), true, profitColor)
         Text("Margin ${percent(result.margin)}  ·  ROI ${percent(result.roi)}",
           style = MaterialTheme.typography.bodyMedium, maxLines = 1)
+        val warnings = listOfNotNull(
+          if (result.fulfillmentCostMissing) "Fulfillment cost not included" else null,
+          if (result.autoReferralFees && !result.inferredReferral) "Fallback referral rate" else null)
+        if (warnings.isNotEmpty()) Text(warnings.joinToString(" · "),
+          style = MaterialTheme.typography.labelSmall, color = Color(0xFFFBBF24))
         if (result.basis == EstimateBasis.HISTORICAL) {
           MetricLine("Historical median / pack", money(result.sellingPrice / result.sales))
           val current = result.pricing.lowestOffer
@@ -2994,8 +3134,10 @@ fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Un
       if (breakdownExpanded && result.hasEstimate) {
         MetricLine(if (result.basis == EstimateBasis.HISTORICAL) "Scenario total revenue" else "Total revenue", money(result.sellingPrice))
         MetricLine("eBay cost with shipping", money(result.buyingTotal))
-        MetricLine("Amazon fees (${percent(result.feePercent)})", money(result.estimatedFee))
+        MetricLine("Referral fees (${percent(result.feePercent)} effective)", money(result.estimatedFee))
+        Text(result.referralDescription, style = MaterialTheme.typography.labelSmall)
         MetricLine("Other estimated costs", money(result.otherCosts))
+        MetricLine("Review score (0–100)", result.reviewScore.toString())
         if (plan != null) {
           MetricLine("Buying cost per unit", money(result.buyingTotal / plan.ebayUnits))
           MetricLine("Allocated cost per pack", money(result.allocatedBuyingTotal / plan.sellablePacks))
@@ -3014,7 +3156,7 @@ fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Un
         val lower = result.atPrice((result.sellingPrice / result.sales) * 0.9, result.basis,
           if (result.basis == EstimateBasis.CURRENT) result.pricing.lowestOffer?.fulfillment.orEmpty() else "Unknown")
         MetricLine("Profit if price drops 10% / pack", money(lower.profitPerSale))
-        Text("Scenarios use entered fees and costs; they are not fee quotes or sale forecasts.", style = MaterialTheme.typography.bodySmall)
+        Text("The referral category is inferred or manually estimated; verify the category and costs. Review score blends match confidence, profit, margin, ROI and cost completeness. It does not measure sales likelihood.", style = MaterialTheme.typography.bodySmall)
       }
       if (result.hasEstimate && (expanded || breakdownExpanded)) Button(onClick = onUse, modifier = Modifier.fillMaxWidth()) {
         Text(if (result.basis == EstimateBasis.HISTORICAL) "Use Historical Estimate" else if (plan != null) "Use Per-Pack Estimate in Calculator" else "Use in Calculator")
@@ -3038,7 +3180,8 @@ private data class ResultCriteria(
   val showNoOffer: Boolean,
   val historyPeriod: HistoryPeriod,
   val useRankFilter: Boolean,
-  val maxRank: String
+  val maxRank: String,
+  val quantityOnly: Boolean = false
 )
 private fun readResultCriteria(context: Context): ResultCriteria {
   val p = context.getSharedPreferences("FlipFinderSettings", Context.MODE_PRIVATE)
@@ -3059,7 +3202,8 @@ private fun readResultCriteria(context: Context): ResultCriteria {
     p.getBoolean("showNoOffer", true),
     HistoryPeriod.values().firstOrNull { it.name == p.getString("historyPeriod", "D90") } ?: HistoryPeriod.D90,
     p.getBoolean("useRankFilter", false),
-    p.getString("maxRank", "100000") ?: "100000"
+    p.getString("maxRank", "100000") ?: "100000",
+    p.getBoolean("quantityOnly", false)
   )
 }
 private fun selectResults(scannerResults: List<ScannerDeal>, criteria: ResultCriteria): List<ScannerDeal> = with(criteria) {
@@ -3075,6 +3219,7 @@ private fun selectResults(scannerResults: List<ScannerDeal>, criteria: ResultCri
     }
   }
   scannerResults.mapNotNull { raw ->
+    if (quantityOnly && raw.quantityPlan == null) return@mapNotNull null
     val pricePass = !useBuyingPriceRange || (raw.ebay.price >= ebayPriceRange.start && raw.ebay.price <= ebayPriceRange.endInclusive)
     val confidencePass = when (matchPriorityFilter) {
       "High only" -> raw.matchConfidence == MatchConfidence.HIGH
@@ -3198,7 +3343,8 @@ private data class ScanConfig(
   val queries: List<DiscoveryQuery>, val limit: Int, val quantityMode: Boolean,
   val feeRate: Double, val extraCosts: Double,
   val automatic: Boolean, val recordHistory: Boolean, val retainHistoryDays: Int?,
-  val fbaExtra: Double, val fbmExtra: Double
+  val fbaExtra: Double, val fbmExtra: Double,
+  val autoReferralFees: Boolean = true, val adaptiveDiscovery: Boolean = true
 )
 
 // One scan per process. UI can be recreated without restarting the scan.
@@ -3409,7 +3555,9 @@ private object ScanRuntime {
           }
         }
       }
-      val candidates = balancedCandidates(groups, limit)
+      val candidates = if (config.automatic)
+        researchCandidates(context, groups, limit, quantityMode, config.adaptiveDiscovery)
+      else balancedCandidates(groups, limit)
       candidateCount = candidates.size
       val pageBudgetReached = searchPages >= pageBudget && candidates.size < limit && active.any { it }
 
@@ -3561,7 +3709,7 @@ private object ScanRuntime {
             val deal = ScannerDeal(listing, row.match.product, pricing, listing.price + shippingCost,
               0.0, 0.0, 0.0, 0.0, feeRate, 0.0, 0.0, row.candidate.category, row.match.reason,
               row.match.confidence, plan, prior, EstimateBasis.UNPRICED, HistoryPeriod.D90,
-              extraCosts, config.fbaExtra, config.fbmExtra)
+              extraCosts, config.fbaExtra, config.fbmExtra, config.autoReferralFees, feeRate)
             if (offer == null) deal
             else deal.atPrice(offer.totalPrice, EstimateBasis.CURRENT, offer.fulfillment)
           }
@@ -3626,7 +3774,11 @@ private object ScanRuntime {
         if (haltReason.isNotBlank() || stopRequested) break
         if (config.automatic) {
           val finishedAt = System.currentTimeMillis()
-          (waveChecked - waveRetry).forEach { recentListings[it] = finishedAt }
+          val completedKeys = waveChecked - waveRetry
+          completedKeys.forEach { recentListings[it] = finishedAt }
+          if (config.adaptiveDiscovery) {
+            runCatching { updateMatchYield(context, wave.filter { listingKey(it.listing) in completedKeys }, scannerResults) }
+          }
           // Checkpoint after each complete wave, not only on normal completion.
           runCatching { saveDiscoveryMemory(context, discoveredPages, recentListings) }
         }
@@ -4100,6 +4252,8 @@ class MainActivity : ComponentActivity() {
         val pricingStage = ScanRuntime.pricingStage
         var matchPriorityFilter by remember { mutableStateOf(setting("matchPriorityFilter", "Medium and High")) }
         var scannerFee by remember { mutableStateOf(setting("scannerFee", AMAZON_FEE_PERCENT.toString())) }
+        var autoReferralFees by remember { mutableStateOf(prefs.getBoolean("autoReferralFees", scannerFee.toDoubleOrNull() == AMAZON_FEE_PERCENT)) }
+        var adaptiveDiscovery by remember { mutableStateOf(prefs.getBoolean("adaptiveDiscovery", true)) }
         var scannerOtherCosts by remember { mutableStateOf(setting("scannerOtherCosts", "0")) }
         var scannerFbaExtra by remember { mutableStateOf(setting("scannerFbaExtra", "0")) }
         var scannerFbmExtra by remember { mutableStateOf(setting("scannerFbmExtra", "0")) }
@@ -4150,6 +4304,7 @@ class MainActivity : ComponentActivity() {
         var requireBothFilters by remember { mutableStateOf(prefs.getBoolean("requireBothFilters", true)) }
 
         var includeQuantityMatches by remember { mutableStateOf(prefs.getBoolean("includeQuantityMatches", true)) }
+        var quantityOnly by remember { mutableStateOf(prefs.getBoolean("quantityOnly", false) && includeQuantityMatches) }
         var scannerSort by remember {
           mutableStateOf(ScannerSort.values().firstOrNull { it.name == setting("scannerSort", "PROFIT") }
             ?: ScannerSort.PROFIT)
@@ -4272,7 +4427,7 @@ class MainActivity : ComponentActivity() {
         // Live scans and result cards are not restored as settings.
         val settingsSnapshot: List<Any> = listOf(
           automaticMode, productSearch, selectedCategories, scanLimit, matchPriorityFilter,
-          scannerFee, scannerOtherCosts, useBuyingPriceRange, ebayPriceRange.start,
+          scannerFee, scannerOtherCosts, autoReferralFees, adaptiveDiscovery, quantityOnly, useBuyingPriceRange, ebayPriceRange.start,
           ebayPriceRange.endInclusive, useMinimumProfit, minimumScannerProfit,
           useMinimumMargin, minimumScannerMargin, requireBothFilters, includeQuantityMatches,
           scannerSort, scannerSortDescending, filterMinimumProfit, filterMinimumROI,
@@ -4290,6 +4445,9 @@ class MainActivity : ComponentActivity() {
               .putInt("scanLimit", scanLimit)
               .putString("matchPriorityFilter", matchPriorityFilter)
               .putString("scannerFee", scannerFee)
+              .putBoolean("autoReferralFees", autoReferralFees)
+              .putBoolean("adaptiveDiscovery", adaptiveDiscovery)
+              .putBoolean("quantityOnly", quantityOnly)
               .putString("scannerOtherCosts", scannerOtherCosts)
               .putBoolean("useBuyingPriceRange", useBuyingPriceRange)
               .putFloat("buyingPriceLow", ebayPriceRange.start)
@@ -4397,9 +4555,9 @@ class MainActivity : ComponentActivity() {
 
         val visibleScannerResults = remember(scannerResults, useBuyingPriceRange, ebayPriceRange,
           useMinimumProfit, minimumScannerProfit, useMinimumMargin, minimumScannerMargin,
-          requireBothFilters, matchPriorityFilter, includeQuantityMatches, scannerSort, scannerSortDescending,
+          requireBothFilters, matchPriorityFilter, includeQuantityMatches, quantityOnly, scannerSort, scannerSortDescending,
           showCurrentOpportunity, showHistoricalOpportunity, showNoOffer, historyPeriod, useRankFilter, maxRank) {
-          val results = selectResults(scannerResults, ResultCriteria(useBuyingPriceRange, ebayPriceRange, useMinimumProfit, minimumScannerProfit, useMinimumMargin, minimumScannerMargin, requireBothFilters, matchPriorityFilter, includeQuantityMatches, showCurrentOpportunity, showHistoricalOpportunity, showNoOffer, historyPeriod, useRankFilter, maxRank))
+          val results = selectResults(scannerResults, ResultCriteria(useBuyingPriceRange, ebayPriceRange, useMinimumProfit, minimumScannerProfit, useMinimumMargin, minimumScannerMargin, requireBothFilters, matchPriorityFilter, includeQuantityMatches, showCurrentOpportunity, showHistoricalOpportunity, showNoOffer, historyPeriod, useRankFilter, maxRank, quantityOnly))
           fun orderedNumeric(selector: (ScannerDeal) -> Double): List<ScannerDeal> {
             val priced = results.filter { it.hasEstimate }
             return (if (scannerSortDescending) priced.sortedByDescending(selector) else priced.sortedBy(selector)) +
@@ -4407,6 +4565,7 @@ class MainActivity : ComponentActivity() {
           }
           when (scannerSort) {
             ScannerSort.PROFIT -> orderedNumeric { it.profitPerSale }
+            ScannerSort.REVIEW_SCORE -> orderedNumeric { it.reviewScore.toDouble() }
             ScannerSort.RANK -> {
               val ranked = results.filter { it.amazon.rank != null }
               val ordered = if (scannerSortDescending) ranked.sortedByDescending { it.amazon.rank }
@@ -4513,7 +4672,7 @@ class MainActivity : ComponentActivity() {
                       CompactHeader("Scan Filters", filtersExpanded, { filtersExpanded = !filtersExpanded })
                       if (!filtersExpanded) {
                         Text(listOfNotNull(if (useBuyingPriceRange) "${money(ebayPriceRange.start.toDouble())}–${money(ebayPriceRange.endInclusive.toDouble())}" else "Any price",
-                          if (includeQuantityMatches) "Quantity on" else "Quantity off",
+                          if (quantityOnly) "Quantity only" else if (includeQuantityMatches) "Quantity on" else "Quantity off",
                           if (useMinimumProfit) "Profit ≥ ${money(finiteNumber(minimumScannerProfit) ?: 0.0)}" else null,
                           if (useMinimumMargin) "Margin ≥ ${percent(finiteNumber(minimumScannerMargin) ?: 0.0)}" else null).joinToString(" · "),
                           style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(bottom = 4.dp))
@@ -4530,21 +4689,30 @@ class MainActivity : ComponentActivity() {
                         HorizontalDivider()
                         Row(verticalAlignment = Alignment.CenterVertically) {
                           Text("Estimated Costs", style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
-                          HelpTip("Estimated Costs", "The default 15% is an estimate, not a fee quote. Enter additional expenses per Amazon sale. Only clearly New eBay items with known shipping and USD offers are checked.")
+                          HelpTip("Estimated Costs", "Automatic referral estimates use the public US category schedule, inferred from catalog category names. The fee category may differ. Tier thresholds, per-sale minimums and media closing fees are modeled where recognized. Unknown categories use the fallback rate. Fulfillment and other costs are manual estimates per Amazon pack.")
                         }
+                        CompactCheck("Automatic referral fees", autoReferralFees, { autoReferralFees = it }, !scanning)
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                          CompactMoney("Amazon fee (%)", scannerFee, !scanning, Modifier.weight(1f)) { scannerFee = it }
+                          CompactMoney(if (autoReferralFees) "Fallback fee (%)" else "Manual fee (%)", scannerFee, !scanning, Modifier.weight(1f)) { scannerFee = it }
                           CompactMoney("Other costs (\$)", scannerOtherCosts, !scanning, Modifier.weight(1f)) { scannerOtherCosts = it }
                         }
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                           CompactMoney("Extra FBA / sale", scannerFbaExtra, !scanning, Modifier.weight(1f)) { scannerFbaExtra = it }
                           CompactMoney("Extra FBM / sale", scannerFbmExtra, !scanning, Modifier.weight(1f)) { scannerFbmExtra = it }
                         }
-                        Text("General costs plus the fulfillment-specific amount; enter costs in USD.", style = MaterialTheme.typography.labelSmall)
+                        Text("Enter fulfillment and other costs in USD per Amazon pack. Zero means that cost is not included.", style = MaterialTheme.typography.labelSmall)
                         HorizontalDivider()
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                          CompactCheck("Quantity Matching", includeQuantityMatches, { includeQuantityMatches = it }, !scanning, Modifier.weight(1f))
+                          CompactCheck("Quantity Matching", includeQuantityMatches, {
+                            includeQuantityMatches = it
+                            if (!it) quantityOnly = false
+                          }, !scanning, Modifier.weight(1f))
                           HelpTip("Quantity Matching", "Compare bulk eBay lots against smaller Amazon packs. Explicit counts and compatible product identities are required. Up to five alternatives per listing are checked. Mixed or uncertain lots are excluded. Verify retail packaging.")
+                        }
+                        if (includeQuantityMatches) CompactCheck("Quantity-adjusted results only", quantityOnly, { quantityOnly = it })
+                        if (automaticMode) Row(verticalAlignment = Alignment.CenterVertically) {
+                          CompactCheck("Learn from prior scans", adaptiveDiscovery, { adaptiveDiscovery = it }, !scanning, Modifier.weight(1f))
+                          HelpTip("Adaptive discovery", "Automatic scanning prioritizes summaries with stronger identity evidence. Learning additionally prioritizes categories with better past priced-match yield. Category rotation remains. Learning uses completed automatic scan groups and does not estimate sales demand.")
                         }
                         HorizontalDivider()
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -4611,11 +4779,13 @@ class MainActivity : ComponentActivity() {
                         val fbmExtra = nonnegative(scannerFbmExtra)
                         if (queries.isEmpty() || queries.any { it.keyword.isBlank() }) {
                           ScanRuntime.searchMessage = "Select at least one category or enter a keyword."
+                        } else if (queries.any { excludedResearchTitle(it.keyword) }) {
+                          ScanRuntime.searchMessage = "Only ordinary, non-restricted product research is supported."
                         } else if (feeRate == null || extraCosts == null || fbaExtra == null || fbmExtra == null) {
                           ScanRuntime.searchMessage = "Enter a fee from 0–100% and nonnegative other costs."
                         } else {
                           if (ScanRuntime.start(context, ScanConfig(queries, limit, quantityMode, feeRate, extraCosts,
-                              mode, recordHistory, if (retainLifetime) null else 365, fbaExtra, fbmExtra))) {
+                              mode, recordHistory, if (retainLifetime) null else 365, fbaExtra, fbmExtra, autoReferralFees, adaptiveDiscovery))) {
                             if (Build.VERSION.SDK_INT >= 33 &&
                               context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED &&
                               !prefs.getBoolean("notificationPermissionAsked", false)) {
@@ -4670,6 +4840,7 @@ class MainActivity : ComponentActivity() {
                             DropdownMenuItem(text = {
                               Text(when (option) {
                                 ScannerSort.PROFIT -> "Profit"
+                                ScannerSort.REVIEW_SCORE -> "Review Score"
                                 ScannerSort.RANK -> "Main Amazon Rank"
                                 ScannerSort.NAME -> "Name"
                                 ScannerSort.BUYING_PRICE -> "Buying Price"
@@ -4723,8 +4894,11 @@ class MainActivity : ComponentActivity() {
                             ebayPrice = (result.ebay.price * costShare).toString()
                             amazonPrice = (result.sellingPrice / result.sales).toString()
                             shipping = ((result.ebay.shipping ?: 0.0) * costShare).toString()
-                            feePercent = result.feePercent.toString()
-                            otherCosts = (result.otherCosts / result.sales).toString()
+                            val transferableRate = result.feePercent.coerceIn(0.0, 100.0)
+                            feePercent = transferableRate.toString()
+                            val transferredReferral = (result.sellingPrice / result.sales) * transferableRate / 100.0
+                            val fixedFeeRemainder = (result.estimatedFee / result.sales - transferredReferral).coerceAtLeast(0.0)
+                            otherCosts = (result.otherCosts / result.sales + fixedFeeRemainder).toString()
                             ebayUrl = result.ebay.url
                             amazonUrl = result.amazon.url
                             selectedAmazonAsin = result.amazon.asin
@@ -5003,7 +5177,7 @@ class MainActivity : ComponentActivity() {
                   }
 
                   MoneyInput("Shipping cost (\$)", shipping) { shipping = it }
-                  MoneyInput("Amazon fee (%)", feePercent) { feePercent = it }
+                  MoneyInput("Estimated referral fee (%)", feePercent) { feePercent = it }
                   MoneyInput("Other costs (\$)", otherCosts) { otherCosts = it }
                   OutlinedTextField(ebayUrl, { ebayUrl = it },
                     label = { Text("eBay listing URL (optional)") }, modifier = Modifier.fillMaxWidth())
