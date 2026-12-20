@@ -7,6 +7,8 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
@@ -44,6 +46,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import android.widget.Button as AndroidButton
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
@@ -2906,7 +2909,7 @@ private fun parseMarketImport(text: String, product: AmazonProduct): List<Market
 }
 
 @Composable
-private fun ReturnedOffers(pricing: AmazonPriceResult) {
+private fun ReturnedOfferHeading(pricing: AmazonPriceResult) {
   val offers = pricing.offers
   Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
     for (kind in listOf(MarketKind.AMAZON,MarketKind.FBA,MarketKind.FBM)) {
@@ -2915,44 +2918,55 @@ private fun ReturnedOffers(pricing: AmazonPriceResult) {
     }
   }
   Text("Returned offers · ${timeLabel(pricing.observedAt)}", style = MaterialTheme.typography.labelSmall)
-  if (offers.isEmpty()) {
-    Text("No valid current New offers returned.", style = MaterialTheme.typography.bodySmall)
-    return
-  }
-  val scroll = rememberScrollState()
-  Box(Modifier.fillMaxWidth().height(286.dp)) {
-    Column(Modifier.fillMaxSize().padding(end=9.dp).verticalScroll(scroll), verticalArrangement=Arrangement.spacedBy(6.dp)) {
-      offers.forEachIndexed { index, offer ->
-        val color = MarketKind.values().firstOrNull { it.label == offer.channel }?.color ?: MaterialTheme.colorScheme.onSurfaceVariant
-        Surface(color=MaterialTheme.colorScheme.surface, shape=MaterialTheme.shapes.medium, modifier=Modifier.fillMaxWidth()) {
-          Column(Modifier.padding(9.dp), verticalArrangement=Arrangement.spacedBy(4.dp)) {
-            Row(verticalAlignment=Alignment.CenterVertically, horizontalArrangement=Arrangement.spacedBy(6.dp)) {
-              Text(offer.sellerName.ifBlank { if (offer.channel == "Amazon") "Amazon" else
-                offer.sellerId.ifBlank { "Seller unavailable · ${index+1}" } },
-                modifier=Modifier.weight(1f), style=MaterialTheme.typography.titleSmall, maxLines=2, overflow=TextOverflow.Ellipsis)
-              Surface(color=color.copy(alpha=0.13f),shape=MaterialTheme.shapes.small) {
-                Text(offer.channel,color=color,style=MaterialTheme.typography.labelMedium,modifier=Modifier.padding(horizontal=6.dp,vertical=3.dp))
-              }
-              Text(money(offer.totalPrice),color=color,style=MaterialTheme.typography.titleMedium)
+}
+
+@Composable
+private fun ReturnedOfferCards(pricing: AmazonPriceResult) {
+  val offers = pricing.offers
+  offers.forEachIndexed { index, offer ->
+    val color = MarketKind.values().firstOrNull { it.label == offer.channel }?.color ?: MaterialTheme.colorScheme.onSurfaceVariant
+    Surface(color=MaterialTheme.colorScheme.surface, shape=MaterialTheme.shapes.medium, modifier=Modifier.fillMaxWidth()) {
+      Column(Modifier.padding(9.dp), verticalArrangement=Arrangement.spacedBy(4.dp)) {
+        Row(verticalAlignment=Alignment.CenterVertically, horizontalArrangement=Arrangement.spacedBy(6.dp)) {
+          Text(offer.sellerName.ifBlank { if (offer.channel == "Amazon") "Amazon" else
+            offer.sellerId.ifBlank { "Seller unavailable · ${index+1}" } },
+            modifier=Modifier.weight(1f), style=MaterialTheme.typography.titleSmall, maxLines=2, overflow=TextOverflow.Ellipsis)
+          Surface(color=color.copy(alpha=0.13f),shape=MaterialTheme.shapes.small) {
+            Text(offer.channel,color=color,style=MaterialTheme.typography.labelMedium,modifier=Modifier.padding(horizontal=6.dp,vertical=3.dp))
+          }
+          Text(money(offer.totalPrice),color=color,style=MaterialTheme.typography.titleMedium)
+        }
+        val rating = offer.feedbackPercent?.let { "${percent(it)} positive" +
+          (offer.feedbackCount?.let { n -> " ($n ratings)" } ?: "") } ?: "rating unavailable"
+        Text("New · $rating",style=MaterialTheme.typography.labelSmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
+        HorizontalDivider()
+        Row(Modifier.fillMaxWidth(), horizontalArrangement=Arrangement.spacedBy(6.dp)) {
+          for (label in listOf("Stock","Lifetime sold","30D sold")) {
+            Column(Modifier.weight(1f)) {
+              Text(label,style=MaterialTheme.typography.labelSmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
+              Text("—",style=MaterialTheme.typography.titleMedium)
             }
-            val rating = offer.feedbackPercent?.let { "${percent(it)} positive" +
-              (offer.feedbackCount?.let { n -> " ($n ratings)" } ?: "") } ?: "rating unavailable"
-            Text("New · $rating",style=MaterialTheme.typography.labelSmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
-            HorizontalDivider()
-            Row(Modifier.fillMaxWidth(), horizontalArrangement=Arrangement.spacedBy(6.dp)) {
-              for (label in listOf("Stock","Lifetime sold","30D sold")) {
-                Column(Modifier.weight(1f)) {
-                  Text(label,style=MaterialTheme.typography.labelSmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
-                  Text("—",style=MaterialTheme.typography.titleMedium)
-                }
-              }
-            }
-            Text("First seen: — · Observed: ${timeLabel(pricing.observedAt)}",
-              style=MaterialTheme.typography.labelSmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
           }
         }
+        Text("First seen: — · Observed: ${timeLabel(pricing.observedAt)}",
+          style=MaterialTheme.typography.labelSmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
       }
     }
+  }
+}
+
+@Composable
+private fun ReturnedOfferNotice() {
+  Text("— = unavailable. This feed returns selected offers, not every seller; stock and sales are not supplied.",
+    style=MaterialTheme.typography.labelSmall)
+}
+
+@Composable
+private fun OfferScrollViewport(height: androidx.compose.ui.unit.Dp, content: @Composable ColumnScope.() -> Unit) {
+  val scroll = rememberScrollState()
+  Box(Modifier.fillMaxWidth().height(height)) {
+    Column(Modifier.fillMaxSize().padding(end=9.dp).verticalScroll(scroll),
+      verticalArrangement=Arrangement.spacedBy(6.dp), content=content)
     val track = MaterialTheme.colorScheme.outlineVariant
     val thumb = MaterialTheme.colorScheme.onSurfaceVariant
     Canvas(Modifier.align(Alignment.CenterEnd).fillMaxHeight().width(4.dp)) {
@@ -2964,8 +2978,34 @@ private fun ReturnedOffers(pricing: AmazonPriceResult) {
       }
     }
   }
-  Text("— = unavailable. This feed returns selected offers, not every seller; stock and sales are not supplied.",
-    style=MaterialTheme.typography.labelSmall)
+}
+
+@Composable
+private fun ReturnedOffers(pricing: AmazonPriceResult, compact: Boolean = false) {
+  if (compact) {
+    // Keep the entire scanner Offers tab within the existing 205 dp chart height.
+    // Headings, all offer cards and the disclaimer scroll in one bounded viewport.
+    DisableSelection {
+      OfferScrollViewport(205.dp) {
+        ReturnedOfferHeading(pricing)
+        if (pricing.offers.isEmpty()) {
+          Text("No valid current New offers returned.", style = MaterialTheme.typography.bodySmall)
+        } else {
+          ReturnedOfferCards(pricing)
+          ReturnedOfferNotice()
+        }
+      }
+    }
+  } else {
+    // Preserve the existing Amazon Search layout, including its 286 dp seller list.
+    ReturnedOfferHeading(pricing)
+    if (pricing.offers.isEmpty()) {
+      Text("No valid current New offers returned.", style = MaterialTheme.typography.bodySmall)
+    } else {
+      OfferScrollViewport(286.dp) { ReturnedOfferCards(pricing) }
+      ReturnedOfferNotice()
+    }
+  }
 }
 
 @Composable
@@ -2977,7 +3017,24 @@ private fun ManualHistory(product: AmazonProduct, defaultPeriod: HistoryPeriod) 
 
 @Composable
 private fun PriceHistoryPanel(result: ScannerDeal, defaultPeriod: HistoryPeriod) {
-  ManualHistory(result.amazon, defaultPeriod)
+  var selectedTab by rememberSaveable(result.amazon.asin) { mutableStateOf(0) }
+  val tabState = rememberSaveableStateHolder()
+  DisableSelection {
+    TabRow(selectedTabIndex = selectedTab) {
+      Tab(selected = selectedTab == 0, onClick = { selectedTab = 0 },
+        text = { Text("Graph") })
+      Tab(selected = selectedTab == 1, onClick = { selectedTab = 1 },
+        text = { Text("Offers (${result.pricing.offerCount})") })
+    }
+  }
+  when (selectedTab) {
+    0 -> tabState.SaveableStateProvider("graph") {
+      ManualHistory(result.amazon, defaultPeriod)
+    }
+    1 -> tabState.SaveableStateProvider("offers") {
+      ReturnedOffers(result.pricing, compact = true)
+    }
+  }
 }
 
 @Composable
@@ -3004,6 +3061,33 @@ private fun DetailLine(label: String, value: String, prominent: Boolean = false,
     Text(value.ifBlank { "—" }, modifier = Modifier.weight(0.8f), textAlign = TextAlign.End,
       style = if (prominent) MaterialTheme.typography.titleMedium else MaterialTheme.typography.bodySmall,
       fontWeight = if (prominent) FontWeight.SemiBold else FontWeight.Normal, color = color)
+  }
+}
+
+@Composable
+private fun CopyAsinLine(asin: String) {
+  val context = LocalContext.current
+  Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
+    verticalAlignment = Alignment.CenterVertically) {
+    Text("Amazon ASIN", modifier = Modifier.weight(1f),
+      style = MaterialTheme.typography.bodySmall)
+    if (asin.isBlank()) {
+      Text("—", style = MaterialTheme.typography.bodySmall)
+    } else {
+      DisableSelection {
+        OutlinedButton(onClick = {
+          val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+          clipboard.setPrimaryClip(ClipData.newPlainText("Amazon ASIN", asin))
+          // Android 13+ provides its own clipboard confirmation.
+          if (Build.VERSION.SDK_INT < 33)
+            Toast.makeText(context, "ASIN copied", Toast.LENGTH_SHORT).show()
+        }, contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)) {
+          Text(asin, style = MaterialTheme.typography.labelLarge)
+          Spacer(Modifier.width(8.dp))
+          Text("Copy", style = MaterialTheme.typography.labelSmall)
+        }
+      }
+    }
   }
 }
 
@@ -3159,7 +3243,7 @@ fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Un
 
         CompactHeader("Identifiers & variants", identifiersExpanded, { identifiersExpanded = !identifiersExpanded })
         if (identifiersExpanded) {
-          DetailLine("Amazon ASIN", result.amazon.asin)
+          CopyAsinLine(result.amazon.asin)
           ComparisonRow("", "eBay lot", "Amazon pack", heading = true)
           ComparisonRow("GTIN", result.ebay.identifiers.joinToString("\n"), result.amazon.identifiers.joinToString("\n"))
           ComparisonRow("Model / MPN", result.ebay.model, result.amazon.model)
