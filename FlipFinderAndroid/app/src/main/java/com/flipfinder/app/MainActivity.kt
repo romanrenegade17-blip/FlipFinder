@@ -109,7 +109,7 @@ private val excludedResearchProduct = Regex(
 private fun excludedResearchTitle(value: String): Boolean = excludedResearchProduct.containsMatchIn(value)
 private val scanSizes = listOf(10, 20, 30, 50, 100, 200, 300, 500)
 private val targetDealSizes = listOf(5, 10, 25, 50, 100)
-private val targetScanCaps = listOf(50, 100, 200, 300, 500)
+private val targetScanRoundSizes = listOf(50, 100, 200, 300, 500)
 private const val TARGET_SCAN_WAVE_SIZE = 10
 private const val EBAY_PAGE_MAX = 50
 private const val SCAN_WAVE_SIZE = 50
@@ -196,7 +196,8 @@ private fun initialDiscoveryOffset(context: Context, q: DiscoveryQuery): Int =
   }
 
 private fun automaticDiscovery(
-  context: Context, categories: Set<String>, limit: Int, quantityMode: Boolean
+  context: Context, categories: Set<String>, limit: Int, quantityMode: Boolean,
+  completeCycle: Boolean = false
 ): List<DiscoveryQuery> {
   val prefs = discoveryPrefs(context)
   val selected = productCategories.filter { it in categories && it in discoverySeeds }
@@ -204,15 +205,19 @@ private fun automaticDiscovery(
   val rotation = (prefs.getInt("rotation", 0) and Int.MAX_VALUE) % selected.size
   val ordered = selected.drop(rotation) + selected.take(rotation)
   val streamsPerCategory = when {
+    completeCycle -> selected.maxOf { category ->
+      (discoverySeeds.getValue(category).size + extraDiscoverySeeds[category].orEmpty().size) * if (quantityMode) 4 else 1
+    }
     limit >= selected.size * 40 -> 4
     limit >= selected.size * 20 -> 2
     else -> 1
   }
   return (0 until streamsPerCategory).flatMap { stream ->
-    ordered.map { category ->
+    ordered.mapNotNull { category ->
       val seeds = discoverySeeds.getValue(category) + extraDiscoverySeeds[category].orEmpty()
       val variants = if (quantityMode) listOf("lot", "", "pack", "multipack") else listOf("")
       val cycle = seeds.size * variants.size
+      if (completeCycle && stream >= cycle) return@mapNotNull null
       val cursor = (prefs.getInt("seed:$category", 0) and Int.MAX_VALUE) % cycle
       val index = (cursor + stream) % cycle
       val seed = seeds[index % seeds.size]
@@ -220,7 +225,7 @@ private fun automaticDiscovery(
       val term = if (variant.isBlank()) seed.term else "${seed.term} $variant"
       DiscoveryQuery(term, category, seed.categoryId)
     }
-  }
+  }.distinctBy { discoveryKey(it) }
 }
 
 private fun advanceDiscoveryRotation(context: Context, queries: List<DiscoveryQuery>, quantityMode: Boolean) {
@@ -3441,6 +3446,7 @@ private object ScanRuntime {
   var activeDealTarget by mutableStateOf(0)
   var targetQualified by mutableStateOf(0)
   var activeScanLimit by mutableStateOf(0)
+  var activeScanRound by mutableStateOf(0)
   var pricingStage by mutableStateOf(false)
   var generation by mutableStateOf(0)
   var pending: ScanConfig? = null
@@ -3472,6 +3478,7 @@ private object ScanRuntime {
     activeDealTarget = 0
     targetQualified = 0
     activeScanLimit = 0
+    activeScanRound = 0
   }
   fun archive(context: Context) {
     if (activeHistoryStarted == 0L) return
@@ -3501,6 +3508,7 @@ private object ScanRuntime {
     activeDealTarget = config.dealTarget
     targetQualified = 0
     activeScanLimit = config.limit
+    activeScanRound = if (config.dealTarget > 0) 1 else 0
     generation++
     pending = config
     ensureHistory(context)
@@ -3553,7 +3561,8 @@ private object ScanRuntime {
     val discoveredPages = mutableListOf<DiscoveredPage>()
     val coverage = linkedMapOf<String, Int>()
     var historyWarning = ""
-    if (config.automatic) advanceDiscoveryRotation(context, queries, quantityMode)
+    if (config.automatic) advanceDiscoveryRotation(context,
+      if (targetMode) queries.distinctBy { it.category } else queries, quantityMode)
     val runGeneration = generation
     searchMessage = "Searching eBay..."
     var checked = 0
@@ -3572,6 +3581,7 @@ private object ScanRuntime {
     var lastError = ""
     var haltReason = ""
     var searchPages = 0
+    val queriedStreams = linkedSetOf<DiscoveryQuery>()
     var connectionRetries = 0
     var connectionPauses = 0
     val recovery = ScanConnectionRecovery(
@@ -3609,14 +3619,28 @@ private object ScanRuntime {
         3 * ((limit + pageSize - 1) / pageSize) + queries.size))
       var uniqueCandidates = 0
       var nextStreamIndex = 0
+      var roundStartChecked = 0
+      var roundStartPages = 0
+      val attemptedKeys = mutableSetOf<String>()
+      val discoveredKeys = mutableSetOf<String>()
+      fun roundPageBudgetReached(): Boolean = searchPages - roundStartPages >= pageBudget
+      fun startNextRound() {
+        activeScanRound++
+        roundStartChecked = checked
+        roundStartPages = searchPages
+        searchMessage = "Continuing target scan · round $activeScanRound · $targetQualified/${config.dealTarget} qualifying · $checked checked"
+      }
       // In target mode, discover a bounded first pass across categories and
       // fetch additional pages only when the next pricing wave needs them.
       // Fixed-listing mode retains its previous discover-first behavior.
       suspend fun discoverThrough(goal: Int) {
+        // In target mode the goal is the number of UNCHECKED buffered candidates
+        // needed for the next wave, never a cumulative cap on all listings.
+        if (targetMode) uniqueCandidates = groups.sumOf { it.size }
         val breadth = if (targetMode && config.automatic)
           queries.map { it.category }.distinct().size else 0
         while (!stopRequested && haltReason.isBlank() && active.any { it } &&
-          searchPages < pageBudget &&
+          !roundPageBudgetReached() &&
           (uniqueCandidates < goal || searchPages < breadth)) {
           val indices = if (targetMode) {
             val order = (0 until queries.size).map { (nextStreamIndex + it) % queries.size }
@@ -3625,13 +3649,16 @@ private object ScanRuntime {
             listOf(selected)
           } else queries.indices.toList()
           for (index in indices) {
-            if (stopRequested || haltReason.isNotBlank() || searchPages >= pageBudget) break
+            if (stopRequested || haltReason.isNotBlank() || roundPageBudgetReached()) break
             if (!active[index]) continue
             val query = queries[index]
             val offset = offsets[index]
-            searchMessage = "Discovering eBay: ${query.category} · ${query.keyword} · page ${offset / pageSize + 1} · $uniqueCandidates/$limit unique"
+            searchMessage = if (targetMode)
+              "Round $activeScanRound · ${query.category} · ${query.keyword} · $targetQualified/${config.dealTarget} qualifying"
+              else "Discovering eBay: ${query.category} · ${query.keyword} · page ${offset / pageSize + 1} · $uniqueCandidates/$limit unique"
             try {
               searchPages++
+              queriedStreams.add(query)
               val page = recovery.request("Discovering eBay — ${query.keyword}") {
                 searchEbayPage(query, pageSize, offset)
               }
@@ -3645,13 +3672,23 @@ private object ScanRuntime {
               if (config.automatic) discoveredPages.add(DiscoveredPage(query, offset,
                 page.listings.map { listingKey(it) }.toSet(), page.hasMore))
               val previouslyChecked = if (config.automatic) discoveryProgress(context, query, offset) else emptySet()
-              groups[index].addAll(page.listings.filter {
+              val accepted = page.listings.filter {
                 !config.automatic || (listingKey(it) !in recentListings && listingKey(it) !in previouslyChecked)
-              }.map { ScanCandidate(it, query.category) })
+              }.filter { listing ->
+                // One candidate per listing across all rounds, even when search
+                // terms overlap or a detail/pricing request previously failed.
+                !targetMode || (listingKey(listing) !in attemptedKeys && discoveredKeys.add(listingKey(listing)))
+              }
+              groups[index].addAll(accepted.map { ScanCandidate(it, query.category) })
               offsets[index] += pageSize
               active[index] = page.hasMore && offsets[index] < 10000
-              uniqueCandidates = balancedCandidates(groups, limit).size
-              candidateCount = uniqueCandidates
+              if (targetMode) {
+                uniqueCandidates = groups.sumOf { it.size }
+                candidateCount = discoveredKeys.size
+              } else {
+                uniqueCandidates = balancedCandidates(groups, limit).size
+                candidateCount = uniqueCandidates
+              }
             } catch (e: ScanStoppedException) {
               break
             } catch (e: CancellationException) {
@@ -3673,7 +3710,6 @@ private object ScanRuntime {
       if (!targetMode) discoverThrough(limit)
       val fixedCandidates = if (!targetMode) pickCandidates(groups, limit) else emptyList()
       if (!targetMode) candidateCount = fixedCandidates.size
-      val attemptedKeys = mutableSetOf<String>()
 
       // Price completed waves as the scan runs and reuse catalog/price
       // results within this scan rather than asking again for the same ASIN.
@@ -3684,15 +3720,35 @@ private object ScanRuntime {
       var pendingTotal = 0
       var unpricedOnStop = 0
       var waveIndex = 0
-      while (!stopRequested && haltReason.isBlank() && checked < limit && !targetReached()) {
-        val waveSize = minOf(limit - checked, if (targetMode) TARGET_SCAN_WAVE_SIZE else SCAN_WAVE_SIZE)
+      while (!stopRequested && haltReason.isBlank() &&
+        (targetMode || checked < limit) && !targetReached()) {
+        if (targetMode && checked - roundStartChecked >= limit) {
+          startNextRound()
+          // Do not restart the service, clear results, reset pagination, or
+          // alter any upstream request pacing/allowance checks.
+        }
+        val remaining = if (targetMode) limit - (checked - roundStartChecked) else limit - checked
+        val waveSize = minOf(remaining, if (targetMode) TARGET_SCAN_WAVE_SIZE else SCAN_WAVE_SIZE)
         val wave = if (targetMode) {
-          discoverThrough(minOf(limit, checked + waveSize))
+          discoverThrough(waveSize)
           if (stopRequested || haltReason.isNotBlank()) break
           val available = groups.map { group -> group.filterNot { listingKey(it.listing) in attemptedKeys } }
           pickCandidates(available, waveSize)
         } else fixedCandidates.drop(checked).take(waveSize)
-        if (wave.isEmpty()) break
+        if (wave.isEmpty()) {
+          if (targetMode && active.any { it } && roundPageBudgetReached()) {
+            // A productive but page-heavy round may end before its listing
+            // count. Continue from the same offsets in a fresh round.
+            if (checked > roundStartChecked) {
+              startNextRound()
+              continue
+            }
+            // A whole page budget without ONE new candidate is a genuine
+            // stall, not a listing cap. End clearly rather than poll forever.
+            haltReason = "No new unique listings found within a full discovery round."
+          }
+          break
+        }
         val pending = mutableListOf<PendingMatch>()
         val waveChecked = mutableSetOf<String>()
         val waveRetry = mutableSetOf<String>()
@@ -3706,8 +3762,10 @@ private object ScanRuntime {
           attemptedKeys.add(candidateKey)
           waveChecked.add(candidateKey)
           coverage[candidate.category] = (coverage[candidate.category] ?: 0) + 1
-          val scanTotal = if (targetMode) limit else fixedCandidates.size
-          val checking = "Checking $checked of $scanTotal: ${listing.title}"
+          val scanTotal = fixedCandidates.size
+          val checking = if (targetMode)
+            "Round $activeScanRound · $checked checked · $targetQualified/${config.dealTarget} qualifying: ${listing.title}"
+            else "Checking $checked of $scanTotal: ${listing.title}"
           searchMessage = checking
           if (listing.restricted) {
             restrictedListings++
@@ -3727,7 +3785,8 @@ private object ScanRuntime {
           }
           try {
             searchMessage = "$checking — fetching eBay product details"
-            listing = recovery.request("Retrieving eBay details ($checked/$scanTotal)") {
+            listing = recovery.request(if (targetMode) "Retrieving eBay details ($checked checked; round $activeScanRound)"
+              else "Retrieving eBay details ($checked/$scanTotal)") {
               fetchEbayDetails(listing)
             }
             detailSuccesses++
@@ -3909,21 +3968,25 @@ private object ScanRuntime {
           // Checkpoint after each complete wave, not only on normal completion.
           runCatching { saveDiscoveryMemory(context, discoveredPages, recentListings) }
         }
+        if (targetMode) {
+          // Discard only processed summaries. Keep all unprocessed listings,
+          // search offsets, deduplication keys, caches, results and progress.
+          groups.forEach { group -> group.removeAll { listingKey(it.listing) in waveChecked } }
+        }
         waveIndex++
       }
-      val pageBudgetReached = searchPages >= pageBudget && checked < limit && active.any { it }
+      val pageBudgetReached = !targetMode && roundPageBudgetReached() && checked < limit && active.any { it }
       if (stopRequested || haltReason.isNotBlank())
         unpricedOnStop = (pendingTotal - scannerResults.size - pricingErrors).coerceAtLeast(0)
 
       searchMessage = (if (stopRequested) "Scan stopped."
         else if (haltReason.isNotBlank()) "Scan ended early: $haltReason"
         else if (targetReached()) "Scan finished. Deal target reached."
-        else if (targetMode && checked >= limit) "Scan finished. Listing cap reached before the target."
-        else if (targetMode && pageBudgetReached) "Scan finished. Discovery page limit reached before the target."
-        else if (targetMode) "Scan finished. Available search pages exhausted before the target."
+        else if (targetMode) "Scan finished. All available search streams exhausted before the target."
         else "Scan finished.") +
         (if (targetMode) " $targetQualified/${config.dealTarget} qualifying unique listings. " else " ") +
-        "Checked $checked of $candidateCount unique discovered listings (limit $limit, $searchPages pages, ${queries.size} search streams). " +
+        (if (targetMode) "Checked $checked of $candidateCount discovered listings across $activeScanRound round(s) ($limit listings per round, $searchPages pages, ${queriedStreams.size} searched streams). "
+          else "Checked $checked of $candidateCount unique discovered listings (limit $limit, $searchPages pages, ${queriedStreams.size} search streams). ") +
         (if (pageBudgetReached && !targetReached()) "Discovery page safety limit reached. " else "") +
         "${scannerResults.size} potential matches (${scannerResults.count { it.pricing.noCurrentOffer }} with no current offer returned; " +
         "${scannerResults.count { it.matchConfidence == MatchConfidence.HIGH }} high, " +
@@ -3942,7 +4005,9 @@ private object ScanRuntime {
           " $connectionRetries automatic connection retries, $connectionPauses connection pauses." else "") +
         (if (unpricedOnStop > 0) " $unpricedOnStop discovered matches not priced before scan ended." else "") +
         (if (coverage.isNotEmpty()) " Coverage: " + coverage.entries.joinToString(" · ") { "${it.key} ${it.value}" } + "." else "") +
-        (if (config.automatic) " Keywords: " + queries.joinToString(" · ") { it.keyword } + "." else "") +
+        (if (config.automatic && queriedStreams.isNotEmpty()) " Keywords: " +
+          queriedStreams.take(16).joinToString(" · ") { it.keyword } +
+          (if (queriedStreams.size > 16) " · +${queriedStreams.size - 16} more." else ".") else "") +
         (if (historyWarning.isNotBlank()) " $historyWarning." else "") +
         (if (lastError.isNotBlank()) " Last error: $lastError" else "")
     } catch (e: CancellationException) {
@@ -4019,7 +4084,7 @@ class ScanForegroundService : Service() {
     val target = ScanRuntime.activeDealTarget
     val qualified = ScanRuntime.targetQualified
     val totalLabel = if (total > 0) total.toString() else "…"
-    val summary = if (target > 0) "$qualified/$target qualifying · $checked/${ScanRuntime.activeScanLimit} checked"
+    val summary = if (target > 0) "$qualified/$target qualifying · $checked checked · round ${ScanRuntime.activeScanRound}"
       else "$checked/$totalLabel checked · ${ScanRuntime.scannerResults.size} matches"
     val progressMax = if (target > 0) target else total.coerceAtLeast(1)
     val progressValue = if (target > 0) qualified else checked
@@ -4084,7 +4149,7 @@ class ScanForegroundService : Service() {
         notificationJob = serviceScope.launch {
           var previous = ""
           while (ScanRuntime.scanning && !finished) {
-            val key = "${ScanRuntime.networkPaused}|${ScanRuntime.scannedCount}|${ScanRuntime.candidateCount}|${ScanRuntime.pricingStage}|${ScanRuntime.scannerResults.size}|${ScanRuntime.targetQualified}|${ScanRuntime.searchMessage}"
+            val key = "${ScanRuntime.networkPaused}|${ScanRuntime.scannedCount}|${ScanRuntime.candidateCount}|${ScanRuntime.pricingStage}|${ScanRuntime.scannerResults.size}|${ScanRuntime.targetQualified}|${ScanRuntime.activeScanRound}|${ScanRuntime.searchMessage}"
             if (key != previous) {
               notifySafely(ACTIVE_ID, activeNotification())
               previous = key
@@ -4256,12 +4321,13 @@ private fun FlipFinderBottomBar(page: FlipFinderPage, scanning: Boolean, paused:
 private fun CompactScanSummary(scanning: Boolean, paused: Boolean, stopping: Boolean,
   pricing: Boolean, checked: Int, candidates: Int, matches: Int, visible: Int,
   message: String, expanded: Boolean, onExpand: () -> Unit,
-  dealTarget: Int = 0, qualified: Int = 0, listingCap: Int = 0) {
+  dealTarget: Int = 0, qualified: Int = 0, listingCap: Int = 0, round: Int = 0) {
   val finished = message.startsWith("Scan finished")
   val stopped = message.startsWith("Scan stopped")
   val heading = when {
     stopping -> "Stopping scan"
     paused -> "Scan paused"
+    scanning && dealTarget > 0 -> "Target scan · round $round"
     scanning -> if (pricing) "Checking prices" else "Scanning"
     finished && dealTarget > 0 && qualified >= dealTarget -> "Deal target reached"
     finished && dealTarget > 0 -> "Scan ended · target unmet"
@@ -4290,7 +4356,7 @@ private fun CompactScanSummary(scanning: Boolean, paused: Boolean, stopping: Boo
       }
       Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         val metrics = if (dealTarget > 0) listOf(
-          "Qualified" to "$qualified/$dealTarget", "Checked" to "$checked/$listingCap", "Visible" to "$visible")
+          "Qualified" to "$qualified/$dealTarget", "Checked" to "$checked", "Round" to "$round")
           else listOf("Checked" to (if (candidates > 0) "$checked/$candidates" else "$checked"),
             "Matches" to "$matches", "Visible" to "$visible")
         for ((label, value) in metrics) {
@@ -4311,13 +4377,16 @@ private fun CompactScanSummary(scanning: Boolean, paused: Boolean, stopping: Boo
             modifier = Modifier.fillMaxWidth())
         else LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
       }
+      if (dealTarget > 0 && scanning && !paused)
+        Text("$listingCap listings per round · continuing until target", style = MaterialTheme.typography.labelSmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant)
       if (dealTarget > 0 && !scanning && qualified < dealTarget)
         Text("Target not met · $qualified qualifying comparisons retained", color = Color(0xFFFBBF24),
           style = MaterialTheme.typography.labelMedium)
       if (expanded || paused || (!scanning && !finished && !stopped)) {
         Text(message, style = MaterialTheme.typography.bodySmall)
-      } else if (scanning && message.isNotBlank()) {
-        Text(message, style = MaterialTheme.typography.bodySmall,
+      } else if ((scanning || (dealTarget > 0 && qualified < dealTarget)) && message.isNotBlank()) {
+        Text(message.substringBefore("Checked "), style = MaterialTheme.typography.bodySmall,
           maxLines = 2, overflow = TextOverflow.Ellipsis)
       }
     }
@@ -4403,7 +4472,7 @@ class MainActivity : ComponentActivity() {
         var scanSizeMenu by remember { mutableStateOf(false) }
         var targetScanMode by remember { mutableStateOf(prefs.getBoolean("targetScanMode", false)) }
         var targetDealCount by remember { mutableStateOf(prefs.getInt("targetDealCount", 10).takeIf { it in targetDealSizes } ?: 10) }
-        var targetListingCap by remember { mutableStateOf(prefs.getInt("targetListingCap", 500).takeIf { it in targetScanCaps } ?: 500) }
+        var targetRoundSize by remember { mutableStateOf(prefs.getInt("targetListingCap", 500).takeIf { it in targetScanRoundSizes } ?: 500) }
         val scannedCount = ScanRuntime.scannedCount
         val candidateCount = ScanRuntime.candidateCount
         val pricingStage = ScanRuntime.pricingStage
@@ -4584,7 +4653,7 @@ class MainActivity : ComponentActivity() {
         // Live scans and result cards are not restored as settings.
         val settingsSnapshot: List<Any> = listOf(
           automaticMode, productSearch, selectedCategories, scanLimit, matchPriorityFilter,
-          targetScanMode, targetDealCount, targetListingCap,
+          targetScanMode, targetDealCount, targetRoundSize,
           scannerFee, scannerOtherCosts, autoReferralFees, adaptiveDiscovery, quantityOnly, useBuyingPriceRange, ebayPriceRange.start,
           ebayPriceRange.endInclusive, useMinimumProfit, minimumScannerProfit,
           useMinimumMargin, minimumScannerMargin, requireBothFilters, includeQuantityMatches,
@@ -4603,7 +4672,7 @@ class MainActivity : ComponentActivity() {
               .putInt("scanLimit", scanLimit)
               .putBoolean("targetScanMode", targetScanMode)
               .putInt("targetDealCount", targetDealCount)
-              .putInt("targetListingCap", targetListingCap)
+              .putInt("targetListingCap", targetRoundSize)
               .putString("matchPriorityFilter", matchPriorityFilter)
               .putString("scannerFee", scannerFee)
               .putBoolean("autoReferralFees", autoReferralFees)
@@ -4816,7 +4885,7 @@ class MainActivity : ComponentActivity() {
                   }
                   Row(verticalAlignment = Alignment.CenterVertically) {
                     CompactCheck("Search until deal target", targetScanMode, { targetScanMode = it }, !scanning, Modifier.weight(1f))
-                    HelpTip("Target deals", "Counts one qualifying, priced comparison per unique eBay listing using the filters set when the scan starts. Full-lot estimated cash surplus must be positive. Historical estimates may count when enabled. Unpriced and duplicate alternatives do not count. The scanner finishes the current small group, so it may find slightly more. It stops at the listing cap, request or time limits, or when no pages remain. Display filters may change independently.")
+                    HelpTip("Target deals", "Counts one qualifying, priced comparison per unique listing using the starting filters. Full-lot estimated cash surplus must be positive. Historical estimates may count when enabled. Unpriced and duplicate alternatives do not count. The scanner automatically continues into further rounds with the same results, if the target is unmet. It finishes the current small group when the target is reached. It also stops on manual Stop, request or background limits, exhausted search streams or a full discovery round with no new listings.")
                   }
                   if (targetScanMode) {
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -4826,12 +4895,12 @@ class MainActivity : ComponentActivity() {
                           { targetDealCount = it.toInt() }, enabled = !scanning)
                       }
                       Column(Modifier.weight(1f)) {
-                        Text("Max listings", style = MaterialTheme.typography.labelMedium)
-                        CompactDropdown(targetListingCap.toString(), targetScanCaps.map { it.toString() },
-                          { targetListingCap = it.toInt() }, enabled = !scanning)
+                        Text("Listings per round", style = MaterialTheme.typography.labelMedium)
+                        CompactDropdown(targetRoundSize.toString(), targetScanRoundSizes.map { it.toString() },
+                          { targetRoundSize = it.toInt() }, enabled = !scanning)
                       }
                     }
-                    Text("Target uses your starting filters; estimates are not confirmed sales.", style = MaterialTheme.typography.labelSmall,
+                    Text("Automatically continues across rounds until the target is met or a genuine limit is reached.", style = MaterialTheme.typography.labelSmall,
                       color = MaterialTheme.colorScheme.onSurfaceVariant)
                   }
                   Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -4954,9 +5023,10 @@ class MainActivity : ComponentActivity() {
                       } else {
                         // Capture the selected settings so changes cannot affect a running scan.
                         val mode = automaticMode
-                        val limit = if (targetScanMode) targetListingCap else scanLimit
+                        val limit = if (targetScanMode) targetRoundSize else scanLimit
                         val quantityMode = includeQuantityMatches
-                        val queries = if (mode) automaticDiscovery(context, selectedCategories, limit, quantityMode)
+                        val queries = if (mode) automaticDiscovery(context, selectedCategories, limit, quantityMode,
+                          completeCycle = targetScanMode)
                           else listOf(DiscoveryQuery(productSearch.trim(), "Other"))
                         val feeRate = validFee(scannerFee)
                         val extraCosts = nonnegative(scannerOtherCosts)
@@ -4966,8 +5036,6 @@ class MainActivity : ComponentActivity() {
                           ScanRuntime.searchMessage = "Select at least one category or enter a keyword."
                         } else if (queries.any { excludedResearchTitle(it.keyword) }) {
                           ScanRuntime.searchMessage = "Only ordinary, non-restricted product research is supported."
-                        } else if (targetScanMode && targetDealCount > targetListingCap) {
-                          ScanRuntime.searchMessage = "Target deals cannot exceed the maximum listings."
                         } else if (targetScanMode && !(showCurrentOpportunity || showHistoricalOpportunity || showNoOffer)) {
                           ScanRuntime.searchMessage = "Select at least one opportunity type for target mode."
                         } else if (feeRate == null || extraCosts == null || fbaExtra == null || fbmExtra == null) {
@@ -5009,7 +5077,7 @@ class MainActivity : ComponentActivity() {
                     CompactScanSummary(scanning, networkPaused, stopRequested, pricingStage,
                       scannedCount, candidateCount, scannerResults.size, visibleScannerResults.size,
                       searchMessage, scanSummaryExpanded, { scanSummaryExpanded = !scanSummaryExpanded },
-                      ScanRuntime.activeDealTarget, ScanRuntime.targetQualified, ScanRuntime.activeScanLimit)
+                      ScanRuntime.activeDealTarget, ScanRuntime.targetQualified, ScanRuntime.activeScanLimit, ScanRuntime.activeScanRound)
                   } else if (searchMessage.isNotBlank()) {
                     Text(searchMessage, style = MaterialTheme.typography.bodySmall)
                   }
