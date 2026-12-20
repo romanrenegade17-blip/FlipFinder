@@ -105,6 +105,7 @@ import java.util.Locale
 private const val WORKER_URL =
   "https://flipfinder-api.timsgleasman.workers.dev/"
 private const val AMAZON_FEE_PERCENT = 15.0
+private const val DEFAULT_DELIVERY_ZIP = "13440"
 // Additional conservative title screening alongside marketplace adult-only flags.
 private val excludedResearchProduct = Regex(
   """\b(?:firearm|firearms|ammunition|handgun|rifle|shotgun|gun|knife|knives|weapon|weapons|taser|pepper spray|vape|vaping|nicotine|tobacco|cigarette|cigar|alcohol|whiskey|whisky|vodka|beer|wine|cannabis|marijuana|thc|cbd|pornography|adult toy|sex toy|gambling|lottery|prescription|steroid|supplement|fireworks|explosive)\b""",
@@ -472,7 +473,8 @@ data class EbayListing(
   val detailed: Boolean = false,
   val restricted: Boolean = false,
   val quantityEvidence: QuantityEvidence = QuantityEvidence(null),
-  val ambiguousLot: Boolean = false
+  val ambiguousLot: Boolean = false,
+  val deliveryUnavailable: Boolean = false
 )
 
 data class AmazonCategoryRank(val categoryId: String, val category: String, val rank: Int)
@@ -849,7 +851,9 @@ data class Deal(
   val ebayUrl: String = "",
   val amazonUrl: String = "",
   val notes: String = "",
-  val status: String = "Watching"
+  val status: String = "Watching",
+  val sourceKey: String = "",
+  val estimateAvailable: Boolean = true
 ) {
   val profit: Double
     get() = amazonPrice - ebayPrice - shipping -
@@ -874,6 +878,36 @@ data class Deal(
   fun maximumBuyingPrice(targetProfit: Double): Double =
     amazonPrice - (amazonPrice * feePercent / 100.0) -
       shipping - otherCosts - targetProfit
+}
+
+private fun ScannerDeal.toSavedDeal(): Deal {
+  val plan = quantityPlan
+  val costShare = plan?.let { it.amazonUnits.toDouble() / it.ebayUnits } ?: 1.0
+  val name = amazon.title + (plan?.let { " — per ${it.amazonUnits}-pack (allocated cost)" } ?: "")
+  val sale = if (hasEstimate) sellingPrice / sales else 0.0
+  val rate = if (hasEstimate) feePercent.coerceIn(0.0, 100.0) else 0.0
+  val extra = if (hasEstimate) otherCosts / sales + (estimatedFee / sales - sale * rate / 100.0).coerceAtLeast(0.0) else 0.0
+  val details = listOfNotNull(
+    when (basis) {
+      EstimateBasis.CURRENT -> "Price at scan; verify current prices and exact match."
+      EstimateBasis.HISTORICAL -> "Historical ${historyPeriod.label} median scenario, not a current offer or completed sale."
+      EstimateBasis.UNPRICED -> "Unpriced watch only. Enter a current selling price and applicable fees before relying on an estimate."
+    },
+    "${matchConfidence.label} priority: $matchReason",
+    plan?.let { "Quantity-adjusted per Amazon pack: one eBay lot of ${it.ebayUnits} units costs ${money(buyingTotal)} with shipping; ${it.sellablePacks} complete ${it.amazonUnits}-packs, ${it.leftovers} leftover units retain ${money(leftoverInventoryCost)} of the cost. " +
+      (if (hasEstimate) "Estimated profit for complete packs: ${money(profit)}. Cash surplus after full lot cost: ${money(cashSurplus)}. " else "") + "Verify retail packaging." },
+    if (fulfillmentCostMissing && hasEstimate) "Fulfillment cost not included; verify fees." else null,
+    if (hasEstimate) "Referral: $referralDescription. Fulfillment: $fulfillmentAssumption." else null
+  ).joinToString("\n")
+  return Deal(name, ebay.price * costShare, sale, (ebay.shipping ?: 0.0) * costShare, rate, extra,
+    category, ebay.url, amazon.url, details, "Watching", listingKey(ebay) + "|" + amazon.asin, hasEstimate)
+}
+
+private fun sameSavedDeal(a: Deal, b: Deal): Boolean {
+  if (a.sourceKey.isNotBlank() && b.sourceKey.isNotBlank()) return a.sourceKey == b.sourceKey
+  if (a.ebayUrl.isNotBlank() && b.ebayUrl.isNotBlank() && a.amazonUrl.isNotBlank() && b.amazonUrl.isNotBlank() &&
+      a.ebayUrl == b.ebayUrl && a.amazonUrl == b.amazonUrl) return true
+  return a.name.trim().equals(b.name.trim(), true) && a.ebayPrice == b.ebayPrice && a.amazonPrice == b.amazonPrice
 }
 
 private fun money(value: Double): String =
@@ -1176,14 +1210,20 @@ private data class EbaySearchPage(
 )
 
 private suspend fun searchEbayPage(query: DiscoveryQuery, limit: Int, offset: Int,
-  reverse: Boolean = false, gtin: String? = null, maxPrice: Double? = null): EbaySearchPage {
+  reverse: Boolean = false, gtin: String? = null, maxPrice: Double? = null,
+  deliveryZip: String = DEFAULT_DELIVERY_ZIP): EbaySearchPage {
   require(limit in 1..EBAY_PAGE_MAX && offset in 0..9999 && offset % limit == 0)
   val term = if (gtin != null) "gtin=${URLEncoder.encode(gtin, "UTF-8")}" else "q=${URLEncoder.encode(query.keyword, "UTF-8")}"
   val categoryParams = query.categoryId?.let { "&categoryId=$it" }.orEmpty()
   val newParam = if (query.categoryId != null || reverse) "&newOnly=1" else ""
   val ceiling = maxPrice?.let { kotlin.math.floor(it * 100.0) / 100.0 }?.takeIf { it >= 0.01 }
   val priceParam = ceiling?.let { "&maxPrice=${"%.2f".format(Locale.US, it)}" }.orEmpty()
-  val json = workerGet("search?$term&limit=$limit&offset=$offset$categoryParams$newParam$priceParam", 20000)
+  require(deliveryZip.matches(Regex("[0-9]{5}")))
+  val json = workerGet("search?$term&limit=$limit&offset=$offset$categoryParams$newParam$priceParam&zip=$deliveryZip", 20000)
+  val contextApplied = json.optJSONObject("flipFinderSearch")
+  if (contextApplied == null || contextApplied.optInt("shippingContextVersion", 0) < 1 ||
+      contextApplied.optString("deliveryZip", "") != deliveryZip)
+    throw IllegalStateException("Deploy the shipping-context Worker before scanning.")
   if (reverse) {
     val applied = json.optJSONObject("flipFinderSearch")
     if (applied == null || applied.optInt("reverseSearchVersion", 0) < 1 ||
@@ -1211,7 +1251,8 @@ private suspend fun searchEbayPage(query: DiscoveryQuery, limit: Int, offset: In
     val priceObject = item.optJSONObject("price") ?: continue
     val price = nonnegative(priceObject.optString("value")) ?: continue
     val currency = priceObject.optString("currency", "")
-    val shipping = ebayShipping(item, currency)
+    val shippingQuote = ebayShipping(item, currency, deliveryZip)
+    val shipping = shippingQuote.cost
     val models = ebayModels(item)
     val title = item.optString("title", "Untitled listing")
     results.add(
@@ -1222,8 +1263,7 @@ private suspend fun searchEbayPage(query: DiscoveryQuery, limit: Int, offset: In
         condition = item.optString("condition", "Not specified"),
         url = item.optString("itemWebUrl", ""),
         shipping = shipping,
-        shippingText = shipping?.let { "$currency " + "%.2f".format(Locale.US, it) }
-          ?: "Shipping unknown",
+        shippingText = shippingQuote.description,
         identifiers = ebayIdentifiers(item),
         brand = item.optString("brand", "").takeIf { knownValue(it).isNotBlank() }
           ?: ebayAspect(item, "Brand"),
@@ -1240,7 +1280,8 @@ private suspend fun searchEbayPage(query: DiscoveryQuery, limit: Int, offset: In
             ?: ebayAspect(item, "Brand")),
         restricted = item.optBoolean("adultOnly", false) || excludedResearchTitle(title),
         quantityEvidence = ebayQuantityEvidence(item, title),
-        ambiguousLot = mixedLot.containsMatchIn(title)
+        ambiguousLot = mixedLot.containsMatchIn(title),
+        deliveryUnavailable = shippingQuote.pickupOnly
       )
     )
   }
@@ -1252,11 +1293,47 @@ private suspend fun searchEbayPage(query: DiscoveryQuery, limit: Int, offset: In
   return EbaySearchPage(results, hasMore, pageKeys.joinToString("|"))
 }
 
-private fun ebayShipping(item: JSONObject, currency: String): Double? {
-  val cost = item.optJSONArray("shippingOptions")?.optJSONObject(0)
-    ?.optJSONObject("shippingCost") ?: return null
-  if (cost.optString("currency", currency) != currency) return null
-  return nonnegative(cost.optString("value"))
+private data class EbayShippingQuote(val cost: Double?, val description: String,
+  val pickupOnly: Boolean = false, val locationMismatch: Boolean = false)
+
+private fun isPickupOption(option: JSONObject): Boolean {
+  val codes = listOf("type", "shippingServiceCode", "shippingServiceName", "shippingCarrierCode")
+    .map { option.optString(it, "").lowercase(Locale.US).replace(Regex("[^a-z0-9]"), "") }
+  return codes.any { it.contains("pickup") || it.contains("collectinperson") || it.contains("clickandcollect") }
+}
+
+private fun ebayShipping(item: JSONObject, currency: String, deliveryZip: String): EbayShippingQuote {
+  val options = item.optJSONArray("shippingOptions") ?: JSONArray()
+  var pickupOptions = 0
+  var mismatchedLocations = 0
+  val costs = mutableListOf<Double>()
+  for (i in 0 until options.length()) {
+    val option = options.optJSONObject(i) ?: continue
+    // Pickup can be priced at zero, but is not shipping to the delivery ZIP.
+    if (isPickupOption(option)) { pickupOptions++; continue }
+    // If eBay explicitly returns a different destination, don't use that quote.
+    val location = option.optJSONObject("shipToLocationUsedForEstimate")
+    val country = location?.optString("country", "").orEmpty().trim().uppercase(Locale.US)
+    val postal = location?.optString("postalCode", "").orEmpty().trim()
+    if ((country.matches(Regex("[A-Z]{2}")) && country != "US") ||
+        (postal.take(5).matches(Regex("[0-9]{5}")) && postal.take(5) != deliveryZip)) {
+      mismatchedLocations++
+      continue
+    }
+    val amount = option.optJSONObject("shippingCost") ?: continue
+    // A missing or malformed amount never means zero, and no currency conversion
+    // is assumed. A numeric 0.00 from eBay is a legitimate free delivery quote.
+    if (amount.optString("currency", "").uppercase(Locale.US) != currency.uppercase(Locale.US)) continue
+    nonnegative(amount.optString("value", ""))?.let { costs.add(it) }
+  }
+  val cheapest = costs.minOrNull()
+  if (cheapest != null) return EbayShippingQuote(cheapest,
+    if (cheapest == 0.0) "Free shipping to ZIP $deliveryZip" else "$currency ${"%.2f".format(Locale.US, cheapest)} to ZIP $deliveryZip")
+  if (options.length() > 0 && pickupOptions == options.length())
+    return EbayShippingQuote(null, "Pickup only; no delivery quote", pickupOnly = true)
+  if (mismatchedLocations > 0)
+    return EbayShippingQuote(null, "Shipping quote not valid for ZIP $deliveryZip", locationMismatch = true)
+  return EbayShippingQuote(null, "Shipping quote unavailable for ZIP $deliveryZip")
 }
 
 private fun ebayPackQuantity(item: JSONObject, title: String): Int? =
@@ -1282,11 +1359,17 @@ private fun ebayQuantityEvidence(item: JSONObject, title: String): QuantityEvide
   return mergeQuantityEvidence(base, described)
 }
 
-private suspend fun fetchEbayDetails(listing: EbayListing): EbayListing {
+private suspend fun fetchEbayDetails(listing: EbayListing,
+  deliveryZip: String = DEFAULT_DELIVERY_ZIP): EbayListing {
   if (!listing.listingId.matches(Regex("v1\\|[0-9]+\\|[0-9]+")))
     throw IllegalStateException("Missing valid eBay listing ID")
   val encoded = URLEncoder.encode(listing.listingId, "UTF-8")
-  val root = workerGet("ebay-item?itemId=$encoded", 20000)
+  require(deliveryZip.matches(Regex("[0-9]{5}")))
+  val root = workerGet("ebay-item?itemId=$encoded&zip=$deliveryZip", 20000)
+  val contextApplied = root.optJSONObject("flipFinderShipping")
+  if (contextApplied == null || contextApplied.optInt("shippingContextVersion", 0) < 1 ||
+      contextApplied.optString("deliveryZip", "") != deliveryZip)
+    throw IllegalStateException("Deploy the shipping-context Worker before scanning.")
   if (root.optString("itemId", "") != listing.listingId)
     throw IllegalStateException("eBay returned a different listing ID")
   val priceObject = root.optJSONObject("price")
@@ -1294,9 +1377,15 @@ private suspend fun fetchEbayDetails(listing: EbayListing): EbayListing {
     ?: listing.currency
   val price = priceObject?.optString("value", "")?.let { nonnegative(it) }
     ?: listing.price
-  val shipping = ebayShipping(root, currency) ?: listing.shipping.takeIf {
-    currency == listing.currency
+  val detailQuote = ebayShipping(root, currency, deliveryZip)
+  val summaryFallback = listing.shipping.takeIf {
+    currency == listing.currency && !detailQuote.pickupOnly && !detailQuote.locationMismatch &&
+      !listing.deliveryUnavailable
   }
+  val shipping = detailQuote.cost ?: summaryFallback
+  val quoteDescription = if (detailQuote.cost == null && summaryFallback != null)
+    "$currency ${"%.2f".format(Locale.US, summaryFallback)} (eBay search quote to ZIP $deliveryZip)"
+    else detailQuote.description
   val title = root.optString("title", "").ifBlank { listing.title }
   val detailModels = ebayModels(root)
   val summaryModels = listing.models.map { modelValue(it) }.toSet()
@@ -1312,8 +1401,8 @@ private suspend fun fetchEbayDetails(listing: EbayListing): EbayListing {
     condition = root.optString("condition", "").ifBlank { listing.condition },
     url = root.optString("itemWebUrl", "").ifBlank { listing.url },
     shipping = shipping,
-    shippingText = shipping?.let { "$currency " + "%.2f".format(Locale.US, it) }
-      ?: "Shipping unknown",
+    shippingText = quoteDescription,
+    deliveryUnavailable = detailQuote.pickupOnly || (shipping == null && listing.deliveryUnavailable),
     identifiers = ids, brand = brand, model = models.firstOrNull().orEmpty(),
     models = models,
     packQuantity = ebayPackQuantity(root, title) ?: listing.packQuantity,
@@ -1974,7 +2063,7 @@ private fun balancedCandidates(
 // existing round-robin category diversity. No extra network requests.
 private fun listingEvidence(listing: EbayListing, preferQuantity: Boolean): Int {
   if (listing.restricted || listing.choiceListing || listing.alternativeListing ||
-      listing.ambiguousLot || !isFactoryNew(listing) || listing.currency != "USD") return -100
+      listing.deliveryUnavailable || listing.ambiguousLot || !isFactoryNew(listing) || listing.currency != "USD") return -100
   var score = 0
   if (listing.identifiers.size == 1) score += 7
   if (knownValue(listing.brand).isNotBlank()) score += 2
@@ -2224,41 +2313,34 @@ private fun parseAmazonPriceResponse(first: JSONObject): AmazonPriceResult {
     lowestFba = sorted.firstOrNull { it.fulfillment == "FBA" }, offers = sorted)
 }
 
+private fun Deal.toSavedJson(): JSONObject = JSONObject()
+  .put("name", name).put("ebayPrice", ebayPrice).put("amazonPrice", amazonPrice)
+  .put("shipping", shipping).put("feePercent", feePercent).put("otherCosts", otherCosts)
+  .put("category", category).put("ebayUrl", ebayUrl).put("amazonUrl", amazonUrl)
+  .put("notes", notes).put("status", status).put("sourceKey", sourceKey)
+  .put("estimateAvailable", estimateAvailable)
+
+private fun savedDealFromJson(item: JSONObject): Deal = Deal(
+  item.optString("name", ""), item.optDouble("ebayPrice", 0.0), item.optDouble("amazonPrice", 0.0),
+  item.optDouble("shipping", 0.0), item.optDouble("feePercent", 15.0), item.optDouble("otherCosts", 0.0),
+  item.optString("category", "Other"), item.optString("ebayUrl", ""), item.optString("amazonUrl", ""),
+  item.optString("notes", ""), item.optString("status", "Watching"), item.optString("sourceKey", ""),
+  item.optBoolean("estimateAvailable", true))
+
 fun loadDeals(context: Context): MutableList<Deal> {
   val prefs = context.getSharedPreferences("FlipFinderDeals", Context.MODE_PRIVATE)
   val array = JSONArray(prefs.getString("deals", "[]") ?: "[]")
   val deals = mutableListOf<Deal>()
   for (i in 0 until array.length()) {
     val item = array.optJSONObject(i) ?: continue
-    deals.add(Deal(
-      item.optString("name", ""), item.optDouble("ebayPrice", 0.0),
-      item.optDouble("amazonPrice", 0.0), item.optDouble("shipping", 0.0),
-      item.optDouble("feePercent", 15.0), item.optDouble("otherCosts", 0.0),
-      item.optString("category", "Other"), item.optString("ebayUrl", ""),
-      item.optString("amazonUrl", ""), item.optString("notes", ""),
-      item.optString("status", "Watching")
-    ))
+    deals.add(savedDealFromJson(item))
   }
   return deals
 }
 
 fun saveDeals(context: Context, deals: List<Deal>) {
   val array = JSONArray()
-  deals.forEach { deal ->
-    val item = JSONObject()
-    item.put("name", deal.name)
-    item.put("ebayPrice", deal.ebayPrice)
-    item.put("amazonPrice", deal.amazonPrice)
-    item.put("shipping", deal.shipping)
-    item.put("feePercent", deal.feePercent)
-    item.put("otherCosts", deal.otherCosts)
-    item.put("category", deal.category)
-    item.put("ebayUrl", deal.ebayUrl)
-    item.put("amazonUrl", deal.amazonUrl)
-    item.put("notes", deal.notes)
-    item.put("status", deal.status)
-    array.put(item)
-  }
+  deals.forEach { array.put(it.toSavedJson()) }
   context.getSharedPreferences("FlipFinderDeals", Context.MODE_PRIVATE)
     .edit().putString("deals", array.toString()).apply()
 }
@@ -2456,6 +2538,7 @@ private data class KeepaHistory(
 )
 private class KeepaReadFailure(val publicMessage: String, val tokens: Int? = null,
   val retryMs: Long = 0L) : Exception(publicMessage)
+
 private fun keepaTimestamp(minutes: Long, now: Long): Long? {
   if (minutes !in 1L..100_000_000L) return null
   val timestamp = (minutes + 21_564_000L) * 60_000L
@@ -3312,7 +3395,7 @@ private fun CopyAsinLine(asin: String) {
 
 @Composable
 fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Unit, onUse: () -> Unit,
-  defaultPeriod: HistoryPeriod = HistoryPeriod.D90, targetPerPack: Double = 0.0) {
+  saved: Boolean, onSave: () -> Unit, defaultPeriod: HistoryPeriod = HistoryPeriod.D90, targetPerPack: Double = 0.0) {
   var matchExpanded by rememberSaveable { mutableStateOf(false) }
   var breakdownExpanded by rememberSaveable { mutableStateOf(false) }
   var priceHistoryExpanded by rememberSaveable { mutableStateOf(false) }
@@ -3540,6 +3623,7 @@ fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Un
       HorizontalDivider()
       CompactHeader("Historical Data", priceHistoryExpanded, { priceHistoryExpanded = !priceHistoryExpanded })
       if (priceHistoryExpanded) PriceHistoryPanel(result, defaultPeriod)
+      SaveDealAction(saved, onSave)
       if (result.hasEstimate && (expanded || breakdownExpanded)) Button(onClick = onUse, modifier = Modifier.fillMaxWidth()) {
         Text(if (result.basis == EstimateBasis.HISTORICAL) "Use historical estimate in calculator" else if (plan != null)
           "Use per-pack estimate in calculator" else "Use in calculator")
@@ -3640,7 +3724,8 @@ private data class ScanHistoryEntry(
   val image: String, val ebayTitle: String, val ebayUrl: String, val amazonUrl: String,
   val buyingTotal: Double, val sellingPerPack: Double?, val profitPerPack: Double?,
   val margin: Double?, val roi: Double?, val confidence: String, val basis: String,
-  val rank: Int?, val category: String, val quantity: String, val cash: Double?, val reason: String
+  val rank: Int?, val category: String, val quantity: String, val cash: Double?, val reason: String,
+  val dealSnapshot: Deal? = null
 )
 private fun ScanHistoryEntry.toJson(): JSONObject = JSONObject().put("key",key).put("timestamp",timestamp)
   .put("title",title).put("asin",asin).put("image",image).put("ebayTitle",ebayTitle)
@@ -3649,6 +3734,7 @@ private fun ScanHistoryEntry.toJson(): JSONObject = JSONObject().put("key",key).
   .put("margin",margin ?: JSONObject.NULL).put("roi",roi ?: JSONObject.NULL)
   .put("confidence",confidence).put("basis",basis).put("rank",rank ?: JSONObject.NULL)
   .put("category",category).put("quantity",quantity).put("cash",cash ?: JSONObject.NULL).put("reason",reason)
+  .put("dealSnapshot", dealSnapshot?.toSavedJson() ?: JSONObject.NULL)
 private fun scanHistoryPrefs(context: Context) =
   context.getSharedPreferences("FlipFinderScanHistory", Context.MODE_PRIVATE)
 private fun loadScanHistory(context: Context): List<ScanHistoryEntry> {
@@ -3666,7 +3752,8 @@ private fun loadScanHistory(context: Context): List<ScanHistoryEntry> {
       row.optString("asin"),row.optString("image"),row.optString("ebayTitle"),row.optString("ebayUrl"),
       row.optString("amazonUrl"),buying,values[0],values[1],values[2],values[3],
       row.optString("confidence"),basis,row.optInt("rank",0).takeIf { it > 0 },
-      row.optString("category"),row.optString("quantity"),values[4],row.optString("reason"))
+      row.optString("category"),row.optString("quantity"),values[4],row.optString("reason"),
+      row.optJSONObject("dealSnapshot")?.let { savedDealFromJson(it) })
   }
 }
 private fun persistScanHistory(context: Context, entries: List<ScanHistoryEntry>) {
@@ -3685,10 +3772,48 @@ private fun archiveEntry(row: ScannerDeal, timestamp: Long): ScanHistoryEntry? {
     row.margin.takeIf { priced }, row.roi.takeIf { priced }, row.matchConfidence.label,
     if (!priced) "No current offer" else if (row.basis == EstimateBasis.HISTORICAL) "Historical estimate" else "Price at scan",
     row.amazon.rank, row.category, row.quantityPlan?.let { "${it.ebayUnits} units → ${it.sellablePacks} × ${it.amazonUnits}-pack · ${it.leftovers} leftover" }.orEmpty(),
-    row.cashSurplus.takeIf { priced }, row.matchReason)
+    row.cashSurplus.takeIf { priced }, row.matchReason, row.toSavedDeal())
 }
+// Older history records contain landed cost, per-pack profit and the quantity label,
+// but not the original shipping/fee split. Preserve the archived arithmetic without
+// fabricating a referral percentage. New history records keep the exact deal snapshot.
+private fun ScanHistoryEntry.toSavedDeal(): Deal {
+  dealSnapshot?.let { return it.copy(sourceKey = key, status = "Watching") }
+  val quantityMatch = Regex("([0-9]+) units → ([0-9]+) × ([0-9]+)-pack · ([0-9]+) leftover").matchEntire(quantity)
+  val lotUnits = quantityMatch?.groupValues?.get(1)?.toIntOrNull()
+  val packUnits = quantityMatch?.groupValues?.get(3)?.toIntOrNull()
+  val quantityKnown = quantity.isBlank() || (lotUnits != null && packUnits != null && packUnits in 1..lotUnits)
+  val share = if (lotUnits != null && packUnits != null && quantityKnown) packUnits.toDouble() / lotUnits else 1.0
+  val allocated = buyingTotal * share
+  val sale = sellingPerPack
+  val net = profitPerPack
+  val combinedCosts = if (sale != null && net != null) sale - allocated - net else null
+  val priced = quantityKnown && sale != null && sale.isFinite() && sale >= 0.0 &&
+    combinedCosts != null && combinedCosts.isFinite() && combinedCosts >= -0.000001
+  val name = title + (if (quantityMatch != null && quantityKnown) " — per ${packUnits}-pack (allocated cost)" else "")
+  val notes = listOfNotNull("Archived ${timeLabel(timestamp)} · $basis · $confidence priority. Verify current prices and match.",
+    reason, quantity.takeIf { it.isNotBlank() }?.let { "$it. Full eBay lot cost ${money(buyingTotal)}." },
+    cash?.let { "Archived cash surplus after full lot cost: ${money(it)}." },
+    "Older archive: eBay cost already includes shipping; original shipping split and fee breakdown were not stored.",
+    if (priced) "Other costs combine archived fees and expenses to reproduce the original per-pack profit. Referral percentage is not separately known."
+    else "Unpriced watch only: complete missing selling price and fee information before calculating profit.").joinToString("\n")
+  return Deal(name, allocated, if (priced) sale ?: 0.0 else 0.0, 0.0, 0.0,
+    if (priced) (combinedCosts ?: 0.0).coerceAtLeast(0.0) else 0.0, category, ebayUrl, amazonUrl,
+    notes, "Watching", key, priced)
+}
+
 @Composable
-private fun ArchivedProductCard(entry: ScanHistoryEntry, expanded: Boolean, toggle: () -> Unit) {
+private fun SaveDealAction(saved: Boolean, onSave: () -> Unit) {
+  OutlinedButton(onClick = onSave, enabled = !saved, modifier = Modifier.fillMaxWidth()) {
+    Icon(Icons.Filled.Bookmark, contentDescription = null, modifier = Modifier.size(18.dp))
+    Spacer(Modifier.width(6.dp))
+    Text(if (saved) "Saved" else "Save Deal")
+  }
+}
+
+@Composable
+private fun ArchivedProductCard(entry: ScanHistoryEntry, expanded: Boolean, toggle: () -> Unit,
+  saved: Boolean, onSave: () -> Unit) {
   Card(Modifier.fillMaxWidth()) {
     Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
       Row(Modifier.fillMaxWidth().clickable(onClick = toggle), verticalAlignment = Alignment.CenterVertically,
@@ -3723,6 +3848,7 @@ private fun ArchivedProductCard(entry: ScanHistoryEntry, expanded: Boolean, togg
         ProductLink("Open eBay listing", entry.ebayUrl)
         ProductLink("Open Amazon product", entry.amazonUrl)
       }
+      SaveDealAction(saved, onSave)
     }
   }
 }
@@ -3974,7 +4100,8 @@ private data class ScanConfig(
   val automatic: Boolean, val recordHistory: Boolean, val retainHistoryDays: Int?,
   val fbaExtra: Double, val fbmExtra: Double,
   val autoReferralFees: Boolean = true, val adaptiveDiscovery: Boolean = true,
-  val dealTarget: Int = 0, val targetCriteria: ResultCriteria? = null, val amazonFirst: Boolean = false
+  val dealTarget: Int = 0, val targetCriteria: ResultCriteria? = null, val amazonFirst: Boolean = false,
+  val deliveryZip: String = DEFAULT_DELIVERY_ZIP
 )
 
 // One scan per process. UI can be recreated without restarting the scan.
@@ -4121,6 +4248,8 @@ private object ScanRuntime {
     var rateRetries = 0
     var ratePauses = 0
     var unknownShipping = 0
+    var pickupOnly = 0
+    var recoveredShipping = 0
     var identityRejected = 0
     var checked = 0
     var sampled = 0
@@ -4207,6 +4336,8 @@ private object ScanRuntime {
       catch (e: Exception) { throw IllegalStateException("Deploy the reverse-search Worker before using Amazon-first.", e) }
       if (capabilities.optInt("reverseSearchVersion", 0) < 1)
         throw IllegalStateException("Deploy the reverse-search Worker before using Amazon-first.")
+      if (capabilities.optInt("shippingContextVersion", 0) < 1)
+        throw IllegalStateException("Deploy the shipping-context Worker before scanning.")
       if (config.automatic) advanceReverseDiscovery(context, config.queries, config.adaptiveDiscovery)
       val groups = mutableListOf<List<ReverseCatalogCandidate>>()
       // Distinct product families are sampled first; do not assume a product's
@@ -4329,7 +4460,7 @@ private object ScanRuntime {
               if (code != null) exactSearches++
               if (bulk) lotSearches++
               ebayRequest(label) { searchEbayPage(query, DISCOVERY_PAGE_SIZE, 0,
-                reverse = true, gtin = code, maxPrice = max) }.also { searchCache[cacheKey] = it }
+                reverse = true, gtin = code, maxPrice = max, deliveryZip = config.deliveryZip) }.also { searchCache[cacheKey] = it }
             }
             processedAsins.add(product.asin)
             var promising = 0
@@ -4407,7 +4538,7 @@ private object ScanRuntime {
           val key = listingKey(summary)
           if (!checkedKeys.add(key)) continue
           searchMessage = "Amazon-first · verifying ${checked + 1}/${rows.size}: ${summary.title}"
-          val listing = try { ebayRequest("Verifying eBay listing ${checked + 1}") { fetchEbayDetails(summary) } }
+          val listing = try { ebayRequest("Verifying eBay listing ${checked + 1}") { fetchEbayDetails(summary, config.deliveryZip) } }
           catch (e: ScanStoppedException) { throw e }
           catch (e: CancellationException) { throw e }
           catch (e: Exception) {
@@ -4428,7 +4559,12 @@ private object ScanRuntime {
             continue
           }
           val shipping = listing.shipping
-          if (shipping == null) { unknownShipping++; learned.add(ScanCandidate(listing, source.category, "reverse|${discoveryKey(source)}")); continue }
+          if (shipping == null) {
+            if (listing.deliveryUnavailable) pickupOnly++ else unknownShipping++
+            learned.add(ScanCandidate(listing, source.category, "reverse|${discoveryKey(source)}"))
+            continue
+          }
+          if (summary.shipping == null) recoveredShipping++
           // Include all eligible catalog candidates in identity validation, even
           // unpriced alternatives. Only priced targets may become opportunities.
           val regular = listOfNotNull(findConfidentMatch(listing, products))
@@ -4492,7 +4628,8 @@ private object ScanRuntime {
       "$pricedAsins live offers, $withoutOffer without a current offer, $noBuyingRoom without buying room. " +
       "$ebayQueries eBay searches ($exactSearches exact barcode, $lotSearches bulk/quantity), ${summaryKeys.size} unique eBay summaries, " +
       "$checked of $candidateCount queued listings checked (cap $limit), $skippedSummary unsuitable summaries skipped, ${economicSkippedKeys.count { it !in checkedKeys }} impossible-price summaries skipped, ${maxOf(0, queuedSummaryCount - candidateCount)} lower-potential summaries not selected, $reusedSearches searches reused. " +
-      "$identityRejected identity/condition or unpriced-match rejections, $unknownShipping unknown shipping. " +
+      "$identityRejected identity/condition or unpriced-match rejections. Shipping to ZIP ${config.deliveryZip}: " +
+      "$recoveredShipping quotes recovered in details, $pickupOnly pickup-only, $unknownShipping unresolved. " +
       "Current-price funnel: ${matchedKeys.size} matched unique listings; ${uniquePositive.size} positive after full-lot cost; " +
       "${qualified.size} meet scan-start net/margin criteria (${confident.size} medium/high); ${scannerResults.count { it.quantityPlan != null }} profitable quantity-adjusted rows. " +
       "${visible.map { listingKey(it.ebay) }.distinct().size} unique listings visible at scan-start display filters. " +
@@ -4527,6 +4664,8 @@ private object ScanRuntime {
     searchMessage = "Searching eBay..."
     var checked = 0
     var noShipping = 0
+    var noDelivery = 0
+    var shippingRecovered = 0
     var notNew = 0
     var wrongCurrency = 0
     var noMatch = 0
@@ -4561,6 +4700,10 @@ private object ScanRuntime {
       }
     )
     try {
+      searchMessage = "Checking shipping-context Worker..."
+      val capabilities = recovery.request("Checking shipping-context Worker") { workerGet("capabilities") }
+      if (capabilities.optInt("shippingContextVersion", 0) < 1)
+        throw IllegalStateException("Deploy the shipping-context Worker before scanning.")
       withContext(Dispatchers.IO) {
         try { priceStore.prune(config.retainHistoryDays) }
         catch (e: Exception) { historyWarning = "Local market history unavailable: ${e.javaClass.simpleName}" }
@@ -4620,7 +4763,7 @@ private object ScanRuntime {
               searchPages++
               queriedStreams.add(query)
               val page = recovery.request("Discovering eBay — ${query.keyword}") {
-                searchEbayPage(query, pageSize, offset)
+                searchEbayPage(query, pageSize, offset, deliveryZip = config.deliveryZip)
               }
               if (stopRequested) break
               if (page.fingerprint.isNotBlank() && !fingerprints[index].add(page.fingerprint)) {
@@ -4743,11 +4886,13 @@ private object ScanRuntime {
             wrongCurrency++
             continue
           }
+          if (listing.deliveryUnavailable) { noDelivery++; continue }
+          val missingSummaryShipping = listing.shipping == null
           try {
             searchMessage = "$checking — fetching eBay product details"
             listing = recovery.request(if (targetMode) "Retrieving eBay details ($checked checked; round $activeScanRound)"
               else "Retrieving eBay details ($checked/$scanTotal)") {
-              fetchEbayDetails(listing)
+              fetchEbayDetails(listing, config.deliveryZip)
             }
             detailSuccesses++
           } catch (e: ScanStoppedException) {
@@ -4786,9 +4931,10 @@ private object ScanRuntime {
             continue
           }
           if (listing.shipping == null) {
-            noShipping++
+            if (listing.deliveryUnavailable) noDelivery++ else noShipping++
             continue
           }
+          if (missingSummaryShipping) shippingRecovered++
           try {
             val matches = findScannerMatches(
               listing, quantityMode, catalogCache, recovery,
@@ -4824,6 +4970,7 @@ private object ScanRuntime {
             }
           }
         }
+
         val byAsin = pending.groupBy { it.match.product.asin.uppercase(Locale.US) }
         suspend fun applyPrice(asin: String, pricing: AmazonPriceResult?, error: String = "") {
           val rows = byAsin[asin].orEmpty()
@@ -4974,7 +5121,7 @@ private object ScanRuntime {
         "${scannerResults.count { it.matchConfidence == MatchConfidence.LOW }} low), " +
         "${scannerResults.count { it.quantityPlan != null }} quantity-adjusted candidates, " +
         "$noMatch unmatched, " +
-        "$notNew non-New or unknown condition, $noShipping unknown shipping, " +
+        "$notNew non-New or unknown condition. Shipping to ZIP ${config.deliveryZip}: $shippingRecovered quotes recovered in details, $noDelivery pickup-only, $noShipping unresolved. " +
         "$wrongCurrency non-USD, $ambiguousListings ambiguous variants or mixed/uncertain lots, " +
         "$alternativeListings alternative/generic listings skipped, " +
         "$restrictedListings restricted listings skipped. " +
@@ -5462,6 +5609,7 @@ class MainActivity : ComponentActivity() {
         var autoReferralFees by remember { mutableStateOf(prefs.getBoolean("autoReferralFees", scannerFee.toDoubleOrNull() == AMAZON_FEE_PERCENT)) }
         var adaptiveDiscovery by remember { mutableStateOf(prefs.getBoolean("adaptiveDiscovery", true)) }
         var scannerOtherCosts by remember { mutableStateOf(setting("scannerOtherCosts", "0")) }
+        var deliveryZip by remember { mutableStateOf(setting("deliveryZip", DEFAULT_DELIVERY_ZIP)) }
         var scannerFbaExtra by remember { mutableStateOf(setting("scannerFbaExtra", "0")) }
         var scannerFbmExtra by remember { mutableStateOf(setting("scannerFbmExtra", "0")) }
         var showCurrentOpportunity by remember { mutableStateOf(prefs.getBoolean("showCurrentOpportunity", true)) }
@@ -5639,7 +5787,7 @@ class MainActivity : ComponentActivity() {
           ebayPriceRange.endInclusive, useMinimumProfit, minimumScannerProfit,
           useMinimumMargin, minimumScannerMargin, requireBothFilters, includeQuantityMatches,
           scannerSort, scannerSortDescending, filterMinimumProfit, filterMinimumROI,
-          filterCategory, sortDescending, targetProfit, scannerFbaExtra, scannerFbmExtra,
+          filterCategory, sortDescending, targetProfit, scannerFbaExtra, scannerFbmExtra, deliveryZip,
           showCurrentOpportunity, showHistoricalOpportunity, showNoOffer, historyPeriod,
           recordHistory, retainLifetime, useRankFilter, maxRank
         )
@@ -5677,6 +5825,7 @@ class MainActivity : ComponentActivity() {
               .putString("filterCategory", filterCategory)
               .putBoolean("savedSortDescending", sortDescending)
               .putString("targetProfit", targetProfit)
+              .putString("deliveryZip", deliveryZip)
               .putString("scannerFbaExtra", scannerFbaExtra)
               .putString("scannerFbmExtra", scannerFbmExtra)
               .putBoolean("showCurrentOpportunity", showCurrentOpportunity)
@@ -5735,10 +5884,15 @@ class MainActivity : ComponentActivity() {
           saveDeals(context, savedDeals)
         }
 
-        fun isDuplicate(candidate: Deal): Boolean = savedDeals.any {
-          it.name.trim().equals(candidate.name.trim(), true) &&
-            it.ebayPrice == candidate.ebayPrice &&
-            it.amazonPrice == candidate.amazonPrice
+        fun isDuplicate(candidate: Deal): Boolean = savedDeals.any { sameSavedDeal(it, candidate) }
+
+        fun saveScanDeal(candidate: Deal) {
+          if (isDuplicate(candidate)) {
+            Toast.makeText(context, "Deal already saved", Toast.LENGTH_SHORT).show()
+          } else {
+            persist(savedDeals + candidate)
+            Toast.makeText(context, "Deal saved", Toast.LENGTH_SHORT).show()
+          }
         }
 
         val currentEbay = nonnegative(ebayPrice)
@@ -5757,12 +5911,14 @@ class MainActivity : ComponentActivity() {
         )
 
         val filteredDeals = savedDeals.filter { deal ->
-          deal.profit >= (finiteNumber(filterMinimumProfit) ?: 0.0) &&
-            deal.roi >= (finiteNumber(filterMinimumROI) ?: 0.0) &&
+          (!deal.estimateAvailable || (deal.profit >= (finiteNumber(filterMinimumProfit) ?: 0.0) &&
+            deal.roi >= (finiteNumber(filterMinimumROI) ?: 0.0))) &&
             (filterCategory == "All Categories" || deal.category == filterCategory)
         }.let {
-          if (sortDescending) it.sortedByDescending { d -> d.profit }
-          else it.sortedBy { d -> d.profit }
+          val priced = it.filter { d -> d.estimateAvailable }
+          val unpriced = it.filterNot { d -> d.estimateAvailable }
+          (if (sortDescending) priced.sortedByDescending { d -> d.profit }
+          else priced.sortedBy { d -> d.profit }) + unpriced
         }
 
         val currentCriteria = ResultCriteria(useBuyingPriceRange, ebayPriceRange, useMinimumProfit, minimumScannerProfit,
@@ -5918,6 +6074,7 @@ class MainActivity : ComponentActivity() {
                       if (!filtersExpanded) {
                         Text(listOfNotNull(if (useBuyingPriceRange) "${money(ebayPriceRange.start.toDouble())}–${money(ebayPriceRange.endInclusive.toDouble())}" else "Any price",
                           if (quantityOnly) "Quantity only" else if (includeQuantityMatches) "Quantity on" else "Quantity off",
+                          "ZIP $deliveryZip",
                           if (useMinimumProfit) "Profit ≥ ${money(finiteNumber(minimumScannerProfit) ?: 0.0)}" else null,
                           if (useMinimumMargin) "Margin ≥ ${percent(finiteNumber(minimumScannerMargin) ?: 0.0)}" else null).joinToString(" · "),
                           style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(bottom = 4.dp))
@@ -5932,6 +6089,14 @@ class MainActivity : ComponentActivity() {
                           RangeSlider(value = ebayPriceRange, onValueChange = { ebayPriceRange = it }, valueRange = 0f..500f, steps = 99)
                         }
                         HorizontalDivider()
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                          OutlinedTextField(value = deliveryZip, onValueChange = { input ->
+                            deliveryZip = input.filter { it in '0'..'9' }.take(5)
+                          }, label = { Text("Delivery ZIP code") }, enabled = !scanning,
+                            singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            isError = deliveryZip.length != 5, modifier = Modifier.weight(1f))
+                          HelpTip("Delivery ZIP", "Use the five-digit US destination where you receive the eBay order. eBay uses it for delivery eligibility and calculated shipping quotes. Unknown shipping is never treated as free.")
+                        }
                         Row(verticalAlignment = Alignment.CenterVertically) {
                           Text("Estimated Costs", style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
                           HelpTip("Estimated Costs", "Automatic referral estimates use the public US category schedule, inferred from catalog category names. The fee category may differ. Tier thresholds, per-sale minimums and media closing fees are modeled where recognized. Unknown categories use the fallback rate. Fulfillment and other costs are manual estimates per Amazon pack.")
@@ -6033,12 +6198,14 @@ class MainActivity : ComponentActivity() {
                           ScanRuntime.searchMessage = "Amazon-first uses live Amazon offers. Enable Currently profitable in Opportunity Types."
                         } else if (continuousTarget && !(showCurrentOpportunity || showHistoricalOpportunity || showNoOffer)) {
                           ScanRuntime.searchMessage = "Select at least one opportunity type for target mode."
+                        } else if (!deliveryZip.matches(Regex("[0-9]{5}"))) {
+                          ScanRuntime.searchMessage = "Enter your five-digit delivery ZIP in Scan Filters."
                         } else if (feeRate == null || extraCosts == null || fbaExtra == null || fbmExtra == null) {
                           ScanRuntime.searchMessage = "Enter a fee from 0–100% and nonnegative other costs."
                         } else {
                           if (ScanRuntime.start(context, ScanConfig(queries, limit, quantityMode, feeRate, extraCosts,
                               mode, recordHistory, if (retainLifetime) null else 365, fbaExtra, fbmExtra, autoReferralFees, adaptiveDiscovery,
-                              if (continuousTarget) targetDealCount else 0, currentCriteria, amazonFirst))) {
+                              if (continuousTarget) targetDealCount else 0, currentCriteria, amazonFirst, deliveryZip))) {
                             if (Build.VERSION.SDK_INT >= 33 &&
                               context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED &&
                               !prefs.getBoolean("notificationPermissionAsked", false)) {
@@ -6130,8 +6297,11 @@ class MainActivity : ComponentActivity() {
                     visibleScannerResults.take(resultDisplayLimit).forEach { result ->
                       val resultKey = listingKey(result.ebay) + "|" + result.amazon.asin
                       key(resultKey) {
+                        val candidate = result.toSavedDeal()
                         ScannerResultCard(
                           result = result,
+                          saved = isDuplicate(candidate),
+                          onSave = { saveScanDeal(candidate) },
                           defaultPeriod = historyPeriod,
                           targetPerPack = if (useMinimumProfit) finiteNumber(minimumScannerProfit) ?: 0.0 else currentTarget ?: 0.0,
                           expanded = expandedResults[resultKey] == true,
@@ -6205,8 +6375,10 @@ class MainActivity : ComponentActivity() {
                     if (scanHistory.isEmpty()) Text("No successful product results archived yet.", style = MaterialTheme.typography.bodySmall)
                     scanHistory.take(historyDisplayLimit).forEach { entry ->
                       key(entry.key) {
+                        val candidate = entry.toSavedDeal()
                         ArchivedProductCard(entry, historyEntryExpanded[entry.key] == true,
-                          { historyEntryExpanded[entry.key] = historyEntryExpanded[entry.key] != true })
+                          { historyEntryExpanded[entry.key] = historyEntryExpanded[entry.key] != true },
+                          saved = isDuplicate(candidate), onSave = { saveScanDeal(candidate) })
                       }
                     }
                     if (scanHistory.size > historyDisplayLimit) {
@@ -6520,12 +6692,14 @@ class MainActivity : ComponentActivity() {
                   // -----------------------------------------------------
                   CompactHeader("Dashboard", dashboardExpanded, { dashboardExpanded = !dashboardExpanded }, "${savedDeals.size} deals")
                   if (dashboardExpanded) {
-                  val totalProfit = savedDeals.sumOf { it.profit }
-                  val averageProfit = if (savedDeals.isNotEmpty()) totalProfit / savedDeals.size else 0.0
-                  val bestDeal = savedDeals.maxByOrNull { it.profit }
+                  val pricedDeals = savedDeals.filter { it.estimateAvailable }
+                  val totalProfit = pricedDeals.sumOf { it.profit }
+                  val averageProfit = if (pricedDeals.isNotEmpty()) totalProfit / pricedDeals.size else 0.0
+                  val bestDeal = pricedDeals.maxByOrNull { it.profit }
                   Card {
                     Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                       Text("Saved deals: ${savedDeals.size}")
+                      if (pricedDeals.size < savedDeals.size) Text("${savedDeals.size - pricedDeals.size} unpriced watching deals excluded from profit estimates.")
                       Text("Average estimated profit: ${money(averageProfit)}")
                       Text("Potential total profit: ${money(totalProfit)}")
                       Text("Best deal: ${bestDeal?.name ?: "None"}")
@@ -6544,10 +6718,10 @@ class MainActivity : ComponentActivity() {
                       "Score", "Status", "eBay URL", "Amazon URL", "Notes")
                       .joinToString(",") { csvCell(it) }
                     val rows = savedDeals.joinToString("\n") { d ->
-                      listOf(d.name, d.category, d.ebayPrice.toString(), d.amazonPrice.toString(),
-                        d.shipping.toString(), d.feePercent.toString(), d.otherCosts.toString(),
-                        "%.2f".format(Locale.US, d.profit), "%.2f".format(Locale.US, d.margin),
-                        "%.2f".format(Locale.US, d.roi), d.score.toString(), d.status,
+                      listOf(d.name, d.category, d.ebayPrice.toString(), if (d.estimateAvailable) d.amazonPrice.toString() else "",
+                        d.shipping.toString(), if (d.estimateAvailable) d.feePercent.toString() else "", if (d.estimateAvailable) d.otherCosts.toString() else "",
+                        if (d.estimateAvailable) "%.2f".format(Locale.US, d.profit) else "", if (d.estimateAvailable) "%.2f".format(Locale.US, d.margin) else "",
+                        if (d.estimateAvailable) "%.2f".format(Locale.US, d.roi) else "", if (d.estimateAvailable) d.score.toString() else "", d.status,
                         d.ebayUrl, d.amazonUrl, d.notes).joinToString(",") { csvCell(it) }
                     }
                     csvContent = header + "\n" + rows
@@ -6577,14 +6751,18 @@ class MainActivity : ComponentActivity() {
                         Text(deal.name, style = MaterialTheme.typography.titleMedium)
                         Text("Category: ${deal.category}")
                         Text("Status: ${deal.status}")
-                        Text("Estimated profit: ${money(deal.profit)}")
-                        Text("Margin: ${percent(deal.margin)}")
-                        Text("ROI: ${percent(deal.roi)}")
-                        Text("Opportunity score: ${deal.score}/100")
-                        val meetsTargets = deal.profit >= (finiteNumber(minimumScannerProfit) ?: 10.0) &&
-                          deal.roi >= (finiteNumber(filterMinimumROI) ?: 0.0)
-                        Text(if (meetsTargets) "Meets your scanner profit and ROI targets"
-                          else "Below your scanner profit or ROI target")
+                        if (deal.estimateAvailable) {
+                          Text("Estimated profit: ${money(deal.profit)}")
+                          Text("Margin: ${percent(deal.margin)}")
+                          Text("ROI: ${percent(deal.roi)}")
+                          Text("Opportunity score: ${deal.score}/100")
+                          val meetsTargets = deal.profit >= (finiteNumber(minimumScannerProfit) ?: 10.0) &&
+                            deal.roi >= (finiteNumber(filterMinimumROI) ?: 0.0)
+                          Text(if (meetsTargets) "Meets your scanner profit and ROI targets"
+                            else "Below your scanner profit or ROI target")
+                        } else {
+                          Text("Unpriced · watching only. Edit to enter current selling price and costs.")
+                        }
                         ProductLink("Open eBay listing", deal.ebayUrl)
                         ProductLink("Open Amazon product", deal.amazonUrl)
                         if (deal.notes.isNotBlank()) Text("Notes: ${deal.notes}")
@@ -6603,10 +6781,10 @@ class MainActivity : ComponentActivity() {
                             editName = deal.name
                             editCategory = deal.category
                             editEbay = deal.ebayPrice.toString()
-                            editAmazon = deal.amazonPrice.toString()
+                            editAmazon = if (deal.estimateAvailable) deal.amazonPrice.toString() else ""
                             editShipping = deal.shipping.toString()
-                            editFee = deal.feePercent.toString()
-                            editOther = deal.otherCosts.toString()
+                            editFee = if (deal.estimateAvailable) deal.feePercent.toString() else ""
+                            editOther = if (deal.estimateAvailable) deal.otherCosts.toString() else ""
                             editEbayUrl = deal.ebayUrl
                             editAmazonUrl = deal.amazonUrl
                             editNotes = deal.notes
@@ -6619,7 +6797,7 @@ class MainActivity : ComponentActivity() {
                     }
                   }
                   if (savedDeals.isEmpty()) {
-                    Text("No saved deals yet. Use the calculator to add your first deal.")
+                    Text("No saved deals yet. Save a search result, history result or calculator deal.")
                   }
                   }
                       } // Saved page
@@ -6801,7 +6979,8 @@ class MainActivity : ComponentActivity() {
                   fee != null && extra != null) {
                   val updated = savedDeals.toMutableList()
                   updated[index] = Deal(editName, buy, sale, ship, fee, extra,
-                    editCategory, editEbayUrl, editAmazonUrl, editNotes, editStatus)
+                    editCategory, editEbayUrl, editAmazonUrl, editNotes, editStatus,
+                    sourceKey = if (editEbayUrl == old.ebayUrl && editAmazonUrl == old.amazonUrl) old.sourceKey else "", estimateAvailable = true)
                   persist(updated)
                   editingDeal = null
                 } else {
@@ -6870,5 +7049,3 @@ class MainActivity : ComponentActivity() {
     setContentView(scroll)
   }
 }
-
-
