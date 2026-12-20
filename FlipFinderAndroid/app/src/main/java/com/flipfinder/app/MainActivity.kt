@@ -108,6 +108,9 @@ private val excludedResearchProduct = Regex(
   RegexOption.IGNORE_CASE)
 private fun excludedResearchTitle(value: String): Boolean = excludedResearchProduct.containsMatchIn(value)
 private val scanSizes = listOf(10, 20, 30, 50, 100, 200, 300, 500)
+private val targetDealSizes = listOf(5, 10, 25, 50, 100)
+private val targetScanCaps = listOf(50, 100, 200, 300, 500)
+private const val TARGET_SCAN_WAVE_SIZE = 10
 private const val EBAY_PAGE_MAX = 50
 private const val SCAN_WAVE_SIZE = 50
 private const val RESULT_DISPLAY_STEP = 10
@@ -2973,24 +2976,61 @@ private fun PriceHistoryPanel(result: ScannerDeal, defaultPeriod: HistoryPeriod)
 }
 
 @Composable
+private fun ComparisonRow(label: String, ebay: String, amazon: String, heading: Boolean = false) {
+  Row(Modifier.fillMaxWidth().padding(vertical = 3.dp), horizontalArrangement = Arrangement.spacedBy(8.dp),
+    verticalAlignment = Alignment.Top) {
+    Text(label, modifier = Modifier.weight(0.85f), style = MaterialTheme.typography.labelMedium,
+      color = MaterialTheme.colorScheme.onSurfaceVariant)
+    for (value in listOf(ebay, amazon)) {
+      Text(value.ifBlank { "—" }, modifier = Modifier.weight(1f),
+        style = if (heading) MaterialTheme.typography.titleSmall else MaterialTheme.typography.bodySmall,
+        fontWeight = if (heading) FontWeight.SemiBold else FontWeight.Normal)
+    }
+  }
+}
+
+@Composable
+private fun DetailLine(label: String, value: String, prominent: Boolean = false,
+  color: Color = Color.Unspecified) {
+  Row(Modifier.fillMaxWidth().padding(vertical = 2.dp), horizontalArrangement = Arrangement.spacedBy(10.dp),
+    verticalAlignment = Alignment.Top) {
+    Text(label, modifier = Modifier.weight(1.2f),
+      style = if (prominent) MaterialTheme.typography.titleSmall else MaterialTheme.typography.bodySmall)
+    Text(value.ifBlank { "—" }, modifier = Modifier.weight(0.8f), textAlign = TextAlign.End,
+      style = if (prominent) MaterialTheme.typography.titleMedium else MaterialTheme.typography.bodySmall,
+      fontWeight = if (prominent) FontWeight.SemiBold else FontWeight.Normal, color = color)
+  }
+}
+
+@Composable
 fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Unit, onUse: () -> Unit,
   defaultPeriod: HistoryPeriod = HistoryPeriod.D90, targetPerPack: Double = 0.0) {
   var matchExpanded by rememberSaveable { mutableStateOf(false) }
   var breakdownExpanded by rememberSaveable { mutableStateOf(false) }
   var priceHistoryExpanded by rememberSaveable { mutableStateOf(false) }
+  var identifiersExpanded by rememberSaveable { mutableStateOf(false) }
+  var offerExpanded by rememberSaveable { mutableStateOf(false) }
+  var ranksExpanded by rememberSaveable { mutableStateOf(false) }
   val plan = result.quantityPlan
+  val lowest = result.pricing.lowestOffer
   val confidenceColor = when (result.matchConfidence) {
     MatchConfidence.HIGH -> Color(0xFF4ADE80)
     MatchConfidence.MEDIUM -> Color(0xFFFBBF24)
     MatchConfidence.LOW -> MaterialTheme.colorScheme.error
   }
   val profitColor = if (result.profit >= 0) Color(0xFF4ADE80) else MaterialTheme.colorScheme.error
+  val ebayUnits = (plan?.ebayUnits ?: result.ebay.quantityEvidence.count ?: result.ebay.packQuantity)?.toString() ?: "Unknown"
+  val amazonUnits = (plan?.amazonUnits ?: result.amazon.quantityEvidence.count ?: result.amazon.packQuantity)?.toString() ?: "Unknown"
+  val estimateLabel = when (result.basis) {
+    EstimateBasis.CURRENT -> "Current price"
+    EstimateBasis.HISTORICAL -> "Historical estimate"
+    EstimateBasis.UNPRICED -> "Unpriced"
+  }
   Card(Modifier.fillMaxWidth()) {
-    Column(Modifier.padding(start = 12.dp, end = 12.dp, top = 5.dp, bottom = 9.dp),
-      verticalArrangement = Arrangement.spacedBy(5.dp)) {
-      // Confidence and its independent dropdown are always at the top left.
+    Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+      // Keep confidence accessible without turning the card into a long list of repeated titles.
       Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Row(Modifier.heightIn(min = 40.dp).clickable(role = Role.Button, onClick = { matchExpanded = !matchExpanded }),
+        Row(Modifier.heightIn(min = 36.dp).clickable(role = Role.Button, onClick = { matchExpanded = !matchExpanded }),
           verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
           Text(result.matchConfidence.label, color = confidenceColor,
             style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
@@ -2999,25 +3039,20 @@ fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Un
             tint = confidenceColor, modifier = Modifier.size(18.dp))
         }
         Spacer(Modifier.weight(1f))
-        Text(when {
-          result.pricing.noCurrentOffer -> "No current offer"
-          result.basis == EstimateBasis.HISTORICAL -> "Historical opportunity"
-          plan != null -> "Quantity adjusted"
-          else -> "Current opportunity"
-        }, style = MaterialTheme.typography.labelSmall,
-          color = if (result.basis != EstimateBasis.CURRENT) Color(0xFFFBBF24) else MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(estimateLabel, style = MaterialTheme.typography.labelMedium,
+          color = if (result.basis == EstimateBasis.CURRENT) MaterialTheme.colorScheme.onSurfaceVariant else Color(0xFFFBBF24))
       }
       if (matchExpanded) {
-        Text(result.matchReason, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium)
-        Text("eBay: ${result.ebay.title}", style = MaterialTheme.typography.bodySmall)
-        Text("Amazon: ${result.amazon.title}", style = MaterialTheme.typography.bodySmall)
-        if (primaryModelConflict(result.ebay, result.amazon)) Text("Primary model numbers differ. Verify the exact product.",
-          color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
-        if (plan != null) Text("Verify identical units and correct retail pack quantity. Alternatives for the same eBay lot cannot be added together.",
-          color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
-        Text("Verify exact size, edition, condition, identifier, packaging and eligibility. Prices and actual costs can change.",
-          style = MaterialTheme.typography.bodySmall)
-        HorizontalDivider()
+        Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainerLowest,
+          MaterialTheme.shapes.small).padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+          Text(result.matchReason, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium)
+          if (primaryModelConflict(result.ebay, result.amazon))
+            Text("Primary model numbers differ. Verify the exact product.",
+              color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+          if (plan != null) Text("Verify identical units and exact retail packaging. Alternative comparisons for one lot cannot be added together.",
+            color = Color(0xFFFBBF24), style = MaterialTheme.typography.bodySmall)
+          Text("Full titles, identifiers and variants are in Listing comparison.", style = MaterialTheme.typography.labelSmall)
+        }
       }
       Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         if (result.amazon.imageUrl.isNotBlank()) AsyncImage(model = result.amazon.imageUrl,
@@ -3025,141 +3060,181 @@ fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Un
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
           Text(result.amazon.title, style = MaterialTheme.typography.titleSmall, maxLines = 3, overflow = TextOverflow.Ellipsis)
           val rank = result.amazon.mainCategoryRanks.firstOrNull()
-          Text(if (rank != null) "#${String.format(Locale.US, "%,d", rank.rank)} · ${rank.category}" else "Main rank unavailable",
-            style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
-            maxLines = 2, overflow = TextOverflow.Ellipsis)
+          if (rank == null) Text("Main rank unavailable", style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant)
+          else {
+            Text("#${String.format(Locale.US, "%,d", rank.rank)}", style = MaterialTheme.typography.labelMedium)
+            Text(rank.category, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+              maxLines = 2, overflow = TextOverflow.Ellipsis)
+          }
         }
       }
+
       if (result.hasEstimate) {
-        MetricLine(if (result.basis == EstimateBasis.HISTORICAL) "Historical potential (${result.historyPeriod.label})" else "Hypothetical profit",
-          money(result.profit), true, profitColor)
-        Text("Margin ${percent(result.margin)}  ·  ROI ${percent(result.roi)}",
-          style = MaterialTheme.typography.bodyMedium, maxLines = 1)
+        DetailLine(if (plan != null) "Estimated profit / complete packs" else "Estimated net profit", money(result.profit), true, profitColor)
+        if (plan != null) DetailLine("Profit / Amazon pack", money(result.profitPerSale), color = profitColor)
+        Text("Margin ${percent(result.margin)}  ·  ROI ${percent(result.roi)}", style = MaterialTheme.typography.bodySmall)
         val warnings = listOfNotNull(
           if (result.fulfillmentCostMissing) "Fulfillment cost not included" else null,
-          if (result.autoReferralFees && !result.inferredReferral) "Fallback referral rate" else null)
-        if (warnings.isNotEmpty()) Text(warnings.joinToString(" · "),
-          style = MaterialTheme.typography.labelSmall, color = Color(0xFFFBBF24))
-        if (result.basis == EstimateBasis.HISTORICAL) {
-          MetricLine("Historical median / pack", money(result.sellingPrice / result.sales))
-          val current = result.pricing.lowestOffer
-          if (current != null) MetricLine("Current profit", money(result.atPrice(current.totalPrice, EstimateBasis.CURRENT, current.fulfillment).profit))
-          else Text("No current offer returned; estimate uses earlier prices.", color = Color(0xFFFBBF24), style = MaterialTheme.typography.bodySmall)
-        }
-      } else Text("Unpriced · no usable historical estimate", color = Color(0xFFFBBF24), style = MaterialTheme.typography.bodyMedium)
+          if (result.autoReferralFees && !result.inferredReferral) "Fallback referral rate" else null,
+          if (result.cashSurplus <= 0.0 && plan != null) "Full-lot cash surplus is not positive" else null)
+        if (warnings.isNotEmpty()) Text(warnings.joinToString(" · "), style = MaterialTheme.typography.labelSmall,
+          color = Color(0xFFFBBF24))
+      } else {
+        Text("Profit unavailable", style = MaterialTheme.typography.titleMedium, color = Color(0xFFFBBF24))
+        Text("No current offer or usable historical price for this comparison.", style = MaterialTheme.typography.bodySmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant)
+      }
 
-      HorizontalDivider()
+      // Two equally sized tiles make the price bases obvious without expanding anything.
       Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-          Text(if (plan != null) "eBay · ${plan.ebayUnits} units" else "eBay", style = MaterialTheme.typography.labelMedium)
-          Text(money(result.buyingTotal), style = MaterialTheme.typography.titleMedium)
-          Text("With shipping", style = MaterialTheme.typography.labelSmall)
+        Column(Modifier.weight(1f).background(MaterialTheme.colorScheme.surfaceContainerLowest,
+          MaterialTheme.shapes.small).padding(9.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+          Text("eBay · total lot", style = MaterialTheme.typography.labelMedium)
+          Text(money(result.buyingTotal), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+          Text("$ebayUnits units · shipping included", style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-          Text(if (plan != null) "Amazon · ${plan.amazonUnits}/pack" else "Amazon", style = MaterialTheme.typography.labelMedium)
-          Text(result.pricing.lowestOffer?.let { money(it.totalPrice) } ?: "Unavailable", style = MaterialTheme.typography.titleMedium)
-          Text(if (plan != null) "Per pack · live offer" else "Lowest New offer", style = MaterialTheme.typography.labelSmall)
+        Column(Modifier.weight(1f).background(MaterialTheme.colorScheme.surfaceContainerLowest,
+          MaterialTheme.shapes.small).padding(9.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+          Text("Amazon · per pack", style = MaterialTheme.typography.labelMedium)
+          Text(if (result.hasEstimate) money(result.sellingPrice / result.sales) else "Unavailable",
+            style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+          Text(when (result.basis) {
+            EstimateBasis.HISTORICAL -> "Historical median · ${result.historyPeriod.label}"
+            EstimateBasis.CURRENT -> "${lowest?.fulfillment ?: "Unknown"} · shipping included"
+            EstimateBasis.UNPRICED -> "No current price returned"
+          }, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+          Text("$amazonUnits units / pack", style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
       }
       if (plan != null) {
-        MetricLine("Sellable packs", "${plan.sellablePacks}" + (if (plan.leftovers > 0) " · ${plan.leftovers} leftover" else ""))
-        if (result.hasEstimate) {
-          MetricLine("Profit per pack", money(result.profitPerSale), color = if (result.profitPerSale < 0)
-            MaterialTheme.colorScheme.error else Color(0xFF4ADE80))
-          MetricLine("Cash after full lot cost", money(result.cashSurplus),
-            color = if (result.cashSurplus < 0) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface)
+        Text("${plan.ebayUnits} units → ${plan.sellablePacks} complete Amazon packs" +
+          (if (plan.leftovers > 0) " · ${plan.leftovers} leftover" else ""),
+          style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Medium)
+        if (result.hasEstimate) DetailLine("Cash after full lot cost", money(result.cashSurplus),
+          color = if (result.cashSurplus < 0) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface)
+      }
+
+      HorizontalDivider()
+      CompactHeader("Listing comparison", expanded, onExpand)
+      if (expanded) {
+        // Full titles get the full available width instead of being squeezed into table cells.
+        Text("eBay listing", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelMedium)
+        Text(result.ebay.title, style = MaterialTheme.typography.bodyMedium)
+        Spacer(Modifier.height(2.dp))
+        Text("Amazon match", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelMedium)
+        Text(result.amazon.title, style = MaterialTheme.typography.bodyMedium)
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+          Column(Modifier.weight(1f)) { ProductLink("Open eBay listing", result.ebay.url) }
+          Column(Modifier.weight(1f)) { ProductLink("Open Amazon product", result.amazon.url) }
         }
+        Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainerLowest,
+          MaterialTheme.shapes.small).padding(8.dp), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+          ComparisonRow("", "eBay lot", "Amazon pack", heading = true)
+          HorizontalDivider()
+          ComparisonRow("Condition", result.ebay.condition, if (lowest != null) "New offer" else "No offer returned")
+          ComparisonRow("Brand", result.ebay.brand, result.amazon.brand)
+          ComparisonRow("Units", ebayUnits, amazonUnits)
+          if (result.ebay.pieceCount != null || result.amazon.pieceCount != null)
+            ComparisonRow("Pieces", result.ebay.pieceCount?.toString().orEmpty(), result.amazon.pieceCount?.toString().orEmpty())
+          HorizontalDivider()
+          ComparisonRow("Item price", money(result.ebay.price), lowest?.let { money(it.listingPrice) }.orEmpty())
+          ComparisonRow("Shipping", result.ebay.shipping?.let { money(it) } ?: "Unknown", lowest?.let { money(it.shipping) }.orEmpty())
+          ComparisonRow("Live total", money(result.buyingTotal), lowest?.let { money(it.totalPrice) } ?: "Unavailable")
+          if (result.basis == EstimateBasis.HISTORICAL)
+            ComparisonRow("Historical / pack", "—", money(result.sellingPrice / result.sales))
+        }
+        Text("Search category: ${result.category}", style = MaterialTheme.typography.labelSmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant)
+        if (!result.ebay.detailed) Text("eBay detail lookup unavailable.", style = MaterialTheme.typography.labelSmall, color = Color(0xFFFBBF24))
+        if (result.amazon.quantityPlanTitleCount() != null && result.amazon.quantityEvidence.count == result.amazon.quantityPlanTitleCount())
+          Text("Amazon pack size is inferred from title wording.", style = MaterialTheme.typography.labelSmall, color = Color(0xFFFBBF24))
+
+        CompactHeader("Identifiers & variants", identifiersExpanded, { identifiersExpanded = !identifiersExpanded })
+        if (identifiersExpanded) {
+          DetailLine("Amazon ASIN", result.amazon.asin)
+          ComparisonRow("", "eBay lot", "Amazon pack", heading = true)
+          ComparisonRow("GTIN", result.ebay.identifiers.joinToString("\n"), result.amazon.identifiers.joinToString("\n"))
+          ComparisonRow("Model / MPN", result.ebay.model, result.amazon.model)
+          val ebayModelRefs = otherModelReferences(result.ebay.model, result.ebay.models)
+          val modelRefs = otherModelReferences(result.amazon.model, result.amazon.models)
+          if (ebayModelRefs.isNotEmpty() || modelRefs.isNotEmpty())
+            ComparisonRow("Other models", ebayModelRefs.joinToString("\n"), modelRefs.joinToString("\n"))
+          if (result.ebay.color.isNotBlank() || result.amazon.color.isNotBlank())
+            ComparisonRow("Color", result.ebay.color, result.amazon.color)
+          if (result.ebay.size.isNotBlank() || result.amazon.size.isNotBlank())
+            ComparisonRow("Size", result.ebay.size, result.amazon.size)
+        }
+        CompactHeader("Amazon sales ranks", ranksExpanded, { ranksExpanded = !ranksExpanded })
+        if (ranksExpanded) AmazonRankLines(result.amazon)
+        CompactHeader("Amazon offer details", offerExpanded, { offerExpanded = !offerExpanded },
+          "${result.pricing.offerCount} returned")
+        if (offerExpanded) {
+          if (result.pricing.noCurrentOffer)
+            Text("No current offer returned. This is not proof that all sellers are absent.", style = MaterialTheme.typography.bodySmall)
+          if (lowest != null) DetailLine("Lowest New offer · ${lowest.fulfillment}", money(lowest.totalPrice))
+          val fba = result.pricing.lowestFba
+          val fbm = result.pricing.lowestFbm
+          if (fba != null || fbm != null) {
+            val fbaScenario = fba?.let { result.atPrice(it.totalPrice, EstimateBasis.CURRENT, "FBA") }
+            val fbmScenario = fbm?.let { result.atPrice(it.totalPrice, EstimateBasis.CURRENT, "FBM") }
+            ComparisonRow("", "FBA", "FBM", heading = true)
+            ComparisonRow("Price / pack", fba?.let { money(it.totalPrice) }.orEmpty(), fbm?.let { money(it.totalPrice) }.orEmpty())
+            ComparisonRow("Profit / pack", fbaScenario?.let { money(it.profitPerSale) }.orEmpty(), fbmScenario?.let { money(it.profitPerSale) }.orEmpty())
+            if (fbaScenario?.fulfillmentCostMissing == true || fbmScenario?.fulfillmentCostMissing == true)
+              Text("Entered fulfillment costs may be incomplete.", style = MaterialTheme.typography.labelSmall, color = Color(0xFFFBBF24))
+          }
+          result.pricing.featuredPrice?.let { DetailLine("Featured offer reference", money(it)) }
+          if (result.basis == EstimateBasis.HISTORICAL && lowest != null)
+            DetailLine("Current profit / pack", money(result.atPrice(lowest.totalPrice, EstimateBasis.CURRENT, lowest.fulfillment).profitPerSale))
+        }
+      }
+
+      HorizontalDivider()
+      CompactHeader("Profit breakdown", breakdownExpanded, { breakdownExpanded = !breakdownExpanded })
+      if (breakdownExpanded && !result.hasEstimate) {
+        Text("An estimated selling price is required before profit or fees can be calculated.", style = MaterialTheme.typography.bodySmall)
+      }
+      if (breakdownExpanded && result.hasEstimate) {
+        Text(if (result.basis == EstimateBasis.HISTORICAL)
+          "Historical scenario · ${result.historyPeriod.label}" else "Current price scenario",
+          style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        DetailLine("Revenue · ${result.sales} pack(s)", money(result.sellingPrice))
+        DetailLine(if (plan != null) "Cost allocated to complete packs" else "eBay cost incl. shipping", "−${money(result.allocatedBuyingTotal)}")
+        DetailLine("Referral fees · ${percent(result.feePercent)} effective", "−${money(result.estimatedFee)}")
+        Text(result.referralDescription, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        DetailLine("Other estimated costs", "−${money(result.baseExtraPerSale * result.sales)}")
+        DetailLine("Fulfillment estimate · ${result.fulfillmentAssumption}", "−${money((result.otherCosts - result.baseExtraPerSale * result.sales).coerceAtLeast(0.0))}")
+        HorizontalDivider()
+        DetailLine("Estimated net profit", money(result.profit), true, profitColor)
+        if (plan != null) {
+          DetailLine("Net profit / Amazon pack", money(result.profitPerSale), color = profitColor)
+          DetailLine("Cost / eBay unit", money(result.buyingTotal / plan.ebayUnits))
+          DetailLine("Allocated cost / Amazon pack", money(result.allocatedBuyingTotal / plan.sellablePacks))
+          DetailLine("Full eBay lot cost", money(result.buyingTotal))
+          if (plan.leftovers > 0) DetailLine("Leftover inventory cost", money(result.leftoverInventoryCost))
+          DetailLine("Cash after full lot cost", money(result.cashSurplus),
+            color = if (result.cashSurplus < 0) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface)
+          Text("Leftover units retain allocated cost; no future sale is assumed.", style = MaterialTheme.typography.labelSmall)
+        }
+        val maxItem = result.maximumItemPrice(targetPerPack)
+        DetailLine("Max eBay item price at ${money(targetPerPack)} / pack target",
+          if (maxItem >= 0.0) money(maxItem) else "Target unattainable")
+        val lower = result.atPrice((result.sellingPrice / result.sales) * 0.9, result.basis,
+          if (result.basis == EstimateBasis.CURRENT) lowest?.fulfillment.orEmpty() else "Unknown")
+        DetailLine("Profit / pack if price drops 10%", money(lower.profitPerSale))
+        DetailLine("Review score", "${result.reviewScore}/100")
+        Text("Fees and fulfillment are estimates. The score is not a sale probability.",
+          style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
       }
       HorizontalDivider()
       CompactHeader("Historical Data", priceHistoryExpanded, { priceHistoryExpanded = !priceHistoryExpanded })
       if (priceHistoryExpanded) PriceHistoryPanel(result, defaultPeriod)
-      CompactHeader("Listing details", expanded, onExpand)
-      if (expanded) {
-        Text("eBay listing", style = MaterialTheme.typography.titleSmall)
-        Text(result.ebay.title, style = MaterialTheme.typography.bodySmall)
-        MetricLine("Condition", result.ebay.condition)
-        if (result.ebay.brand.isNotBlank()) MetricLine("Brand", result.ebay.brand)
-        if (result.ebay.model.isNotBlank()) Text("Model / MPN: ${result.ebay.model}", style = MaterialTheme.typography.bodySmall)
-        val ebayModelRefs = otherModelReferences(result.ebay.model, result.ebay.models)
-        if (ebayModelRefs.isNotEmpty()) Text("Other model references: ${ebayModelRefs.joinToString(", ")}", style = MaterialTheme.typography.bodySmall)
-        if (result.ebay.identifiers.isNotEmpty()) Text("GTIN: ${result.ebay.identifiers.joinToString(", ")}", style = MaterialTheme.typography.bodySmall)
-        (result.ebay.quantityEvidence.count ?: result.ebay.packQuantity)?.let { MetricLine("Units per listing", it.toString()) }
-        result.ebay.pieceCount?.let { MetricLine("Piece count", it.toString()) }
-        if (!result.ebay.detailed) Text("Listing detail lookup unavailable.", style = MaterialTheme.typography.bodySmall)
-        MetricLine("Search category", result.category)
-        MetricLine("Item price", money(result.ebay.price))
-        MetricLine("Shipping", result.ebay.shippingText)
-        ProductLink("Open eBay listing", result.ebay.url)
-        HorizontalDivider()
-        Text("Amazon match", style = MaterialTheme.typography.titleSmall)
-        Text(result.amazon.title, style = MaterialTheme.typography.bodySmall)
-        MetricLine("ASIN", result.amazon.asin)
-        if (result.amazon.brand.isNotBlank()) Text("Brand: ${result.amazon.brand}", style = MaterialTheme.typography.bodySmall)
-        if (result.amazon.model.isNotBlank()) Text("Model: ${result.amazon.model}", style = MaterialTheme.typography.bodySmall)
-        val modelRefs = otherModelReferences(result.amazon.model, result.amazon.models)
-        if (modelRefs.isNotEmpty()) Text("Other model references: ${modelRefs.joinToString(", ")}", style = MaterialTheme.typography.bodySmall)
-        if (result.amazon.identifiers.isNotEmpty()) Text("GTIN: ${result.amazon.identifiers.joinToString(", ")}", style = MaterialTheme.typography.bodySmall)
-        (result.amazon.quantityEvidence.count ?: result.amazon.packQuantity)?.let { MetricLine("Units per pack", it.toString()) }
-        if (result.amazon.quantityPlanTitleCount() != null && result.amazon.quantityEvidence.count == result.amazon.quantityPlanTitleCount())
-          Text("Pack size inferred from title wording.", style = MaterialTheme.typography.bodySmall)
-        result.amazon.pieceCount?.let { MetricLine("Piece count", it.toString()) }
-        AmazonRankLines(result.amazon)
-        ProductLink("Open Amazon product", result.amazon.url)
-        result.pricing.lowestOffer?.let { lowest ->
-          Text("Lowest New offer · ${lowest.fulfillment}", style = MaterialTheme.typography.titleSmall)
-          MetricLine("Item price", money(lowest.listingPrice))
-          MetricLine("Shipping", money(lowest.shipping))
-          MetricLine("Total", money(lowest.totalPrice))
-        }
-        val fba = result.pricing.lowestFba
-        val fbm = result.pricing.lowestFbm
-        fba?.let {
-          val scenario = result.atPrice(it.totalPrice, EstimateBasis.CURRENT, "FBA")
-          MetricLine("FBA price / profit per pack", "${money(it.totalPrice)} / ${money(scenario.profitPerSale)}")
-        }
-        fbm?.let {
-          val scenario = result.atPrice(it.totalPrice, EstimateBasis.CURRENT, "FBM")
-          MetricLine("FBM price / profit per pack", "${money(it.totalPrice)} / ${money(scenario.profitPerSale)}")
-        }
-        if (result.pricing.noCurrentOffer) Text("No current offer returned. Not proof that all sellers are absent.",
-          style = MaterialTheme.typography.bodySmall)
-        result.pricing.featuredPrice?.let { MetricLine("Featured offer reference", money(it)) }
-        MetricLine("Offers returned", result.pricing.offerCount.toString())
-      }
-      HorizontalDivider()
-      CompactHeader("Profit breakdown", breakdownExpanded, { breakdownExpanded = !breakdownExpanded })
-      if (breakdownExpanded && !result.hasEstimate) {
-        Text("Profit cannot be estimated without a current offer or sufficient dated history.", style = MaterialTheme.typography.bodySmall)
-      }
-      if (breakdownExpanded && result.hasEstimate) {
-        MetricLine(if (result.basis == EstimateBasis.HISTORICAL) "Scenario total revenue" else "Total revenue", money(result.sellingPrice))
-        MetricLine("eBay cost with shipping", money(result.buyingTotal))
-        MetricLine("Referral fees (${percent(result.feePercent)} effective)", money(result.estimatedFee))
-        Text(result.referralDescription, style = MaterialTheme.typography.labelSmall)
-        MetricLine("Other estimated costs", money(result.otherCosts))
-        MetricLine("Review score (0–100)", result.reviewScore.toString())
-        if (plan != null) {
-          MetricLine("Buying cost per unit", money(result.buyingTotal / plan.ebayUnits))
-          MetricLine("Allocated cost per pack", money(result.allocatedBuyingTotal / plan.sellablePacks))
-          MetricLine("Cost of complete packs", money(result.allocatedBuyingTotal))
-          if (plan.leftovers > 0) MetricLine("Leftover inventory cost", money(result.leftoverInventoryCost))
-          Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("Quantity calculation", style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f))
-            HelpTip("Quantity calculation", "Only one eBay lot is assumed. Leftovers retain their allocated cost; no future sales or resale value are assumed. Margin and ROI use the cost allocated to complete packs. Alternatives for one listing cannot be added together.")
-          }
-        }
-        MetricLine(if (plan != null) "Profit on complete packs" else "Estimated net profit", money(result.profit), true, profitColor)
-        if (plan != null && plan.leftovers > 0) MetricLine("Cash after full lot cost", money(result.cashSurplus))
-        val maxItem = result.maximumItemPrice(targetPerPack)
-        MetricLine("Max eBay item cost at ${money(targetPerPack)}/pack target",
-          if (maxItem >= 0) money(maxItem) else "Target unattainable")
-        val lower = result.atPrice((result.sellingPrice / result.sales) * 0.9, result.basis,
-          if (result.basis == EstimateBasis.CURRENT) result.pricing.lowestOffer?.fulfillment.orEmpty() else "Unknown")
-        MetricLine("Profit if price drops 10% / pack", money(lower.profitPerSale))
-        Text("The referral category is inferred or manually estimated; verify the category and costs. Review score blends match confidence, profit, margin, ROI and cost completeness. It does not measure sales likelihood.", style = MaterialTheme.typography.bodySmall)
-      }
       if (result.hasEstimate && (expanded || breakdownExpanded)) Button(onClick = onUse, modifier = Modifier.fillMaxWidth()) {
-        Text(if (result.basis == EstimateBasis.HISTORICAL) "Use Historical Estimate" else if (plan != null) "Use Per-Pack Estimate in Calculator" else "Use in Calculator")
+        Text(if (result.basis == EstimateBasis.HISTORICAL) "Use historical estimate in calculator" else if (plan != null)
+          "Use per-pack estimate in calculator" else "Use in calculator")
       }
     }
   }
@@ -3245,6 +3320,11 @@ private fun selectResults(scannerResults: List<ScannerDeal>, criteria: ResultCri
     }
   }
 }
+
+private fun qualifyingTargetCount(results: List<ScannerDeal>, criteria: ResultCriteria): Int =
+  selectResults(results, criteria).asSequence()
+    .filter { it.hasEstimate && it.profitPerSale > 0.0 && it.cashSurplus > 0.0 }
+    .map { listingKey(it.ebay) }.distinct().count()
 
 private const val PRODUCT_HISTORY_LIMIT = 50
 private data class ScanHistoryEntry(
@@ -3344,7 +3424,8 @@ private data class ScanConfig(
   val feeRate: Double, val extraCosts: Double,
   val automatic: Boolean, val recordHistory: Boolean, val retainHistoryDays: Int?,
   val fbaExtra: Double, val fbmExtra: Double,
-  val autoReferralFees: Boolean = true, val adaptiveDiscovery: Boolean = true
+  val autoReferralFees: Boolean = true, val adaptiveDiscovery: Boolean = true,
+  val dealTarget: Int = 0, val targetCriteria: ResultCriteria? = null
 )
 
 // One scan per process. UI can be recreated without restarting the scan.
@@ -3357,6 +3438,9 @@ private object ScanRuntime {
   var scannerResults by mutableStateOf(listOf<ScannerDeal>())
   var scannedCount by mutableStateOf(0)
   var candidateCount by mutableStateOf(0)
+  var activeDealTarget by mutableStateOf(0)
+  var targetQualified by mutableStateOf(0)
+  var activeScanLimit by mutableStateOf(0)
   var pricingStage by mutableStateOf(false)
   var generation by mutableStateOf(0)
   var pending: ScanConfig? = null
@@ -3385,6 +3469,9 @@ private object ScanRuntime {
     searchMessage = ""
     scannedCount = 0
     candidateCount = 0
+    activeDealTarget = 0
+    targetQualified = 0
+    activeScanLimit = 0
   }
   fun archive(context: Context) {
     if (activeHistoryStarted == 0L) return
@@ -3411,6 +3498,9 @@ private object ScanRuntime {
     scannerResults = emptyList()
     scannedCount = 0
     candidateCount = 0
+    activeDealTarget = config.dealTarget
+    targetQualified = 0
+    activeScanLimit = config.limit
     generation++
     pending = config
     ensureHistory(context)
@@ -3453,6 +3543,11 @@ private object ScanRuntime {
 
   suspend fun run(context: Context, config: ScanConfig) {
     val (queries, limit, quantityMode, feeRate, extraCosts) = config
+    val targetMode = config.dealTarget > 0 && config.targetCriteria != null
+    fun targetReached(): Boolean = targetMode && targetQualified >= config.dealTarget
+    fun refreshTarget() {
+      if (targetMode) config.targetCriteria?.let { targetQualified = qualifyingTargetCount(scannerResults, it) }
+    }
     val priceStore = PriceObservationStore(context)
     val recentListings = if (config.automatic) readRecentListings(context, System.currentTimeMillis()) else mutableMapOf<String, Long>()
     val discoveredPages = mutableListOf<DiscoveredPage>()
@@ -3513,53 +3608,72 @@ private object ScanRuntime {
       val pageBudget = minOf(100, maxOf(20,
         3 * ((limit + pageSize - 1) / pageSize) + queries.size))
       var uniqueCandidates = 0
-      while (!stopRequested && haltReason.isBlank() && active.any { it } &&
-        uniqueCandidates < limit && searchPages < pageBudget) {
-        for ((index, query) in queries.withIndex()) {
-          if (stopRequested || haltReason.isNotBlank() || searchPages >= pageBudget) break
-          if (!active[index]) continue
-          val offset = offsets[index]
-          searchMessage = "Discovering eBay: ${query.category} · ${query.keyword} · page ${offset / pageSize + 1} · $uniqueCandidates/$limit unique"
-          try {
-            searchPages++
-            val page = recovery.request("Discovering eBay — ${query.keyword}") {
-              searchEbayPage(query, pageSize, offset)
-            }
-            if (stopRequested) break
-            if (page.fingerprint.isNotBlank() && !fingerprints[index].add(page.fingerprint)) {
+      var nextStreamIndex = 0
+      // In target mode, discover a bounded first pass across categories and
+      // fetch additional pages only when the next pricing wave needs them.
+      // Fixed-listing mode retains its previous discover-first behavior.
+      suspend fun discoverThrough(goal: Int) {
+        val breadth = if (targetMode && config.automatic)
+          queries.map { it.category }.distinct().size else 0
+        while (!stopRequested && haltReason.isBlank() && active.any { it } &&
+          searchPages < pageBudget &&
+          (uniqueCandidates < goal || searchPages < breadth)) {
+          val indices = if (targetMode) {
+            val order = (0 until queries.size).map { (nextStreamIndex + it) % queries.size }
+            val selected = order.firstOrNull { active[it] } ?: break
+            nextStreamIndex = (selected + 1) % queries.size
+            listOf(selected)
+          } else queries.indices.toList()
+          for (index in indices) {
+            if (stopRequested || haltReason.isNotBlank() || searchPages >= pageBudget) break
+            if (!active[index]) continue
+            val query = queries[index]
+            val offset = offsets[index]
+            searchMessage = "Discovering eBay: ${query.category} · ${query.keyword} · page ${offset / pageSize + 1} · $uniqueCandidates/$limit unique"
+            try {
+              searchPages++
+              val page = recovery.request("Discovering eBay — ${query.keyword}") {
+                searchEbayPage(query, pageSize, offset)
+              }
+              if (stopRequested) break
+              if (page.fingerprint.isNotBlank() && !fingerprints[index].add(page.fingerprint)) {
+                categoryErrors++
+                lastError = "Repeated eBay page for ${query.keyword}; pagination stopped for this query."
+                active[index] = false
+                continue
+              }
+              if (config.automatic) discoveredPages.add(DiscoveredPage(query, offset,
+                page.listings.map { listingKey(it) }.toSet(), page.hasMore))
+              val previouslyChecked = if (config.automatic) discoveryProgress(context, query, offset) else emptySet()
+              groups[index].addAll(page.listings.filter {
+                !config.automatic || (listingKey(it) !in recentListings && listingKey(it) !in previouslyChecked)
+              }.map { ScanCandidate(it, query.category) })
+              offsets[index] += pageSize
+              active[index] = page.hasMore && offsets[index] < 10000
+              uniqueCandidates = balancedCandidates(groups, limit).size
+              candidateCount = uniqueCandidates
+            } catch (e: ScanStoppedException) {
+              break
+            } catch (e: CancellationException) {
+              throw e
+            } catch (e: Exception) {
               categoryErrors++
-              lastError = "Repeated eBay page for ${query.keyword}; pagination stopped for this query."
+              lastError = e.message.orEmpty().take(160)
               active[index] = false
-              continue
+              if (e is WorkerRequestException && e.throttled)
+                haltReason = "eBay request allowance reached; no further discovery requests sent."
             }
-            if (config.automatic) discoveredPages.add(DiscoveredPage(query, offset,
-              page.listings.map { listingKey(it) }.toSet(), page.hasMore))
-            val previouslyChecked = if (config.automatic) discoveryProgress(context, query, offset) else emptySet()
-            groups[index].addAll(page.listings.filter {
-              !config.automatic || (listingKey(it) !in recentListings && listingKey(it) !in previouslyChecked)
-            }.map { ScanCandidate(it, query.category) })
-            offsets[index] += pageSize
-            active[index] = page.hasMore && offsets[index] < 10000
-            uniqueCandidates = balancedCandidates(groups, limit).size
-            candidateCount = uniqueCandidates
-          } catch (e: ScanStoppedException) {
-            break
-          } catch (e: CancellationException) {
-            throw e
-          } catch (e: Exception) {
-            categoryErrors++
-            lastError = e.message.orEmpty().take(160)
-            active[index] = false
-            if (e is WorkerRequestException && e.throttled)
-              haltReason = "eBay request allowance reached; no further discovery requests sent."
           }
         }
       }
-      val candidates = if (config.automatic)
-        researchCandidates(context, groups, limit, quantityMode, config.adaptiveDiscovery)
-      else balancedCandidates(groups, limit)
-      candidateCount = candidates.size
-      val pageBudgetReached = searchPages >= pageBudget && candidates.size < limit && active.any { it }
+      fun pickCandidates(available: List<List<ScanCandidate>>, maximum: Int): List<ScanCandidate> =
+        if (config.automatic) researchCandidates(context, available, maximum, quantityMode, config.adaptiveDiscovery)
+        else balancedCandidates(available, maximum)
+
+      if (!targetMode) discoverThrough(limit)
+      val fixedCandidates = if (!targetMode) pickCandidates(groups, limit) else emptyList()
+      if (!targetMode) candidateCount = fixedCandidates.size
+      val attemptedKeys = mutableSetOf<String>()
 
       // Price completed waves as the scan runs and reuse catalog/price
       // results within this scan rather than asking again for the same ASIN.
@@ -3569,8 +3683,16 @@ private object ScanRuntime {
       val historyCache = mutableMapOf<String, List<PriceObservation>>()
       var pendingTotal = 0
       var unpricedOnStop = 0
-      for ((waveIndex, wave) in candidates.chunked(SCAN_WAVE_SIZE).withIndex()) {
-        if (stopRequested || haltReason.isNotBlank()) break
+      var waveIndex = 0
+      while (!stopRequested && haltReason.isBlank() && checked < limit && !targetReached()) {
+        val waveSize = minOf(limit - checked, if (targetMode) TARGET_SCAN_WAVE_SIZE else SCAN_WAVE_SIZE)
+        val wave = if (targetMode) {
+          discoverThrough(minOf(limit, checked + waveSize))
+          if (stopRequested || haltReason.isNotBlank()) break
+          val available = groups.map { group -> group.filterNot { listingKey(it.listing) in attemptedKeys } }
+          pickCandidates(available, waveSize)
+        } else fixedCandidates.drop(checked).take(waveSize)
+        if (wave.isEmpty()) break
         val pending = mutableListOf<PendingMatch>()
         val waveChecked = mutableSetOf<String>()
         val waveRetry = mutableSetOf<String>()
@@ -3581,9 +3703,11 @@ private object ScanRuntime {
           checked++
           scannedCount = checked
           val candidateKey = listingKey(listing)
+          attemptedKeys.add(candidateKey)
           waveChecked.add(candidateKey)
           coverage[candidate.category] = (coverage[candidate.category] ?: 0) + 1
-          val checking = "Checking $checked of ${candidates.size}: ${listing.title}"
+          val scanTotal = if (targetMode) limit else fixedCandidates.size
+          val checking = "Checking $checked of $scanTotal: ${listing.title}"
           searchMessage = checking
           if (listing.restricted) {
             restrictedListings++
@@ -3603,7 +3727,7 @@ private object ScanRuntime {
           }
           try {
             searchMessage = "$checking — fetching eBay product details"
-            listing = recovery.request("Retrieving eBay details ($checked/${candidates.size})") {
+            listing = recovery.request("Retrieving eBay details ($checked/$scanTotal)") {
               fetchEbayDetails(listing)
             }
             detailSuccesses++
@@ -3726,6 +3850,7 @@ private object ScanRuntime {
             else if (error != null) applyPrice(asin, null, error)
           }
         }
+        refreshTarget()
         val batches = byAsin.keys.filter { it !in priceCache && it !in priceFailureCache }.chunked(20)
         pricingStage = batches.isNotEmpty() && !stopRequested
         for ((batchIndex, asins) in batches.withIndex()) {
@@ -3750,6 +3875,7 @@ private object ScanRuntime {
                 applyPrice(asin, null, error)
               }
             }
+            refreshTarget()
             if (batch.throttled) {
               haltReason = "Amazon reported throttling within a pricing batch."
               break
@@ -3770,6 +3896,7 @@ private object ScanRuntime {
             }
           }
         }
+        refreshTarget()
         pricingStage = false
         if (haltReason.isNotBlank() || stopRequested) break
         if (config.automatic) {
@@ -3782,15 +3909,22 @@ private object ScanRuntime {
           // Checkpoint after each complete wave, not only on normal completion.
           runCatching { saveDiscoveryMemory(context, discoveredPages, recentListings) }
         }
+        waveIndex++
       }
+      val pageBudgetReached = searchPages >= pageBudget && checked < limit && active.any { it }
       if (stopRequested || haltReason.isNotBlank())
         unpricedOnStop = (pendingTotal - scannerResults.size - pricingErrors).coerceAtLeast(0)
 
       searchMessage = (if (stopRequested) "Scan stopped."
         else if (haltReason.isNotBlank()) "Scan ended early: $haltReason"
+        else if (targetReached()) "Scan finished. Deal target reached."
+        else if (targetMode && checked >= limit) "Scan finished. Listing cap reached before the target."
+        else if (targetMode && pageBudgetReached) "Scan finished. Discovery page limit reached before the target."
+        else if (targetMode) "Scan finished. Available search pages exhausted before the target."
         else "Scan finished.") +
-        " Checked $checked of ${candidates.size} unique discovered eBay listings (limit $limit, $searchPages pages, ${queries.size} search streams). " +
-        (if (pageBudgetReached) "Discovery page safety limit reached. " else "") +
+        (if (targetMode) " $targetQualified/${config.dealTarget} qualifying unique listings. " else " ") +
+        "Checked $checked of $candidateCount unique discovered listings (limit $limit, $searchPages pages, ${queries.size} search streams). " +
+        (if (pageBudgetReached && !targetReached()) "Discovery page safety limit reached. " else "") +
         "${scannerResults.size} potential matches (${scannerResults.count { it.pricing.noCurrentOffer }} with no current offer returned; " +
         "${scannerResults.count { it.matchConfidence == MatchConfidence.HIGH }} high, " +
         "${scannerResults.count { it.matchConfidence == MatchConfidence.MEDIUM }} medium, " +
@@ -3816,6 +3950,7 @@ private object ScanRuntime {
     } catch (e: Exception) {
       searchMessage = "Scan failed: ${e.message ?: "Unknown error"}"
     } finally {
+      runCatching { refreshTarget() }
       if (config.automatic) runCatching { saveDiscoveryMemory(context, discoveredPages, recentListings) }
       runCatching { priceStore.close() }
       if (generation == runGeneration) {
@@ -3881,8 +4016,13 @@ class ScanForegroundService : Service() {
   private fun activeNotification(): Notification {
     val checked = ScanRuntime.scannedCount
     val total = ScanRuntime.candidateCount
+    val target = ScanRuntime.activeDealTarget
+    val qualified = ScanRuntime.targetQualified
     val totalLabel = if (total > 0) total.toString() else "…"
-    val summary = "$checked/$totalLabel checked · ${ScanRuntime.scannerResults.size} matches"
+    val summary = if (target > 0) "$qualified/$target qualifying · $checked/${ScanRuntime.activeScanLimit} checked"
+      else "$checked/$totalLabel checked · ${ScanRuntime.scannerResults.size} matches"
+    val progressMax = if (target > 0) target else total.coerceAtLeast(1)
+    val progressValue = if (target > 0) qualified else checked
     val builder = Notification.Builder(this, ACTIVE_CHANNEL)
       .setSmallIcon(android.R.drawable.ic_menu_search)
       .setContentTitle(if (ScanRuntime.networkPaused) "FlipFinder scan paused" else "FlipFinder scanning")
@@ -3892,8 +4032,8 @@ class ScanForegroundService : Service() {
       .setOnlyAlertOnce(true)
       .setOngoing(true)
       .setVisibility(Notification.VISIBILITY_PRIVATE)
-      .setProgress(total.coerceAtLeast(1), checked.coerceIn(0, total.coerceAtLeast(1)),
-        total == 0 || ScanRuntime.pricingStage || ScanRuntime.networkPaused)
+      .setProgress(progressMax, progressValue.coerceIn(0, progressMax),
+        ScanRuntime.networkPaused || (target == 0 && (total == 0 || ScanRuntime.pricingStage)))
       .addAction(Notification.Action.Builder(android.R.drawable.ic_menu_close_clear_cancel,
         "Stop", serviceAction(ACTION_STOP, 2)).build())
     if (Build.VERSION.SDK_INT >= 31) builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
@@ -3944,7 +4084,7 @@ class ScanForegroundService : Service() {
         notificationJob = serviceScope.launch {
           var previous = ""
           while (ScanRuntime.scanning && !finished) {
-            val key = "${ScanRuntime.networkPaused}|${ScanRuntime.scannedCount}|${ScanRuntime.candidateCount}|${ScanRuntime.pricingStage}|${ScanRuntime.scannerResults.size}|${ScanRuntime.searchMessage}"
+            val key = "${ScanRuntime.networkPaused}|${ScanRuntime.scannedCount}|${ScanRuntime.candidateCount}|${ScanRuntime.pricingStage}|${ScanRuntime.scannerResults.size}|${ScanRuntime.targetQualified}|${ScanRuntime.searchMessage}"
             if (key != previous) {
               notifySafely(ACTIVE_ID, activeNotification())
               previous = key
@@ -3994,7 +4134,9 @@ class ScanForegroundService : Service() {
       notifySafely(COMPLETE_ID, Notification.Builder(this, COMPLETE_CHANNEL)
         .setSmallIcon(android.R.drawable.ic_menu_search)
         .setContentTitle(title)
-        .setContentText("${ScanRuntime.scannerResults.size} matches · ${ScanRuntime.scannedCount} checked")
+        .setContentText(if (ScanRuntime.activeDealTarget > 0)
+          "${ScanRuntime.targetQualified}/${ScanRuntime.activeDealTarget} qualifying · ${ScanRuntime.scannedCount} checked"
+          else "${ScanRuntime.scannerResults.size} matches · ${ScanRuntime.scannedCount} checked")
         .setStyle(Notification.BigTextStyle().bigText(message))
         .setContentIntent(openApp()).setAutoCancel(true).setVisibility(Notification.VISIBILITY_PRIVATE).build())
     }
@@ -4113,18 +4255,22 @@ private fun FlipFinderBottomBar(page: FlipFinderPage, scanning: Boolean, paused:
 @Composable
 private fun CompactScanSummary(scanning: Boolean, paused: Boolean, stopping: Boolean,
   pricing: Boolean, checked: Int, candidates: Int, matches: Int, visible: Int,
-  message: String, expanded: Boolean, onExpand: () -> Unit) {
+  message: String, expanded: Boolean, onExpand: () -> Unit,
+  dealTarget: Int = 0, qualified: Int = 0, listingCap: Int = 0) {
   val finished = message.startsWith("Scan finished")
   val stopped = message.startsWith("Scan stopped")
   val heading = when {
     stopping -> "Stopping scan"
     paused -> "Scan paused"
     scanning -> if (pricing) "Checking prices" else "Scanning"
+    finished && dealTarget > 0 && qualified >= dealTarget -> "Deal target reached"
+    finished && dealTarget > 0 -> "Scan ended · target unmet"
     finished -> "Scan complete"
     stopped -> "Scan stopped"
     else -> "Scan ended"
   }
   val statusColor = when {
+    finished && !scanning && dealTarget > 0 && qualified < dealTarget -> Color(0xFFFBBF24)
     finished && !scanning -> MaterialTheme.colorScheme.tertiary
     paused || stopped || stopping -> Color(0xFFFBBF24)
     scanning -> MaterialTheme.colorScheme.primary
@@ -4143,8 +4289,11 @@ private fun CompactScanSummary(scanning: Boolean, paused: Boolean, stopping: Boo
           contentDescription = if (expanded) "Hide scan details" else "Show scan details")
       }
       Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        for ((label, value) in listOf("Checked" to (if (candidates > 0) "$checked/$candidates" else "$checked"),
-          "Matches" to "$matches", "Visible" to "$visible")) {
+        val metrics = if (dealTarget > 0) listOf(
+          "Qualified" to "$qualified/$dealTarget", "Checked" to "$checked/$listingCap", "Visible" to "$visible")
+          else listOf("Checked" to (if (candidates > 0) "$checked/$candidates" else "$checked"),
+            "Matches" to "$matches", "Visible" to "$visible")
+        for ((label, value) in metrics) {
           Column(Modifier.weight(1f).background(MaterialTheme.colorScheme.surfaceContainerLowest,
             shape = MaterialTheme.shapes.small).padding(8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(label, color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -4155,11 +4304,16 @@ private fun CompactScanSummary(scanning: Boolean, paused: Boolean, stopping: Boo
         }
       }
       if (scanning && !paused) {
-        if (candidates > 0 && !pricing && checked > 0)
+        if (dealTarget > 0)
+          LinearProgressIndicator(progress = (qualified.toFloat()/dealTarget).coerceIn(0f, 1f), modifier = Modifier.fillMaxWidth())
+        else if (candidates > 0 && !pricing && checked > 0)
           LinearProgressIndicator(progress = (checked.toFloat()/candidates).coerceIn(0f, 1f),
             modifier = Modifier.fillMaxWidth())
         else LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
       }
+      if (dealTarget > 0 && !scanning && qualified < dealTarget)
+        Text("Target not met · $qualified qualifying comparisons retained", color = Color(0xFFFBBF24),
+          style = MaterialTheme.typography.labelMedium)
       if (expanded || paused || (!scanning && !finished && !stopped)) {
         Text(message, style = MaterialTheme.typography.bodySmall)
       } else if (scanning && message.isNotBlank()) {
@@ -4247,6 +4401,9 @@ class MainActivity : ComponentActivity() {
         val expandedResults = remember(ScanRuntime.generation) { mutableStateMapOf<String, Boolean>() }
         var scanLimit by remember { mutableStateOf(prefs.getInt("scanLimit", 10).takeIf { it in scanSizes } ?: 10) }
         var scanSizeMenu by remember { mutableStateOf(false) }
+        var targetScanMode by remember { mutableStateOf(prefs.getBoolean("targetScanMode", false)) }
+        var targetDealCount by remember { mutableStateOf(prefs.getInt("targetDealCount", 10).takeIf { it in targetDealSizes } ?: 10) }
+        var targetListingCap by remember { mutableStateOf(prefs.getInt("targetListingCap", 500).takeIf { it in targetScanCaps } ?: 500) }
         val scannedCount = ScanRuntime.scannedCount
         val candidateCount = ScanRuntime.candidateCount
         val pricingStage = ScanRuntime.pricingStage
@@ -4427,6 +4584,7 @@ class MainActivity : ComponentActivity() {
         // Live scans and result cards are not restored as settings.
         val settingsSnapshot: List<Any> = listOf(
           automaticMode, productSearch, selectedCategories, scanLimit, matchPriorityFilter,
+          targetScanMode, targetDealCount, targetListingCap,
           scannerFee, scannerOtherCosts, autoReferralFees, adaptiveDiscovery, quantityOnly, useBuyingPriceRange, ebayPriceRange.start,
           ebayPriceRange.endInclusive, useMinimumProfit, minimumScannerProfit,
           useMinimumMargin, minimumScannerMargin, requireBothFilters, includeQuantityMatches,
@@ -4443,6 +4601,9 @@ class MainActivity : ComponentActivity() {
               .putString("productSearch", productSearch)
               .putStringSet("selectedCategories", selectedCategories.toSet())
               .putInt("scanLimit", scanLimit)
+              .putBoolean("targetScanMode", targetScanMode)
+              .putInt("targetDealCount", targetDealCount)
+              .putInt("targetListingCap", targetListingCap)
               .putString("matchPriorityFilter", matchPriorityFilter)
               .putString("scannerFee", scannerFee)
               .putBoolean("autoReferralFees", autoReferralFees)
@@ -4553,11 +4714,15 @@ class MainActivity : ComponentActivity() {
           else it.sortedBy { d -> d.profit }
         }
 
+        val currentCriteria = ResultCriteria(useBuyingPriceRange, ebayPriceRange, useMinimumProfit, minimumScannerProfit,
+          useMinimumMargin, minimumScannerMargin, requireBothFilters, matchPriorityFilter, includeQuantityMatches,
+          showCurrentOpportunity, showHistoricalOpportunity, showNoOffer, historyPeriod, useRankFilter, maxRank, quantityOnly)
+
         val visibleScannerResults = remember(scannerResults, useBuyingPriceRange, ebayPriceRange,
           useMinimumProfit, minimumScannerProfit, useMinimumMargin, minimumScannerMargin,
           requireBothFilters, matchPriorityFilter, includeQuantityMatches, quantityOnly, scannerSort, scannerSortDescending,
           showCurrentOpportunity, showHistoricalOpportunity, showNoOffer, historyPeriod, useRankFilter, maxRank) {
-          val results = selectResults(scannerResults, ResultCriteria(useBuyingPriceRange, ebayPriceRange, useMinimumProfit, minimumScannerProfit, useMinimumMargin, minimumScannerMargin, requireBothFilters, matchPriorityFilter, includeQuantityMatches, showCurrentOpportunity, showHistoricalOpportunity, showNoOffer, historyPeriod, useRankFilter, maxRank, quantityOnly))
+          val results = selectResults(scannerResults, currentCriteria)
           fun orderedNumeric(selector: (ScannerDeal) -> Double): List<ScannerDeal> {
             val priced = results.filter { it.hasEstimate }
             return (if (scannerSortDescending) priced.sortedByDescending(selector) else priced.sortedBy(selector)) +
@@ -4649,9 +4814,29 @@ class MainActivity : ComponentActivity() {
                       }
                     }
                   }
+                  Row(verticalAlignment = Alignment.CenterVertically) {
+                    CompactCheck("Search until deal target", targetScanMode, { targetScanMode = it }, !scanning, Modifier.weight(1f))
+                    HelpTip("Target deals", "Counts one qualifying, priced comparison per unique eBay listing using the filters set when the scan starts. Full-lot estimated cash surplus must be positive. Historical estimates may count when enabled. Unpriced and duplicate alternatives do not count. The scanner finishes the current small group, so it may find slightly more. It stops at the listing cap, request or time limits, or when no pages remain. Display filters may change independently.")
+                  }
+                  if (targetScanMode) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                      Column(Modifier.weight(1f)) {
+                        Text("Target deals", style = MaterialTheme.typography.labelMedium)
+                        CompactDropdown(targetDealCount.toString(), targetDealSizes.map { it.toString() },
+                          { targetDealCount = it.toInt() }, enabled = !scanning)
+                      }
+                      Column(Modifier.weight(1f)) {
+                        Text("Max listings", style = MaterialTheme.typography.labelMedium)
+                        CompactDropdown(targetListingCap.toString(), targetScanCaps.map { it.toString() },
+                          { targetListingCap = it.toInt() }, enabled = !scanning)
+                      }
+                    }
+                    Text("Target uses your starting filters; estimates are not confirmed sales.", style = MaterialTheme.typography.labelSmall,
+                      color = MaterialTheme.colorScheme.onSurfaceVariant)
+                  }
                   Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.Top) {
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(0.dp)) {
+                    if (!targetScanMode) Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(0.dp)) {
                       Row(verticalAlignment = Alignment.CenterVertically) {
                         Text("Listings to Check", style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f))
                         HelpTip("Listings to Check", "Category searches share the scan limit. Unique listings are collected across pages. Large scans take longer; matches appear in groups.")
@@ -4769,7 +4954,7 @@ class MainActivity : ComponentActivity() {
                       } else {
                         // Capture the selected settings so changes cannot affect a running scan.
                         val mode = automaticMode
-                        val limit = scanLimit
+                        val limit = if (targetScanMode) targetListingCap else scanLimit
                         val quantityMode = includeQuantityMatches
                         val queries = if (mode) automaticDiscovery(context, selectedCategories, limit, quantityMode)
                           else listOf(DiscoveryQuery(productSearch.trim(), "Other"))
@@ -4781,11 +4966,16 @@ class MainActivity : ComponentActivity() {
                           ScanRuntime.searchMessage = "Select at least one category or enter a keyword."
                         } else if (queries.any { excludedResearchTitle(it.keyword) }) {
                           ScanRuntime.searchMessage = "Only ordinary, non-restricted product research is supported."
+                        } else if (targetScanMode && targetDealCount > targetListingCap) {
+                          ScanRuntime.searchMessage = "Target deals cannot exceed the maximum listings."
+                        } else if (targetScanMode && !(showCurrentOpportunity || showHistoricalOpportunity || showNoOffer)) {
+                          ScanRuntime.searchMessage = "Select at least one opportunity type for target mode."
                         } else if (feeRate == null || extraCosts == null || fbaExtra == null || fbmExtra == null) {
                           ScanRuntime.searchMessage = "Enter a fee from 0–100% and nonnegative other costs."
                         } else {
                           if (ScanRuntime.start(context, ScanConfig(queries, limit, quantityMode, feeRate, extraCosts,
-                              mode, recordHistory, if (retainLifetime) null else 365, fbaExtra, fbmExtra, autoReferralFees, adaptiveDiscovery))) {
+                              mode, recordHistory, if (retainLifetime) null else 365, fbaExtra, fbmExtra, autoReferralFees, adaptiveDiscovery,
+                              if (targetScanMode) targetDealCount else 0, if (targetScanMode) currentCriteria else null))) {
                             if (Build.VERSION.SDK_INT >= 33 &&
                               context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED &&
                               !prefs.getBoolean("notificationPermissionAsked", false)) {
@@ -4818,7 +5008,8 @@ class MainActivity : ComponentActivity() {
                   if (scanning || searchMessage.startsWith("Scan ")) {
                     CompactScanSummary(scanning, networkPaused, stopRequested, pricingStage,
                       scannedCount, candidateCount, scannerResults.size, visibleScannerResults.size,
-                      searchMessage, scanSummaryExpanded, { scanSummaryExpanded = !scanSummaryExpanded })
+                      searchMessage, scanSummaryExpanded, { scanSummaryExpanded = !scanSummaryExpanded },
+                      ScanRuntime.activeDealTarget, ScanRuntime.targetQualified, ScanRuntime.activeScanLimit)
                   } else if (searchMessage.isNotBlank()) {
                     Text(searchMessage, style = MaterialTheme.typography.bodySmall)
                   }
@@ -4832,7 +5023,9 @@ class MainActivity : ComponentActivity() {
                   if (resultsExpanded && scannerResults.isNotEmpty()) {
                     Row(verticalAlignment = Alignment.CenterVertically,
                       horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
-                      Text("${visibleScannerResults.size}/${scannerResults.size} matches", style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                      Text("${minOf(resultDisplayLimit, visibleScannerResults.size)} shown / ${visibleScannerResults.size} results",
+                        style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                      HelpTip("Result sorting", "Changing filters or sorting does not rerun a scan. Target mode uses the filters selected when it started. Profit sorts per sellable pack; result cards distinguish total profit and per-pack profit.")
                       Box {
                         TextButton(onClick = { sortMenuExpanded = true }) { Text("Sort ▼") }
                         DropdownMenu(sortMenuExpanded, { sortMenuExpanded = false }) {
@@ -4869,12 +5062,6 @@ class MainActivity : ComponentActivity() {
                           })
                         }
                       }
-                    }
-
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                      Text("${visibleScannerResults.size}/${scannerResults.size} matches · showing ${minOf(resultDisplayLimit, visibleScannerResults.size)}",
-                        style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
-                      HelpTip("Result sorting", "Filters and sorting do not rerun the scan. Profit, margin and ROI use each row’s labeled current or historical scenario; unpriced rows are last. Profit sorts per sellable pack. Category ranks are not directly comparable.")
                     }
 
                     visibleScannerResults.take(resultDisplayLimit).forEach { result ->
@@ -5620,4 +5807,3 @@ class MainActivity : ComponentActivity() {
     setContentView(scroll)
   }
 }
-
