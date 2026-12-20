@@ -341,6 +341,11 @@ private fun advanceDiscoveryRotation(context: Context, queries: List<DiscoveryQu
   edit.apply()
 }
 
+private fun reverseSeedPool(category: String, adaptive: Boolean): List<DiscoverySeed> =
+  if (adaptive) (profitDiscoverySeeds[category].orEmpty() + discoverySeeds.getValue(category) +
+    extraDiscoverySeeds[category].orEmpty()).distinctBy { it.term }
+  else discoverySeeds.getValue(category) + extraDiscoverySeeds[category].orEmpty()
+
 // Amazon-first discovery starts from product-family keywords, never bulk-lot
 // marketing terms. Separate rotation and observations keep both modes independent.
 private fun reverseDiscoveryQueries(context: Context, categories: Set<String>, limit: Int,
@@ -353,7 +358,7 @@ private fun reverseDiscoveryQueries(context: Context, categories: Set<String>, l
   val ordered = selected.drop(rotation) + selected.take(rotation)
   val budget = minOf(20, maxOf(selected.size, (limit + 9) / 10))
   val groups = ordered.map { category ->
-    val seeds = discoverySeedPool(category, adaptive)
+    val seeds = reverseSeedPool(category, adaptive)
     val cursor = (prefs.getInt("reverseSeed:$category", 0) and Int.MAX_VALUE) % seeds.size
     val queries = (seeds.drop(cursor) + seeds.take(cursor)).map { DiscoveryQuery(it.term, category, it.categoryId) }
     if (!adaptive || rotationCount % 3 == 2) queries else {
@@ -377,7 +382,7 @@ private fun advanceReverseDiscovery(context: Context, queries: List<DiscoveryQue
   val edit = prefs.edit()
   edit.putInt("reverseRotation", ((prefs.getInt("reverseRotation", 0) and Int.MAX_VALUE) + 1) % 100_000)
   for ((category, group) in queries.groupBy { it.category }) {
-    val cycle = discoverySeedPool(category, adaptive).size
+    val cycle = reverseSeedPool(category, adaptive).size
     val old = (prefs.getInt("reverseSeed:$category", 0) and Int.MAX_VALUE) % cycle
     edit.putInt("reverseSeed:$category", (old + group.size) % cycle)
   }
@@ -1743,6 +1748,11 @@ private fun findConfidentMatch(ebay: EbayListing, products: List<AmazonProduct>)
       exactBrand && titleModel && shared >= 3 && coverage >= 0.55 ->
         Match(product, "Brand and model in title; verify model and variant",
           MatchConfidence.LOW, score)
+      exactBrand && ebay.detailed && ebayWords == productWords && shared >= 4 &&
+          ebay.quantityEvidence.count != null && ebay.quantityEvidence.count == product.quantityEvidence.count &&
+          measurementTokens(ebay.title) == measurementTokens(product.title) ->
+        Match(product, "Brand and matching product title; verify model and retail package",
+          MatchConfidence.MEDIUM, score)
       exactBrand && normalized(ebay.title) == normalized(product.title) && shared >= 3 ->
         Match(product, "Same brand and title; verify identifier and package",
           MatchConfidence.LOW, score)
@@ -1808,13 +1818,19 @@ private fun findQuantityMatches(ebay: EbayListing, products: List<AmazonProduct>
     val titleIdentity = shared >= 3 && coverage >= 0.70 && similarity >= 0.55
     if (!strongIdentity && !titleIdentity) return@mapNotNull null
     val primaryConflict = primaryModelConflict(ebay, p)
+    // Identical quantity-neutral identity words can support medium confidence
+    // only with a confirmed brand, clear counts and no conflicting barcode.
+    // Similar (but unequal) titles remain low; packaging still needs review.
+    val strongTitle = exactBrand && wordsA == wordsB && shared >= 4 &&
+      sizesA == sizesB && (ebay.identifiers.isEmpty() || p.identifiers.isEmpty() || sameBarcode)
     val explanation = when {
       primaryConflict -> "Primary model numbers differ; shared catalog evidence requires manual verification"
       strongIdentity -> "Brand and model/barcode evidence match"
+      strongTitle -> "Brand and quantity-neutral product title match"
       else -> "Similar quantity-neutral title and brand"
     }
     Match(p, "$explanation; verify identical units and retail packaging",
-      if (strongIdentity && !primaryConflict) MatchConfidence.MEDIUM else MatchConfidence.LOW,
+      if ((strongIdentity || strongTitle) && !primaryConflict) MatchConfidence.MEDIUM else MatchConfidence.LOW,
       similarity + coverage + (if (strongIdentity) 3.0 else 0.0), QuantityPlan(units, pack))
   }.sortedWith(compareByDescending<Match> { it.confidence.priority }.thenByDescending { it.score })
   // Price distinct ASINs even if they share a pack size. Prefer diversity first,
@@ -2395,6 +2411,7 @@ private fun CompactDropdown(selected: String, options: List<String>, onSelected:
     }
   }
 }
+
 @Composable
 private fun MetricLine(label: String, value: String, emphasized: Boolean = false, color: Color = Color.Unspecified) {
   Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
@@ -2439,7 +2456,6 @@ private data class KeepaHistory(
 )
 private class KeepaReadFailure(val publicMessage: String, val tokens: Int? = null,
   val retryMs: Long = 0L) : Exception(publicMessage)
-
 private fun keepaTimestamp(minutes: Long, now: Long): Long? {
   if (minutes !in 1L..100_000_000L) return null
   val timestamp = (minutes + 21_564_000L) * 60_000L
@@ -3771,7 +3787,7 @@ private fun reverseKeyword(product: AmazonProduct, shorter: Boolean = false): St
   val brand = if (knownValue(product.brand).isNotBlank() && !containsPhrase(cleaned, product.brand))
     listOf(product.brand) else emptyList()
   return (brand + words).distinctBy { it.lowercase(Locale.US) }
-    .take(if (shorter) 8 else 10).joinToString(" ")
+    .take(if (shorter) 6 else 9).joinToString(" ")
 }
 private fun reverseCatalogEligible(product: AmazonProduct, criteria: ResultCriteria?): Boolean {
   if (!product.asin.matches(Regex("[A-Z0-9]{10}")) || product.isParent ||
@@ -3790,6 +3806,41 @@ private fun reverseCatalogEvidence(product: AmazonProduct): Int =
     (if (product.quantityEvidence.count != null) 2 else 0) +
     (if (product.rank != null) 1 else 0)
 
+// Rank is only a coarse demand clue within a discovery family, not a sales
+// estimate or a hard cross-category exclusion.
+private fun reverseCatalogPriority(product: AmazonProduct): Double {
+  val rankBoost = product.rank?.takeIf { it > 0 }?.let {
+    (6.0 - kotlin.math.log10(it.toDouble())).coerceIn(0.0, 6.0)
+  } ?: 0.0
+  val packBoost = when (product.quantityEvidence.count) {
+    1 -> 2.0
+    2, 3, 4 -> 1.0
+    else -> 0.0
+  }
+  return reverseCatalogEvidence(product) + rankBoost + packBoost
+}
+
+private fun reverseRecentAsins(context: Context, now: Long): MutableMap<String, Long> {
+  val raw = discoveryPrefs(context).getString("reverseRecentAsins", "{}") ?: "{}"
+  val json = runCatching { JSONObject(raw) }.getOrDefault(JSONObject())
+  val result = mutableMapOf<String, Long>()
+  val keys = json.keys()
+  while (keys.hasNext()) {
+    val key = keys.next()
+    val timestamp = json.optLong(key, 0)
+    if (timestamp in (now - DAY_MS)..now) result[key] = timestamp
+  }
+  return result
+}
+private fun saveReverseRecentAsins(context: Context, recent: Map<String, Long>, processed: Set<String>) {
+  val now = System.currentTimeMillis()
+  val updated = recent.toMutableMap()
+  processed.forEach { updated[it] = now }
+  val json = JSONObject()
+  updated.entries.sortedByDescending { it.value }.take(2000).forEach { json.put(it.key, it.value) }
+  discoveryPrefs(context).edit().putString("reverseRecentAsins", json.toString()).apply()
+}
+
 private fun balancedReverseCatalog(groups: List<List<ReverseCatalogCandidate>>, cap: Int): List<ReverseCatalogCandidate> {
   val seen = mutableSetOf<String>()
   val result = mutableListOf<ReverseCatalogCandidate>()
@@ -3802,29 +3853,119 @@ private fun balancedReverseCatalog(groups: List<List<ReverseCatalogCandidate>>, 
   }
   return result
 }
-private fun reverseSummaryRoom(listing: EbayListing, target: ReverseTarget, quantityMode: Boolean): Double {
+
+// Estimate a single listing, never assume that multiple eBay lots are available.
+// Unknown shipping and quantity are handled as uncertainty, not as verified zero
+// shipping or a fabricated pack count.
+private data class ReverseSummaryEconomics(val sales: Int, val allocation: Double,
+  val ceiling: Double, val net: Double, val cash: Double, val certainQuantity: Boolean) {
+  val room: Double get() = minOf(net, cash)
+}
+private fun reverseSummaryEconomics(listing: EbayListing, target: ReverseTarget,
+  quantityMode: Boolean): ReverseSummaryEconomics {
   val available = listing.quantityEvidence.count
   val amazonCount = target.product.quantityEvidence.count
-  val plan = if (quantityMode && !listing.quantityEvidence.conflict && available != null &&
-      amazonCount != null && amazonCount > 0 && available > amazonCount) QuantityPlan(available, amazonCount) else null
+  val quantityKnown = !listing.quantityEvidence.conflict && !target.product.quantityEvidence.conflict &&
+    available != null && amazonCount != null
+  val plan = if (quantityMode && quantityKnown && available != null && amazonCount != null &&
+      available > amazonCount && amazonCount > 0) QuantityPlan(available, amazonCount) else null
   val sales = plan?.sellablePacks ?: 1
-  val allocation = if (plan != null) (plan.sellablePacks * plan.amazonUnits).toDouble() / plan.ebayUnits else 1.0
-  // Unknown shipping is only a provisional ranking clue: detail retrieval and
-  // actual shipping are required before creating a visible opportunity.
-  return target.economics.fullLotCeiling(sales, allocation) - (listing.price + (listing.shipping ?: 0.0))
+  val allocation = plan?.let { (it.sellablePacks * it.amazonUnits).toDouble() / it.ebayUnits } ?: 1.0
+  val landed = listing.price + (listing.shipping ?: 0.0)
+  val economics = target.economics
+  return ReverseSummaryEconomics(sales, allocation, economics.fullLotCeiling(sales, allocation),
+    economics.beforePurchasePerPack - landed * allocation / sales,
+    economics.beforePurchasePerPack * sales - landed, quantityKnown)
 }
-private fun reverseSummaryScore(listing: EbayListing, target: ReverseTarget, quantityMode: Boolean): Double {
+private data class ReverseIdentity(val brand: String, val words: Set<String>,
+  val identifiers: Set<String>, val models: Set<String>)
+private fun reverseIdentity(listing: EbayListing): ReverseIdentity =
+  ReverseIdentity(knownValue(listing.brand), quantityWords(listing.title), listing.identifiers.toSet(),
+    (listing.models + listing.model).map { modelValue(it) }.filter { it.isNotBlank() }.toSet())
+private fun reverseIdentity(product: AmazonProduct): ReverseIdentity =
+  ReverseIdentity(knownValue(product.brand), quantityWords(product.title), product.identifiers.toSet(),
+    (product.models + product.model).map { modelValue(it) }.filter { it.isNotBlank() }.toSet())
+private fun reverseSummaryOverlap(a: ReverseIdentity, b: ReverseIdentity): Double =
+  a.words.intersect(b.words).size.toDouble() / minOf(a.words.size, b.words.size).coerceAtLeast(1)
+private fun reverseRelatedSummary(a: ReverseIdentity, b: ReverseIdentity): Boolean {
+  if (a.brand.isNotBlank() && b.brand.isNotBlank() && a.brand != b.brand) return false
+  return a.identifiers.intersect(b.identifiers).isNotEmpty() || reverseSummaryOverlap(a, b) >= 0.50
+}
+private fun reverseClearlyImpossible(listing: EbayListing, target: ReverseTarget,
+  quantityMode: Boolean): Boolean {
+  val estimate = reverseSummaryEconomics(listing, target, quantityMode)
+  // Do not eliminate an unknown-quantity lot just because it costs more than
+  // one Amazon pack. Summary shipping can change, so prune using item price alone.
+  // Require the known pack count to be explicit in the title for early exclusion.
+  val explicitCount = listing.quantityEvidence.count
+  val titleConfirmsCount = explicitCount != null && explicitCount in explicitCounts(listing.title)
+  val reliableForPruning = !quantityMode || (estimate.certainQuantity && titleConfirmsCount)
+  return reliableForPruning && listing.price > estimate.ceiling + 0.005
+}
+private fun reverseSummaryScore(listing: EbayListing, target: ReverseTarget, quantityMode: Boolean,
+  a: ReverseIdentity, b: ReverseIdentity): Double {
   val evidence = listingEvidence(listing, quantityMode)
   if (evidence < 0) return -1000.0
-  val barcode = listing.identifiers.intersect(target.product.identifiers.toSet()).isNotEmpty()
-  val brand = knownValue(listing.brand).isNotBlank() && knownValue(listing.brand) == knownValue(target.product.brand)
-  val a = quantityWords(listing.title)
-  val b = quantityWords(target.product.title)
-  val shared = a.intersect(b).size
-  val overlap = shared.toDouble() / minOf(a.size, b.size).coerceAtLeast(1)
-  val room = reverseSummaryRoom(listing, target, quantityMode)
-  return evidence + (if (barcode) 35.0 else 0.0) + (if (brand) 8.0 else 0.0) +
-    overlap * 15.0 + (room / maxOf(1.0, target.economics.ceilingPerPack)).coerceIn(-3.0, 3.0) * 5.0
+  val barcode = a.identifiers.intersect(b.identifiers).isNotEmpty()
+  val brand = a.brand.isNotBlank() && a.brand == b.brand
+  val model = a.models.intersect(b.models).isNotEmpty()
+  val estimate = reverseSummaryEconomics(listing, target, quantityMode)
+  val surplus = minOf(estimate.net - target.economics.requiredProfitPerPack, estimate.cash / estimate.sales)
+  // Economics is the primary ranking signal. Identity evidence and shipping
+  // certainty prevent generic cheap items from dominating the verification queue.
+  return evidence * 0.6 + (if (barcode) 28.0 else 0.0) + (if (brand) 10.0 else 0.0) +
+    (if (model) 15.0 else 0.0) + reverseSummaryOverlap(a, b) * 24.0 +
+    (if (surplus >= 0.0) 22.0 else -20.0) +
+    (surplus / maxOf(1.0, target.economics.ceilingPerPack)).coerceIn(-2.0, 1.0) * 16.0 +
+    (estimate.cash / 20.0).coerceIn(-4.0, 6.0) * 3.0 +
+    (if (listing.shipping != null) 5.0 else -5.0) +
+    (if (quantityMode && estimate.sales > 1) 7.0 else 0.0)
+}
+private data class ReverseCheck(val listing: EbayListing, val target: ReverseTarget,
+  val score: Double, val promising: Boolean)
+
+private fun prioritizedReverseChecks(candidates: Collection<ReverseCheck>, limit: Int, automatic: Boolean): List<ReverseCheck> {
+  if (limit <= 0) return emptyList()
+  val ranked = candidates.sortedByDescending { it.score }
+  val selected = linkedMapOf<String, ReverseCheck>()
+  val primaryBudget = (limit * 2 / 3).coerceAtLeast(1)
+  val promising = ranked.filter { it.promising }
+  val exploration = ranked.filterNot { it.promising }
+  val byFamily = promising.groupBy { discoveryKey(it.target.candidate.source) }
+  val maxPerFamily = maxOf(2, (primaryBudget + byFamily.size.coerceAtLeast(1) - 1) /
+    byFamily.size.coerceAtLeast(1) * 2)
+  val familyCounts = mutableMapOf<String, Int>()
+  for (row in promising) {
+    if (selected.size >= primaryBudget) break
+    val family = discoveryKey(row.target.candidate.source)
+    val count = familyCounts[family] ?: 0
+    if (count >= maxPerFamily) continue
+    selected[listingKey(row.listing)] = row
+    familyCounts[family] = count + 1
+  }
+  // Keep a bounded exploration reserve, not a quota that forces unprofitable
+  // detail lookups. Unknown counts, shipping or text may become clearer in detail.
+  val explorationBudget = minOf(limit - selected.size, maxOf(1, limit / (if (automatic) 8 else 3)))
+  val explorationFamilies = exploration.groupBy { discoveryKey(it.target.candidate.source) }
+  var explored = 0
+  for (i in 0 until (explorationFamilies.values.maxOfOrNull { it.size } ?: 0)) {
+    if (explored >= explorationBudget) break
+    for (group in explorationFamilies.values) {
+      if (explored >= explorationBudget) break
+      val row = group.getOrNull(i) ?: continue
+      val key = listingKey(row.listing)
+      if (key !in selected) { selected[key] = row; explored++ }
+    }
+  }
+  for (i in 0 until (byFamily.values.maxOfOrNull { it.size } ?: 0)) {
+    for (group in byFamily.values) {
+      if (selected.size >= limit) return selected.values.toList()
+      val row = group.getOrNull(i) ?: continue
+      val key = listingKey(row.listing)
+      if (key !in selected) selected[key] = row
+    }
+  }
+  return selected.values.toList()
 }
 
 private data class ScanConfig(
@@ -3952,12 +4093,14 @@ private object ScanRuntime {
     pricingStage = false
   }
 
-  // Bounded first edition of Amazon-first: a fixed eBay detail/check cap,
-  // with a separate Amazon sample budget rather than an unbounded catalog walk.
+  // Profit-first Amazon discovery stays bounded by the user-selected detail cap,
+  // a pricing sample budget, and a separate eBay search budget.
   private suspend fun runAmazonFirst(context: Context, config: ScanConfig) {
     val limit = config.limit
     val criteria = config.targetCriteria
     val runGeneration = generation
+    val scanStartedAt = SystemClock.elapsedRealtime()
+    var ebayAttempts = 0
     var connectionRetries = 0
     var connectionPauses = 0
     var catalogErrors = 0
@@ -3973,6 +4116,10 @@ private object ScanRuntime {
     var exactSearches = 0
     var lotSearches = 0
     var skippedSummary = 0
+    var reusedSearches = 0
+    var queuedSummaryCount = 0
+    var rateRetries = 0
+    var ratePauses = 0
     var unknownShipping = 0
     var identityRejected = 0
     var checked = 0
@@ -3985,6 +4132,10 @@ private object ScanRuntime {
     val summaryKeys = mutableSetOf<String>()
     val checkedKeys = mutableSetOf<String>()
     val skippedKeys = mutableSetOf<String>()
+    val economicSkippedKeys = mutableSetOf<String>()
+    val processedAsins = mutableSetOf<String>()
+    val recentAsins = if (config.automatic && config.adaptiveDiscovery)
+      reverseRecentAsins(context, System.currentTimeMillis()) else mutableMapOf<String, Long>()
     val matchedKeys = mutableSetOf<String>()
     val matchedRows = mutableListOf<ScannerDeal>()
     val learned = mutableListOf<ScanCandidate>()
@@ -4003,6 +4154,51 @@ private object ScanRuntime {
         } finally { if (generation == runGeneration) networkPaused = false }
       }
     )
+    // Respect provider throttling rather than discarding all queued work.
+    // A short explicit Retry-After permits one automatic retry. Otherwise pause
+    // and let the user resume after the allowance resets. The foreground
+    // service owns the in-memory queue; process death still ends the scan.
+    var nextEbayAt = 0L
+    suspend fun <T> ebayRequest(label: String, request: suspend () -> T): T {
+      var autoRetried = false
+      while (true) {
+        if (stopRequested) throw ScanStoppedException()
+        while (SystemClock.elapsedRealtime() < nextEbayAt) {
+          if (stopRequested) throw ScanStoppedException()
+          delay(150L)
+        }
+        try {
+          return recovery.request(label) {
+            nextEbayAt = SystemClock.elapsedRealtime() + 450L
+            ebayAttempts++
+            request()
+          }
+        } catch (e: WorkerRequestException) {
+          if (!e.throttled) throw e
+          val retry = e.retryAfterSeconds
+          if (!autoRetried && retry != null && retry in 0L..120L) {
+            autoRetried = true
+            rateRetries++
+            val deadline = SystemClock.elapsedRealtime() + maxOf(2L, retry) * 1000L
+            while (SystemClock.elapsedRealtime() < deadline) {
+              if (stopRequested) throw ScanStoppedException()
+              val seconds = ((deadline - SystemClock.elapsedRealtime() + 999L) / 1000L).coerceAtLeast(1L)
+              searchMessage = "$label — eBay rate limit, retry in ${seconds}s"
+              delay(250L)
+            }
+          } else {
+            ratePauses++
+            networkPaused = true
+            searchMessage = "eBay request allowance reached. Queue and completed results retained while this scan remains active. Resume after the allowance resets."
+            try {
+              while (networkPaused && !stopRequested) delay(250L)
+              if (stopRequested) throw ScanStoppedException()
+            } finally { if (generation == runGeneration) networkPaused = false }
+            autoRetried = false
+          }
+        }
+      }
+    }
     try {
       searchMessage = "Amazon-first · checking Worker capabilities..."
       val capabilities = try { recovery.request("Checking reverse-search Worker") { workerGet("capabilities") } }
@@ -4036,7 +4232,8 @@ private object ScanRuntime {
             }
           }
           val eligible = products.filter { reverseCatalogEligible(it, criteria) }
-            .sortedByDescending { reverseCatalogEvidence(it) }
+            .sortedWith(compareBy<AmazonProduct> { if (config.adaptiveDiscovery && it.asin in recentAsins) 1 else 0 }
+              .thenByDescending { if (config.adaptiveDiscovery) reverseCatalogPriority(it) else reverseCatalogEvidence(it).toDouble() })
           eligible.forEach { allCatalogAsins.add(it.asin) }
           eligibleCatalog = allCatalogAsins.size
           groups.add(eligible.map { ReverseCatalogCandidate(it, query) })
@@ -4049,7 +4246,9 @@ private object ScanRuntime {
         }
       }
       eligibleCatalog = allCatalogAsins.size
-      val amazonCap = minOf(40, maxOf(10, (limit + 3) / 4))
+      val amazonCap = if (config.automatic && config.adaptiveDiscovery)
+        minOf(80, maxOf(10, (limit * 3 + 9) / 10))
+        else minOf(40, maxOf(10, (limit + 3) / 4))
       val sample = balancedReverseCatalog(groups, amazonCap)
       sampled = sample.size
       val targets = mutableListOf<ReverseTarget>()
@@ -4073,10 +4272,10 @@ private object ScanRuntime {
               lastError = result.errors[asin.uppercase(Locale.US)] ?: result.unassignedError.ifBlank { "No pricing response for $asin" }
               continue
             }
-            if (price.lowestOffer == null) { withoutOffer++; continue }
+            if (price.lowestOffer == null) { withoutOffer++; processedAsins.add(asin); continue }
             pricedAsins++
             val economics = reverseEconomics(row.product, price, config)
-            if (economics == null) { noBuyingRoom++; continue }
+            if (economics == null) { noBuyingRoom++; processedAsins.add(asin); continue }
             targets.add(ReverseTarget(row, price, economics))
           }
           if (result.throttled) pricingNotice = "Amazon pricing throttled; only already priced ASINs were searched."
@@ -4091,43 +4290,89 @@ private object ScanRuntime {
       pricingStage = false
       val targetByAsin = targets.associateBy { it.product.asin }
       val products = groups.flatten().map { it.product }.distinctBy { it.asin }
-      // Inspect cheap matches for several distinct catalog products instead of
-      // spending the entire detail cap on the first product's search results.
-      val perTargetCap = if (!config.automatic && targets.size == 1) minOf(limit, 20)
-        else minOf(5, maxOf(2, (limit + targets.size.coerceAtLeast(1) - 1) / targets.size.coerceAtLeast(1) + 1))
+      // Search first, then spend detail calls on the highest-potential unique
+      // listings across families, not a fixed number of weak results per ASIN.
       val userMax = if (criteria != null && criteria.useBuyingPriceRange) criteria.ebayPriceRange.endInclusive.toDouble() else null
-      for ((index, target) in targets.withIndex()) {
-        if (stopRequested || haltReason.isNotBlank() || checked >= limit) break
+      val userMin = if (criteria != null && criteria.useBuyingPriceRange) criteria.ebayPriceRange.start.toDouble() else null
+      val searchBudget = minOf(160, maxOf(8, (limit + 1) / 2))
+      val searchCache = mutableMapOf<String, EbaySearchPage>()
+      val identities = targets.associate { it.product.asin to reverseIdentity(it.product) }
+      val queued = linkedMapOf<String, ReverseCheck>()
+      val quantityOnly = config.quantityMode && criteria?.quantityOnly == true
+      val orderedTargets = if (config.adaptiveDiscovery && config.automatic) targets.sortedWith(
+        compareByDescending<ReverseTarget> {
+          // Room per retail pack is a screening clue only. Use it within a
+          // bounded score so expensive products do not crowd out smaller lots.
+          reverseCatalogPriority(it.product) + minOf(8.0, it.economics.ceilingPerPack / 5.0) -
+            (if (it.product.asin in recentAsins) 8.0 else 0.0)
+        }) else targets
+      for ((index, target) in orderedTargets.withIndex()) {
+        if (stopRequested || haltReason.isNotBlank() || ebayQueries >= searchBudget) break
         val product = target.product
         val source = target.candidate.source
         val keyword = reverseKeyword(product)
         val shortKeyword = reverseKeyword(product, shorter = true)
         val barcode = reverseBarcode(product)
         val directCeiling = minOf(target.economics.ceilingPerPack, userMax ?: 1000000.0, 1000000.0)
-        val label = "Amazon-first · eBay target ${index + 1}/${targets.size}: ${product.title.take(80)} · max ${money(directCeiling)}/pack"
+        val label = "Amazon-first · eBay target ${index + 1}/${orderedTargets.size}: ${product.title.take(80)}"
         searchMessage = label
-        val discovered = linkedMapOf<String, EbayListing>()
         suspend fun discover(term: String, code: String?, max: Double?, bulk: Boolean): Int {
           if (stopRequested || haltReason.isNotBlank() || (code == null && term.isBlank()) ||
-              (max != null && max < 0.01)) return 0
-          if (excludedResearchTitle(term)) return 0
-          // Exact barcode searches are not constrained by a possibly incorrect
-          // store category; text searches use the selected category if automatic.
+              (max != null && max < 0.01) || excludedResearchTitle(term)) return 0
           val query = DiscoveryQuery(term, source.category, if (code != null) null else source.categoryId)
+          val cacheKey = "${query.categoryId}|${code.orEmpty()}|${term.lowercase(Locale.US)}|${max?.let { kotlin.math.floor(it * 100) }}"
           return try {
-            ebayQueries++
-            if (code != null) exactSearches++
-            if (bulk) lotSearches++
-            val page = recovery.request(label) { searchEbayPage(query, DISCOVERY_PAGE_SIZE, 0,
-              reverse = true, gtin = code, maxPrice = max) }
+            val cached = searchCache[cacheKey]
+            val page = if (cached != null) { reusedSearches++; cached } else {
+              if (ebayQueries >= searchBudget) return 0
+              ebayQueries++
+              if (code != null) exactSearches++
+              if (bulk) lotSearches++
+              ebayRequest(label) { searchEbayPage(query, DISCOVERY_PAGE_SIZE, 0,
+                reverse = true, gtin = code, maxPrice = max) }.also { searchCache[cacheKey] = it }
+            }
+            processedAsins.add(product.asin)
+            var promising = 0
             for (listing in page.listings) {
               val key = listingKey(listing)
               summaryKeys.add(key)
-              if (listingEvidence(listing, config.quantityMode) < 0) {
+              if (listingEvidence(listing, config.quantityMode) < 0 ||
+                  (userMin != null && listing.price < userMin) ||
+                  (userMax != null && listing.price > userMax)) {
                 if (skippedKeys.add(key)) skippedSummary++
-              } else if (key !in checkedKeys && key !in discovered) discovered[key] = listing
+                continue
+              }
+              // A lot found for a 1-pack can be profitable on a 2-pack or another
+              // priced variant. Test related targets before pruning by cost.
+              val identity = reverseIdentity(listing)
+              val related = targets.filter { other -> other.product.asin == product.asin ||
+                reverseRelatedSummary(identity, identities.getValue(other.product.asin)) }
+              val plausible = related.filterNot { reverseClearlyImpossible(listing, it, config.quantityMode) }
+              if (plausible.isEmpty()) {
+                if (key !in queued) economicSkippedKeys.add(key)
+                continue
+              }
+              economicSkippedKeys.remove(key)
+              val viable = plausible.filter { other ->
+                val estimate = reverseSummaryEconomics(listing, other, config.quantityMode)
+                estimate.room > 0.0 && estimate.net + 0.000001 >= other.economics.requiredProfitPerPack &&
+                  reverseRelatedSummary(identity, identities.getValue(other.product.asin)) &&
+                  (!quantityOnly || estimate.sales > 1 || estimate.allocation < 1.0)
+              }
+              val isPromising = viable.isNotEmpty()
+              val bestTarget = viable.ifEmpty { plausible }.maxByOrNull {
+                reverseSummaryScore(listing, it, config.quantityMode, identity, identities.getValue(it.product.asin))
+              } ?: continue
+              val score = reverseSummaryScore(listing, bestTarget, config.quantityMode, identity, identities.getValue(bestTarget.product.asin))
+              if (score <= -1000.0) continue
+              val old = queued[key]
+              if (old == null || (isPromising && !old.promising) ||
+                  (isPromising == old.promising && score > old.score))
+                queued[key] = ReverseCheck(listing, bestTarget, score, isPromising)
+              if (isPromising) promising++
             }
-            page.listings.size
+            candidateCount = minOf(limit, queued.size)
+            promising
           } catch (e: ScanStoppedException) { throw e }
           catch (e: CancellationException) { throw e }
           catch (e: Exception) {
@@ -4137,42 +4382,44 @@ private object ScanRuntime {
             0
           }
         }
-        // Direct same-pack search: an exact barcode + the computed eBay item
-        // price ceiling wherever available, with title fallback for sellers
-        // who do not index the barcode. Shipping is checked locally.
-        if (barcode != null) {
-          val exactCount = discover("", barcode, directCeiling, false)
-          if (exactCount == 0 && keyword.isNotBlank()) discover(keyword, null, directCeiling, false)
-        } else if (keyword.isNotBlank()) discover(keyword, null, directCeiling, false)
-        // Separate, uncapped-by-single-pack-price lot search. The user-defined
-        // buying range still applies if enabled. A lot may cost more upfront.
-        if (config.quantityMode && keyword.isNotBlank() && haltReason.isBlank()) {
-          val lotTerm = "$keyword lot"
-          val lotCount = discover(lotTerm, null, userMax, true)
-          if (lotCount == 0 && shortKeyword.isNotBlank()) discover(shortKeyword, null, userMax, true)
+        // Bulk searches first when enabled, using a shorter product query.
+        // Keep a same-pack barcode/price-ceiling search unless quantity-only.
+        val bulkCount = if (config.quantityMode && shortKeyword.isNotBlank())
+          discover("$shortKeyword lot", null, userMax, true) else 0
+        val directCount = if (quantityOnly) 0 else if (barcode != null)
+          discover("", barcode, directCeiling, false)
+        else discover(shortKeyword.ifBlank { keyword }, null, directCeiling, false)
+        // Only use one additional fallback for weak search streams.
+        if (bulkCount == 0 && directCount == 0) {
+          if (config.quantityMode && shortKeyword.isNotBlank())
+            discover(shortKeyword, null, userMax, true)
+          else if (!quantityOnly && barcode != null)
+            discover(shortKeyword.ifBlank { keyword }, null, directCeiling, false)
         }
-        if (discovered.isEmpty() && !config.quantityMode && shortKeyword.isNotBlank() && shortKeyword != keyword)
-          discover(shortKeyword, null, directCeiling, false)
-        val rows = discovered.values.sortedByDescending { reverseSummaryScore(it, target, config.quantityMode) }
-          .take(minOf(perTargetCap, limit - checked))
-        candidateCount = (checked + rows.size).coerceAtMost(limit)
-        for (summary in rows) {
+      }
+      val rows = prioritizedReverseChecks(queued.values, limit, config.automatic)
+      queuedSummaryCount = queued.size
+      candidateCount = rows.size
+      for (row in rows) {
           if (stopRequested || haltReason.isNotBlank() || checked >= limit) break
+          val summary = row.listing
+          val source = row.target.candidate.source
           val key = listingKey(summary)
           if (!checkedKeys.add(key)) continue
-          checked++
-          scannedCount = checked
-          searchMessage = "Amazon-first · verifying $checked/$limit: ${summary.title}"
-          val listing = try { recovery.request("Verifying eBay listing $checked") { fetchEbayDetails(summary) } }
+          searchMessage = "Amazon-first · verifying ${checked + 1}/${rows.size}: ${summary.title}"
+          val listing = try { ebayRequest("Verifying eBay listing ${checked + 1}") { fetchEbayDetails(summary) } }
           catch (e: ScanStoppedException) { throw e }
           catch (e: CancellationException) { throw e }
           catch (e: Exception) {
             ebayDetailErrors++
             lastError = e.message.orEmpty().take(180)
-            // Do not upgrade a summary-only comparison to a verified result.
             if (e is WorkerRequestException && e.throttled) haltReason = "eBay detail allowance reached."
+            checked++
+            scannedCount = checked
             continue
           }
+          checked++
+          scannedCount = checked
           if (listing.restricted || listing.choiceListing || listing.alternativeListing ||
               alternativeListing(listing.title, listing.brand) || !isFactoryNew(listing) ||
               listing.currency != "USD" || listing.identifiers.size > 1 || knownMixedOrUncertainLot(listing)) {
@@ -4218,18 +4465,21 @@ private object ScanRuntime {
             }
           }
           learned.add(ScanCandidate(listing, source.category, "reverse|${discoveryKey(source)}"))
-        }
       }
     } catch (e: ScanStoppedException) { /* summarize completed work below */ }
     catch (e: CancellationException) { throw e }
     catch (e: Exception) { haltReason = e.message.orEmpty().ifBlank { e.javaClass.simpleName }.take(200) }
     finally {
-      if (config.automatic && config.adaptiveDiscovery && learned.isNotEmpty())
-        runCatching { updateProfitYield(context, learned, matchedRows) }
+      if (config.automatic && config.adaptiveDiscovery) {
+        if (learned.isNotEmpty()) runCatching { updateProfitYield(context, learned, scannerResults) }
+        if (processedAsins.isNotEmpty()) runCatching { saveReverseRecentAsins(context, recentAsins, processedAsins) }
+      }
       runCatching { priceStore.close() }
       if (generation == runGeneration) { networkPaused = false; pricingStage = false }
     }
-    candidateCount = checked
+    // Keep the actual queued total on an interrupted scan; distinguish it
+    // from the user-defined maximum and the number of checked listings.
+    candidateCount = maxOf(candidateCount, checked)
     val positive = matchedRows.filter { it.profitPerSale > 0.0 && it.cashSurplus > 0.0 }
     val uniquePositive = positive.map { listingKey(it.ebay) }.toSet()
     val qualified = scannerResults.map { listingKey(it.ebay) }.toSet()
@@ -4241,13 +4491,17 @@ private object ScanRuntime {
       " Amazon-first · $amazonCatalogSearches catalog searches, $eligibleCatalog eligible unique ASINs, $sampled sampled ($priceBatches pricing batches), " +
       "$pricedAsins live offers, $withoutOffer without a current offer, $noBuyingRoom without buying room. " +
       "$ebayQueries eBay searches ($exactSearches exact barcode, $lotSearches bulk/quantity), ${summaryKeys.size} unique eBay summaries, " +
-      "$checked selected listings checked (cap $limit), $skippedSummary unsuitable summaries skipped, $identityRejected identity/condition or unpriced-match rejections, $unknownShipping unknown shipping. " +
+      "$checked of $candidateCount queued listings checked (cap $limit), $skippedSummary unsuitable summaries skipped, ${economicSkippedKeys.count { it !in checkedKeys }} impossible-price summaries skipped, ${maxOf(0, queuedSummaryCount - candidateCount)} lower-potential summaries not selected, $reusedSearches searches reused. " +
+      "$identityRejected identity/condition or unpriced-match rejections, $unknownShipping unknown shipping. " +
       "Current-price funnel: ${matchedKeys.size} matched unique listings; ${uniquePositive.size} positive after full-lot cost; " +
       "${qualified.size} meet scan-start net/margin criteria (${confident.size} medium/high); ${scannerResults.count { it.quantityPlan != null }} profitable quantity-adjusted rows. " +
       "${visible.map { listingKey(it.ebay) }.distinct().size} unique listings visible at scan-start display filters. " +
+      "Efficiency: $ebayAttempts eBay request attempts, ${(SystemClock.elapsedRealtime() - scanStartedAt) / 1000L}s elapsed, " +
+      "${"%.1f".format(Locale.US, 100.0 * qualified.size / ebayAttempts.coerceAtLeast(1))} qualifying listings per 100 eBay attempts. " +
       (best?.let { "Best medium/high current net per Amazon pack: ${money(it.profitPerSale)}. " } ?: "") +
       "$catalogErrors Amazon catalog errors, $pricingErrors Amazon pricing errors, $ebaySearchErrors eBay search errors, $ebayDetailErrors eBay detail errors." +
       (if (connectionRetries > 0 || connectionPauses > 0) " $connectionRetries connection retries, $connectionPauses connection pauses." else "") +
+      (if (rateRetries > 0 || ratePauses > 0) " $rateRetries eBay rate-limit retries, $ratePauses rate-limit pauses." else "") +
       (if (pricingNotice.isNotBlank()) " $pricingNotice" else "") +
       (if (searchedFamilies.isNotEmpty()) " Families: ${searchedFamilies.take(16).joinToString(" · ")}." else "") +
       (if (historyWarning.isNotBlank()) " $historyWarning." else "") +
@@ -4570,7 +4824,6 @@ private object ScanRuntime {
             }
           }
         }
-
         val byAsin = pending.groupBy { it.match.product.asin.uppercase(Locale.US) }
         suspend fun applyPrice(asin: String, pricing: AmazonPriceResult?, error: String = "") {
           val rows = byAsin[asin].orEmpty()
@@ -5593,7 +5846,7 @@ class MainActivity : ComponentActivity() {
                       CompactDropdown(if (amazonFirst) "Amazon-first" else "eBay-first", listOf("eBay-first", "Amazon-first"),
                         { amazonFirst = it == "Amazon-first" }, enabled = !scanning)
                     }
-                    HelpTip("Search direction", "eBay-first starts with listings. Amazon-first starts with live Amazon offers, calculates a buying ceiling and searches eBay by barcode and product keywords, including separate quantity lots. It uses a fixed listing cap for this first version. Continuous targets and historical/no-offer research remain available in eBay-first.")
+                    HelpTip("Search direction", "eBay-first starts with listings. Amazon-first starts with live Amazon offers, calculates a buying ceiling and searches eBay by barcode and product keywords, including separate quantity lots. It ranks promising unique listings before verifying them, up to your selected cap. Continuous targets and historical/no-offer research remain available in eBay-first.")
                   }
                   if (!automaticMode) {
                     OutlinedTextField(productSearch, { productSearch = it },
@@ -5704,7 +5957,7 @@ class MainActivity : ComponentActivity() {
                         if (includeQuantityMatches) CompactCheck("Quantity-adjusted results only", quantityOnly, { quantityOnly = it })
                         if (automaticMode) Row(verticalAlignment = Alignment.CenterVertically) {
                           CompactCheck("Profit-focused discovery", adaptiveDiscovery, { adaptiveDiscovery = it }, !scanning, Modifier.weight(1f))
-                          HelpTip("Profit-focused discovery", if (amazonFirst) "Samples identifiable Amazon products and separately remembers profitable product-family searches. Rotates new families alongside past winners. Results use the entered cost estimates, not guaranteed demand or sales." else "Search more specific product families and bulk lots, prioritize lower landed unit costs within a keyword, and learn from positive current net profit and full-lot cash surplus. At least one third of candidate slots remain available for exploration when past winners exist. Turn off to use standard category discovery. No profit or sale is guaranteed.")
+                          HelpTip("Profit-focused discovery", if (amazonFirst) "Prioritizes identifiable Amazon products, buying room and plausible bulk offers. Rotates product families and recently sampled ASINs, ranks promising eBay summaries before full detail requests and pauses on eBay rate limits. Results use the entered cost estimates, not guaranteed demand or sales." else "Search more specific product families and bulk lots, prioritize lower landed unit costs within a keyword, and learn from positive current net profit and full-lot cash surplus. At least one third of candidate slots remain available for exploration when past winners exist. Turn off to use standard category discovery. No profit or sale is guaranteed.")
                         }
                         HorizontalDivider()
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -6617,4 +6870,5 @@ class MainActivity : ComponentActivity() {
     setContentView(scroll)
   }
 }
+
 
