@@ -189,6 +189,67 @@ private val extraDiscoverySeeds = mapOf(
   "Other" to listOf(DiscoverySeed("index cards", "25298"), DiscoverySeed("pencil case", "25298"), DiscoverySeed("craft stickers", "14339"), DiscoverySeed("yarn", "14339"), DiscoverySeed("pet food mat", "1281"), DiscoverySeed("pet grooming comb", "1281"))
 )
 
+// Profit discovery is a hypothesis, not a claim that any specific brand is profitable.
+// Known product families, replenishable items and identity-rich products are better
+// starting points for barcode/model comparison than extremely broad generic terms.
+private val profitDiscoverySeeds = mapOf(
+  "Electronics" to listOf(
+    DiscoverySeed("Logitech mouse", "58058"), DiscoverySeed("SanDisk memory card", "293"),
+    DiscoverySeed("Brother genuine toner", "58058"), DiscoverySeed("Epson ink cartridge", "58058"),
+    DiscoverySeed("Belkin charger", "9394"), DiscoverySeed("HP genuine ink", "58058")),
+  "Toys & Games" to listOf(
+    DiscoverySeed("LEGO sealed set", "220"), DiscoverySeed("Hot Wheels sealed", "220"),
+    DiscoverySeed("Melissa Doug puzzle", "220"), DiscoverySeed("Ravensburger puzzle", "220"),
+    DiscoverySeed("Playmobil set", "220"), DiscoverySeed("Hasbro board game", "220")),
+  "Tools & Home Improvement" to listOf(
+    DiscoverySeed("3M sanding discs", "631"), DiscoverySeed("Bosch drill bits", "631"),
+    DiscoverySeed("DeWalt sanding sheets", "631"), DiscoverySeed("Scotch furniture pads", "159907"),
+    DiscoverySeed("Command replacement strips", "159907"), DiscoverySeed("Frost King weatherstrip", "159907")),
+  "Home & Kitchen" to listOf(
+    DiscoverySeed("Swiffer refills", "11700"), DiscoverySeed("Bissell vacuum bags", "11700"),
+    DiscoverySeed("Brita replacement filters", "20625"), DiscoverySeed("Melitta coffee filters", "20625"),
+    DiscoverySeed("OXO kitchen tools", "20625"), DiscoverySeed("Rubbermaid containers", "20625")),
+  "Clothing & Shoes" to listOf(
+    DiscoverySeed("Hanes socks", "11450"), DiscoverySeed("Gold Toe socks", "11450"),
+    DiscoverySeed("Fruit of the Loom socks", "11450"), DiscoverySeed("Carhartt beanie", "11450"),
+    DiscoverySeed("Dickies socks", "11450"), DiscoverySeed("Dr Scholls insoles", "11450")),
+  "Sports & Outdoors" to listOf(
+    DiscoverySeed("Penn tennis balls", "888"), DiscoverySeed("Wilson tennis balls", "888"),
+    DiscoverySeed("Titleist golf balls", "888"), DiscoverySeed("Callaway golf balls", "888"),
+    DiscoverySeed("Franklin pickleball balls", "888"), DiscoverySeed("Yonex shuttlecocks", "888")),
+  "Collectibles" to listOf(
+    DiscoverySeed("Hallmark ornament boxed", "1"), DiscoverySeed("Funko Pop boxed", "1"),
+    DiscoverySeed("Department 56 ornament", "1"), DiscoverySeed("Disney collectible figurine", "1"),
+    DiscoverySeed("Hallmark keepsake", "1"), DiscoverySeed("Enesco figurine boxed", "1")),
+  "Automotive" to listOf(
+    DiscoverySeed("Bosch wiper blades", "6028"), DiscoverySeed("Rain-X wiper blades", "6028"),
+    DiscoverySeed("FRAM cabin air filter", "6028"), DiscoverySeed("Meguiars microfiber towel", "6028"),
+    DiscoverySeed("3M automotive detailing pads", "6028"), DiscoverySeed("STP air filter", "6028")),
+  "Health & Beauty" to listOf(
+    DiscoverySeed("Old Spice deodorant", "26395"), DiscoverySeed("Dove bar soap", "26395"),
+    DiscoverySeed("Tigi hair styling", "26395"), DiscoverySeed("Burt Bees lip balm", "26395"),
+    DiscoverySeed("Olay body wash", "26395"), DiscoverySeed("Neutrogena facial cleanser", "26395")),
+  "Other" to listOf(
+    DiscoverySeed("Pilot G2 pens", "25298"), DiscoverySeed("Sharpie markers", "25298"),
+    DiscoverySeed("Avery labels", "25298"), DiscoverySeed("Crayola colored pencils", "14339"),
+    DiscoverySeed("Fiskars craft punch", "14339"), DiscoverySeed("Kong dog toy", "1281"))
+)
+private fun discoverySeedPool(category: String, profitMode: Boolean): List<DiscoverySeed> =
+  if (profitMode) profitDiscoverySeeds[category].orEmpty() + discoverySeeds.getValue(category)
+  else discoverySeeds.getValue(category) + extraDiscoverySeeds[category].orEmpty()
+
+private data class ProfitYield(val samples: Double, val reward: Double) {
+  // A neutral prior limits the effect of lucky first results.
+  val score: Double get() = (reward + 0.5) / (samples + 5.0)
+  val proven: Boolean get() = samples >= 4.0 && reward > 0.0
+}
+private fun profitYield(context: Context, source: String): ProfitYield {
+  val p = discoveryPrefs(context)
+  val n = p.getFloat("profitN:$source", 0f).toDouble().coerceAtLeast(0.0)
+  val reward = p.getFloat("profitReward:$source", 0f).toDouble().coerceIn(0.0, n)
+  return ProfitYield(n, reward)
+}
+
 private fun discoveryPrefs(context: Context) =
   context.getSharedPreferences("FlipFinderDiscoveryV2", Context.MODE_PRIVATE)
 
@@ -200,46 +261,82 @@ private fun initialDiscoveryOffset(context: Context, q: DiscoveryQuery): Int =
 
 private fun automaticDiscovery(
   context: Context, categories: Set<String>, limit: Int, quantityMode: Boolean,
-  completeCycle: Boolean = false
+  completeCycle: Boolean = false, profitMode: Boolean = true
 ): List<DiscoveryQuery> {
   val prefs = discoveryPrefs(context)
   val selected = productCategories.filter { it in categories && it in discoverySeeds }
   if (selected.isEmpty()) return emptyList()
-  val rotation = (prefs.getInt("rotation", 0) and Int.MAX_VALUE) % selected.size
+  val rotationKey = if (profitMode) "profitRotation" else "rotation"
+  val rotationCount = prefs.getInt(rotationKey, 0) and Int.MAX_VALUE
+  val rotation = rotationCount % selected.size
   val ordered = selected.drop(rotation) + selected.take(rotation)
+  val variants = if (quantityMode) listOf("lot", "", "pack", "multipack") else listOf("")
   val streamsPerCategory = when {
-    completeCycle -> selected.maxOf { category ->
-      (discoverySeeds.getValue(category).size + extraDiscoverySeeds[category].orEmpty().size) * if (quantityMode) 4 else 1
+    completeCycle -> selected.maxOf { discoverySeedPool(it, profitMode).size * variants.size }
+    // Inspect more independent sources before spending Amazon calls, even in small scans.
+    profitMode -> when {
+      limit >= selected.size * 40 -> 5
+      limit >= selected.size * 15 -> 3
+      else -> 2
     }
     limit >= selected.size * 40 -> 4
     limit >= selected.size * 20 -> 2
     else -> 1
   }
-  return (0 until streamsPerCategory).flatMap { stream ->
-    ordered.mapNotNull { category ->
-      val seeds = discoverySeeds.getValue(category) + extraDiscoverySeeds[category].orEmpty()
-      val variants = if (quantityMode) listOf("lot", "", "pack", "multipack") else listOf("")
-      val cycle = seeds.size * variants.size
-      if (completeCycle && stream >= cycle) return@mapNotNull null
-      val cursor = (prefs.getInt("seed:$category", 0) and Int.MAX_VALUE) % cycle
+  val streams = ordered.associateWith { category ->
+    val seeds = discoverySeedPool(category, profitMode)
+    val cycle = seeds.size * variants.size
+    val cursorKey = if (profitMode) "profitSeed:$category" else "seed:$category"
+    val cursor = (prefs.getInt(cursorKey, 0) and Int.MAX_VALUE) % cycle
+    val rotated = (0 until cycle).map { stream ->
       val index = (cursor + stream) % cycle
       val seed = seeds[index % seeds.size]
       val variant = variants[(index / seeds.size + index % variants.size) % variants.size]
       val term = if (variant.isBlank()) seed.term else "${seed.term} $variant"
       DiscoveryQuery(term, category, seed.categoryId)
+    }.distinctBy { discoveryKey(it) }
+    if (!profitMode) rotated else {
+      val stats = rotated.associateWith { profitYield(context, discoveryKey(it)) }
+      val winners = rotated.filter { stats.getValue(it).proven }
+        .sortedByDescending { stats.getValue(it).score }
+      // Alternate proven keywords and rotating exploration. A completely new
+      // query pool still works on the first scan; a losing keyword is not banned.
+      val result = mutableListOf<DiscoveryQuery>()
+      val seen = mutableSetOf<DiscoveryQuery>()
+      var a = 0
+      var b = 0
+      var exploit = rotationCount % 3 != 2
+      while (result.size < rotated.size) {
+        while (a < winners.size && winners[a] in seen) a++
+        while (b < rotated.size && rotated[b] in seen) b++
+        val next = when {
+          exploit && a < winners.size -> winners[a++]
+          b < rotated.size -> rotated[b++]
+          a < winners.size -> winners[a++]
+          else -> break
+        }
+        if (seen.add(next)) result.add(next)
+        exploit = !exploit
+      }
+      result
     }
+  }
+  return (0 until streamsPerCategory).flatMap { stream ->
+    ordered.mapNotNull { category -> streams.getValue(category).getOrNull(stream) }
   }.distinctBy { discoveryKey(it) }
 }
 
-private fun advanceDiscoveryRotation(context: Context, queries: List<DiscoveryQuery>, quantityMode: Boolean) {
+private fun advanceDiscoveryRotation(context: Context, queries: List<DiscoveryQuery>, quantityMode: Boolean,
+    profitMode: Boolean) {
   val prefs = discoveryPrefs(context)
   val edit = prefs.edit()
-  edit.putInt("rotation", ((prefs.getInt("rotation", 0) and Int.MAX_VALUE) + 1) % 100_000)
+  val rotationKey = if (profitMode) "profitRotation" else "rotation"
+  edit.putInt(rotationKey, ((prefs.getInt(rotationKey, 0) and Int.MAX_VALUE) + 1) % 100_000)
   queries.groupingBy { it.category }.eachCount().forEach { (category, count) ->
-    val seedCount = discoverySeeds.getValue(category).size + extraDiscoverySeeds[category].orEmpty().size
-    val cycle = seedCount * if (quantityMode) 4 else 1
-    val old = (prefs.getInt("seed:$category", 0) and Int.MAX_VALUE) % cycle
-    edit.putInt("seed:$category", (old + count) % cycle)
+    val cycle = discoverySeedPool(category, profitMode).size * if (quantityMode) 4 else 1
+    val cursorKey = if (profitMode) "profitSeed:$category" else "seed:$category"
+    val old = (prefs.getInt(cursorKey, 0) and Int.MAX_VALUE) % cycle
+    edit.putInt(cursorKey, (old + count) % cycle)
   }
   edit.apply()
 }
@@ -680,7 +777,7 @@ private data class Match(
   val score: Double,
   val quantityPlan: QuantityPlan? = null
 )
-private data class ScanCandidate(val listing: EbayListing, val category: String)
+private data class ScanCandidate(val listing: EbayListing, val category: String, val sourceKey: String = "")
 private data class PendingMatch(val candidate: ScanCandidate, val match: Match)
 private data class BatchPriceResult(
   val prices: Map<String, AmazonPriceResult>,
@@ -1517,7 +1614,8 @@ private fun variantConflict(ebay: EbayListing, product: AmazonProduct,
   if (conflict(ebay.color, product.color) || conflict(sizeA, sizeB)) return true
   val a = if (allowQuantityDifference) stripQuantity(ebay.title) else ebay.title
   val b = if (allowQuantityDifference) stripQuantity(product.title) else product.title
-  if (accessoryOrBundle(a) != accessoryOrBundle(b)) return true
+  val ignoredPackaging = if (allowQuantityDifference) setOf("lot") else emptySet()
+  if (accessoryOrBundle(a) - ignoredPackaging != accessoryOrBundle(b) - ignoredPackaging) return true
 
   val colorWords = setOf("black", "white", "red", "blue", "green", "pink",
     "purple", "yellow", "orange", "gray", "grey", "brown", "silver", "gold")
@@ -1766,7 +1864,10 @@ private suspend fun findScannerMatches(
   // original listing evidence. Quantity-neutral search can find other pack sizes.
   lookupTitle(cleanedTitle, "Checking catalog title candidates")
   if (lookForQuantities) {
-    lookupTitle(stripQuantity(cleanedTitle), "Checking other package sizes")
+    val quantityNeutralTitle = stripQuantity(cleanedTitle)
+      .replace(Regex("""\b(?:lots?|bulk|wholesale|multipack)\b""", RegexOption.IGNORE_CASE), " ")
+      .replace(Regex("""\s+"""), " ").trim()
+    lookupTitle(quantityNeutralTitle, "Checking other package sizes")
   }
   val candidates = all.values.toList()
   var regular = listOfNotNull(findConfidentMatch(listing, candidates))
@@ -1812,40 +1913,88 @@ private fun listingEvidence(listing: EbayListing, preferQuantity: Boolean): Int 
   return score
 }
 
-// Match yield from previous completed waves only. Small samples use a
-// neutral prior; local quality learning never predicts actual resale demand.
-private fun categoryMatchYield(context: Context, category: String): Double {
-  val prefs = discoveryPrefs(context)
-  val n = prefs.getFloat("yieldN:$category", 0f).toDouble()
-  val hits = prefs.getFloat("yieldHits:$category", 0f).toDouble().coerceIn(0.0, n.coerceAtLeast(0.0))
-  return if (n < 8.0) 0.25 else (hits + 2.0) / (n + 8.0)
+// Learn from actual *current* prices, not merely from priced matches. A
+// profitable quantity candidate may still need packaging/identity verification;
+// low-confidence rows earn less credit and historical/no-offer rows earn none.
+private fun profitReward(deal: ScannerDeal): Double {
+  if (deal.basis != EstimateBasis.CURRENT || deal.profitPerSale <= 0.0 || deal.cashSurplus <= 0.0) return 0.0
+  val confidence = when (deal.matchConfidence) {
+    MatchConfidence.HIGH -> 1.0
+    MatchConfidence.MEDIUM -> 0.8
+    MatchConfidence.LOW -> if (deal.quantityPlan != null) 0.3 else 0.0
+  }
+  val economics = 0.25 + 0.5 * (deal.profitPerSale / 10.0).coerceIn(0.0, 1.0) +
+    0.25 * (deal.margin / 25.0).coerceIn(0.0, 1.0)
+  return confidence * economics
 }
 
-private fun updateMatchYield(context: Context, checked: List<ScanCandidate>, results: List<ScannerDeal>) {
+private fun updateProfitYield(context: Context, checked: List<ScanCandidate>, results: List<ScannerDeal>) {
   val prefs = discoveryPrefs(context)
   val editor = prefs.edit()
-  val pricedMatches = results.filter {
-    it.matchConfidence != MatchConfidence.LOW && it.basis == EstimateBasis.CURRENT
-  }.map { listingKey(it.ebay) }.toSet()
-  for ((category, rows) in checked.groupBy { it.category }) {
+  // One reward per unique eBay listing, even with several Amazon package sizes.
+  val best = results.groupBy { listingKey(it.ebay) }
+    .mapValues { (_, deals) -> deals.maxOfOrNull { profitReward(it) } ?: 0.0 }
+  for ((source, rows) in checked.filter { it.sourceKey.isNotBlank() }.groupBy { it.sourceKey }) {
     val unique = rows.distinctBy { listingKey(it.listing) }
-    val count = unique.size
-    val hits = unique.count { listingKey(it.listing) in pricedMatches }
-    val n = prefs.getFloat("yieldN:$category", 0f)
-    val priorHits = prefs.getFloat("yieldHits:$category", 0f)
-    editor.putFloat("yieldN:$category", n * 0.90f + count)
-    editor.putFloat("yieldHits:$category", priorHits * 0.90f + hits)
+    val reward = unique.sumOf { best[listingKey(it.listing)] ?: 0.0 }
+    val prior = profitYield(context, source)
+    editor.putFloat("profitN:$source", (prior.samples * 0.90 + unique.size).toFloat())
+    editor.putFloat("profitReward:$source", (prior.reward * 0.90 + reward).toFloat())
   }
   editor.apply()
 }
 
+// Landed unit cost is only a ranking clue, never a profit estimate. Compare it
+// within a search term, and use explicit package counts only when unconflicted.
+private fun discoveryUnitCost(listing: EbayListing, preferQuantity: Boolean): Double? {
+  val shipping = listing.shipping ?: return null
+  if (listing.currency != "USD") return null
+  val units = if (preferQuantity && !listing.quantityEvidence.conflict)
+    (listing.quantityEvidence.count ?: 1).coerceAtLeast(1) else 1
+  return (listing.price + shipping) / units
+}
+
 private fun researchCandidates(context: Context, groups: List<List<ScanCandidate>>, limit: Int,
-  preferQuantity: Boolean, adaptive: Boolean): List<ScanCandidate> {
-  val ordered = groups.map { rows -> rows.sortedByDescending { listingEvidence(it.listing, preferQuantity) } }
-  val byYield = if (adaptive) ordered.sortedByDescending {
-    it.firstOrNull()?.category?.let { category -> categoryMatchYield(context, category) } ?: 0.0
-  } else ordered
-  return balancedCandidates(byYield, limit)
+  preferQuantity: Boolean, adaptive: Boolean, criteria: ResultCriteria?): List<ScanCandidate> {
+  if (!adaptive) return balancedCandidates(groups.map { rows ->
+    rows.sortedByDescending { listingEvidence(it.listing, preferQuantity) }
+  }, limit)
+  val ordered = groups.map { rows ->
+    val costs = rows.mapNotNull { discoveryUnitCost(it.listing, preferQuantity) }.sorted()
+    val median = costs.getOrNull(costs.size / 2)
+    rows.sortedByDescending { row ->
+      val listing = row.listing
+      val evidence = listingEvidence(listing, preferQuantity)
+      if (evidence < 0) -1000.0 else {
+        val units = if (!listing.quantityEvidence.conflict) listing.quantityEvidence.count ?: 1 else 1
+        val quantityBoost = if (preferQuantity && units > 1)
+          (if (criteria?.quantityOnly == true) 8.0 else 4.0) + minOf(4.0, (units - 1) * 0.5) else 0.0
+        val rangeBoost = if (criteria != null && criteria.useBuyingPriceRange &&
+          listing.price >= criteria.ebayPriceRange.start && listing.price <= criteria.ebayPriceRange.endInclusive) 4.0 else 0.0
+        val cost = discoveryUnitCost(listing, preferQuantity)
+        val costBoost = if (median != null && median > 0.0 && cost != null)
+          (1.0 - cost / median).coerceIn(-1.0, 1.0) * 4.0 else 0.0
+        evidence + quantityBoost + rangeBoost + costBoost
+      }
+    }
+  }
+  val nonempty = ordered.filter { it.isNotEmpty() }
+  val proven = nonempty.filter { profitYield(context, it.first().sourceKey).proven }
+    .sortedByDescending { profitYield(context, it.first().sourceKey).score }
+  if (proven.isEmpty()) return balancedCandidates(nonempty, limit)
+  // Keep at least a third of slots for broad discovery; devote the rest to
+  // streams with observed profit. Deduplicate across overlapping search terms.
+  val explorationTarget = maxOf(1, (limit + 2) / 3)
+  val explore = balancedCandidates(nonempty, explorationTarget)
+  val seen = explore.map { listingKey(it.listing) }.toMutableSet()
+  val exploit = if (explore.size >= limit) emptyList() else balancedCandidates(
+    proven.map { rows -> rows.filter { listingKey(it.listing) !in seen } },
+    limit - explore.size).filter { seen.add(listingKey(it.listing)) }
+  val remaining = (limit - explore.size - exploit.size).coerceAtLeast(0)
+  val rest = if (remaining == 0) emptyList() else balancedCandidates(nonempty.map { rows ->
+    rows.filter { listingKey(it.listing) !in seen }
+  }, remaining)
+  return (explore + exploit + rest).take(limit)
 }
 
 suspend fun fetchAmazonPrice(
@@ -3646,7 +3795,7 @@ private object ScanRuntime {
     val coverage = linkedMapOf<String, Int>()
     var historyWarning = ""
     if (config.automatic) advanceDiscoveryRotation(context,
-      if (targetMode) queries.distinctBy { it.category } else queries, quantityMode)
+      if (targetMode) queries.distinctBy { it.category } else queries, quantityMode, config.adaptiveDiscovery)
     val runGeneration = generation
     searchMessage = "Searching eBay..."
     var checked = 0
@@ -3763,7 +3912,7 @@ private object ScanRuntime {
                 // terms overlap or a detail/pricing request previously failed.
                 !targetMode || (listingKey(listing) !in attemptedKeys && discoveredKeys.add(listingKey(listing)))
               }
-              groups[index].addAll(accepted.map { ScanCandidate(it, query.category) })
+              groups[index].addAll(accepted.map { ScanCandidate(it, query.category, discoveryKey(query)) })
               offsets[index] += pageSize
               active[index] = page.hasMore && offsets[index] < 10000
               if (targetMode) {
@@ -3788,7 +3937,7 @@ private object ScanRuntime {
         }
       }
       fun pickCandidates(available: List<List<ScanCandidate>>, maximum: Int): List<ScanCandidate> =
-        if (config.automatic) researchCandidates(context, available, maximum, quantityMode, config.adaptiveDiscovery)
+        if (config.automatic) researchCandidates(context, available, maximum, quantityMode, config.adaptiveDiscovery, config.targetCriteria)
         else balancedCandidates(available, maximum)
 
       if (!targetMode) discoverThrough(limit)
@@ -4047,7 +4196,7 @@ private object ScanRuntime {
           val completedKeys = waveChecked - waveRetry
           completedKeys.forEach { recentListings[it] = finishedAt }
           if (config.adaptiveDiscovery) {
-            runCatching { updateMatchYield(context, wave.filter { listingKey(it.listing) in completedKeys }, scannerResults) }
+            runCatching { updateProfitYield(context, wave.filter { listingKey(it.listing) in completedKeys }, scannerResults) }
           }
           // Checkpoint after each complete wave, not only on normal completion.
           runCatching { saveDiscoveryMemory(context, discoveredPages, recentListings) }
@@ -4062,6 +4211,27 @@ private object ScanRuntime {
       val pageBudgetReached = !targetMode && roundPageBudgetReached() && checked < limit && active.any { it }
       if (stopRequested || haltReason.isNotBlank())
         unpricedOnStop = (pendingTotal - scannerResults.size - pricingErrors).coerceAtLeast(0)
+
+      val currentRows = scannerResults.filter { it.basis == EstimateBasis.CURRENT && it.pricing.lowestOffer != null }
+      val currentPriced = currentRows.map { listingKey(it.ebay) }.toSet()
+      val profitableRows = currentRows.filter { it.profitPerSale > 0.0 && it.cashSurplus > 0.0 }
+      val currentProfitable = profitableRows.map { listingKey(it.ebay) }.toSet()
+      val confidentProfitable = profitableRows.filter { it.matchConfidence != MatchConfidence.LOW }
+        .map { listingKey(it.ebay) }.toSet()
+      val visibleCurrent = config.targetCriteria?.let { criteria ->
+        // Use the scan-start filters and count real, current prices only.
+        selectResults(scannerResults, criteria.copy(showHistoricalOpportunity = false, showNoOffer = false))
+          .filter { it.basis == EstimateBasis.CURRENT && it.profitPerSale > 0.0 && it.cashSurplus > 0.0 }
+          .map { listingKey(it.ebay) }.toSet()
+      } ?: currentProfitable
+      val bestCurrent = currentRows.filter { it.matchConfidence != MatchConfidence.LOW }
+        .maxByOrNull { it.profitPerSale }
+      val profitDiagnostic = "Current-price funnel: ${currentPriced.size} unique listings priced; " +
+        "${currentProfitable.size} positive after estimated costs and full-lot purchase " +
+        "(${confidentProfitable.size} medium/high confidence); " +
+        "${currentPriced.size - currentProfitable.size} without positive cash profit; " +
+        "${(currentProfitable - visibleCurrent).size} positive but hidden by scan-start filters." +
+        (bestCurrent?.let { " Best medium/high current net per Amazon pack: ${money(it.profitPerSale)}." } ?: "")
 
       searchMessage = (if (stopRequested) "Scan stopped."
         else if (haltReason.isNotBlank()) "Scan ended early: $haltReason"
@@ -4084,7 +4254,7 @@ private object ScanRuntime {
         "$restrictedListings restricted listings skipped. " +
         "$detailSuccesses eBay details retrieved, $detailErrors eBay detail errors, " +
         "$catalogErrors Amazon catalog errors, " +
-        "$pricingErrors Amazon pricing errors, $categoryErrors eBay search errors." +
+        "$pricingErrors Amazon pricing errors, $categoryErrors eBay search errors. $profitDiagnostic" +
         (if (connectionRetries > 0 || connectionPauses > 0)
           " $connectionRetries automatic connection retries, $connectionPauses connection pauses." else "") +
         (if (unpricedOnStop > 0) " $unpricedOnStop discovered matches not priced before scan ended." else "") +
@@ -5049,8 +5219,8 @@ class MainActivity : ComponentActivity() {
                         }
                         if (includeQuantityMatches) CompactCheck("Quantity-adjusted results only", quantityOnly, { quantityOnly = it })
                         if (automaticMode) Row(verticalAlignment = Alignment.CenterVertically) {
-                          CompactCheck("Learn from prior scans", adaptiveDiscovery, { adaptiveDiscovery = it }, !scanning, Modifier.weight(1f))
-                          HelpTip("Adaptive discovery", "Automatic scanning prioritizes summaries with stronger identity evidence. Learning additionally prioritizes categories with better past priced-match yield. Category rotation remains. Learning uses completed automatic scan groups and does not estimate sales demand.")
+                          CompactCheck("Profit-focused discovery", adaptiveDiscovery, { adaptiveDiscovery = it }, !scanning, Modifier.weight(1f))
+                          HelpTip("Profit-focused discovery", "Search more specific product families and bulk lots, prioritize lower landed unit costs within a keyword, and learn from positive current net profit and full-lot cash surplus. At least one third of candidate slots remain available for exploration when past winners exist. Turn off to use standard category discovery. No profit or sale is guaranteed.")
                         }
                         HorizontalDivider()
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -5110,7 +5280,7 @@ class MainActivity : ComponentActivity() {
                         val limit = if (targetScanMode) targetRoundSize else scanLimit
                         val quantityMode = includeQuantityMatches
                         val queries = if (mode) automaticDiscovery(context, selectedCategories, limit, quantityMode,
-                          completeCycle = targetScanMode)
+                          completeCycle = targetScanMode, profitMode = adaptiveDiscovery)
                           else listOf(DiscoveryQuery(productSearch.trim(), "Other"))
                         val feeRate = validFee(scannerFee)
                         val extraCosts = nonnegative(scannerOtherCosts)
@@ -5127,7 +5297,7 @@ class MainActivity : ComponentActivity() {
                         } else {
                           if (ScanRuntime.start(context, ScanConfig(queries, limit, quantityMode, feeRate, extraCosts,
                               mode, recordHistory, if (retainLifetime) null else 365, fbaExtra, fbmExtra, autoReferralFees, adaptiveDiscovery,
-                              if (targetScanMode) targetDealCount else 0, if (targetScanMode) currentCriteria else null))) {
+                              if (targetScanMode) targetDealCount else 0, currentCriteria))) {
                             if (Build.VERSION.SDK_INT >= 33 &&
                               context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED &&
                               !prefs.getBoolean("notificationPermissionAsked", false)) {
