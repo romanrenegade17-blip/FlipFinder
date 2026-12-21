@@ -2451,7 +2451,138 @@ private fun Deal.toSavedJson(): JSONObject = JSONObject()
 
 private fun savedDealFromJson(item: JSONObject): Deal = Deal(
   item.optString("name", ""), item.optDouble("ebayPrice", 0.0), item.optDouble("amazonPrice", 0.0),
-  item.optDouble("shipping", 0.0), item.optDouble("feePercent", 15.0), item.optDouble("otherCosts@Composable
+  item.optDouble("shipping", 0.0), item.optDouble("feePercent", 15.0), item.optDouble("otherCosts", 0.0),
+  item.optString("category", "Other"), item.optString("ebayUrl", ""), item.optString("amazonUrl", ""),
+  item.optString("notes", ""), item.optString("status", "Watching"), item.optString("sourceKey", ""),
+  item.optBoolean("estimateAvailable", true))
+
+fun loadDeals(context: Context): MutableList<Deal> {
+  val prefs = context.getSharedPreferences("FlipFinderDeals", Context.MODE_PRIVATE)
+  val array = JSONArray(prefs.getString("deals", "[]") ?: "[]")
+  val deals = mutableListOf<Deal>()
+  for (i in 0 until array.length()) {
+    val item = array.optJSONObject(i) ?: continue
+    deals.add(savedDealFromJson(item))
+  }
+  return deals
+}
+
+fun saveDeals(context: Context, deals: List<Deal>) {
+  val array = JSONArray()
+  deals.forEach { array.put(it.toSavedJson()) }
+  context.getSharedPreferences("FlipFinderDeals", Context.MODE_PRIVATE)
+    .edit().putString("deals", array.toString()).apply()
+}
+
+fun csvCell(value: String): String =
+  "\"" + value.replace("\"", "\"\"") + "\""
+
+@Composable
+fun CategoryPicker(
+  selected: String,
+  onSelected: (String) -> Unit,
+  options: List<String> = productCategories
+) {
+  var expanded by remember { mutableStateOf(false) }
+  Box {
+    OutlinedButton(onClick = { expanded = true }) { Text(selected) }
+    DropdownMenu(expanded, { expanded = false }) {
+      options.forEach { option ->
+        DropdownMenuItem(text = { Text(option) }, onClick = {
+          onSelected(option)
+          expanded = false
+        })
+      }
+    }
+  }
+}
+
+@Composable
+fun StatusPicker(selected: String, onSelected: (String) -> Unit) =
+  CategoryPicker(selected, onSelected, inventoryStatuses)
+
+@Composable
+fun MoneyInput(label: String, value: String, enabled: Boolean = true,
+       onValueChange: (String) -> Unit) {
+  OutlinedTextField(
+    value = value,
+    onValueChange = onValueChange,
+    label = { Text(label) },
+    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+    modifier = Modifier.fillMaxWidth(),
+    singleLine = true,
+    enabled = enabled
+  )
+}
+
+@Composable
+private fun ProductLink(label: String, url: String) {
+  val uriHandler = LocalUriHandler.current
+  var error by remember(url) { mutableStateOf(false) }
+  if (url.startsWith("https://", true) || url.startsWith("http://", true)) {
+    TextButton(onClick = {
+      try {
+        uriHandler.openUri(url)
+        error = false
+      } catch (_: Exception) {
+        error = true
+      }
+    }) { Text(label) }
+    if (error) Text("Could not open link: $url")
+  }
+}
+
+@Composable
+private fun AmazonRankLines(product: AmazonProduct) {
+  if (product.mainCategoryRanks.isEmpty()) {
+    Text("Main category rank unavailable", style = MaterialTheme.typography.bodySmall)
+  } else {
+    product.mainCategoryRanks.forEach { rank ->
+      Text("Main category: #${String.format(Locale.US, "%,d", rank.rank)} in ${rank.category}",
+        style = MaterialTheme.typography.bodyMedium)
+    }
+  }
+  // A classification may duplicate a broad rank. Show each distinct classification,
+  // but avoid printing an identical category and number a second time.
+  val subRanks = product.subcategoryRanks.filterNot { sub ->
+    product.mainCategoryRanks.any { main ->
+      main.rank == sub.rank && main.category.equals(sub.category, true)
+    }
+  }
+  subRanks.forEach { rank ->
+    Text("Subcategory: #${String.format(Locale.US, "%,d", rank.rank)} in ${rank.category}",
+      style = MaterialTheme.typography.bodySmall)
+  }
+  if (product.subcategoryRanks.isEmpty()) {
+    Text("Subcategory ranks unavailable", style = MaterialTheme.typography.bodySmall)
+  }
+}
+
+@Composable
+private fun HelpTip(title: String, message: String) {
+  var open by remember { mutableStateOf(false) }
+  IconButton(onClick = { open = true }, modifier = Modifier.size(36.dp)) {
+    Icon(Icons.Filled.HelpOutline, contentDescription = "Help: $title", modifier = Modifier.size(19.dp),
+      tint = MaterialTheme.colorScheme.onSurfaceVariant)
+  }
+  if (open) AlertDialog(onDismissRequest = { open = false }, title = { Text(title) },
+    text = { Text(message) }, confirmButton = { TextButton(onClick = { open = false }) { Text("Close") } })
+}
+
+@Composable
+private fun CompactHeader(title: String, expanded: Boolean, onToggle: () -> Unit,
+  subtitle: String = "", modifier: Modifier = Modifier) {
+  Row(modifier.fillMaxWidth().heightIn(min = 40.dp).clickable(role = Role.Button, onClick = onToggle),
+    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+    Text(title, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+    if (subtitle.isNotBlank()) Text(subtitle, style = MaterialTheme.typography.labelSmall,
+      color = MaterialTheme.colorScheme.onSurfaceVariant)
+    Icon(if (expanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+      contentDescription = if (expanded) "Collapse $title" else "Expand $title")
+  }
+}
+
+@Composable
 private fun CompactCheck(label: String, checked: Boolean, onChecked: (Boolean) -> Unit,
   enabled: Boolean = true, modifier: Modifier = Modifier) {
   Row(modifier.fillMaxWidth().heightIn(min = 40.dp)
@@ -4778,7 +4909,47 @@ private object ScanRuntime {
               }
               if (config.automatic) discoveredPages.add(DiscoveredPage(query, offset,
                 page.listings.map { listingKey(it) }.toSet(), page.hasMore))
-                  // Price completed waves as the scan runs and reuse catalog/price
+              val previouslyChecked = if (config.automatic) discoveryProgress(context, query, offset) else emptySet()
+              val accepted = page.listings.filter {
+                !config.automatic || (listingKey(it) !in recentListings && listingKey(it) !in previouslyChecked)
+              }.filter { listing ->
+                // One candidate per listing across all rounds, even when search
+                // terms overlap or a detail/pricing request previously failed.
+                !targetMode || (listingKey(listing) !in attemptedKeys && discoveredKeys.add(listingKey(listing)))
+              }
+              groups[index].addAll(accepted.map { ScanCandidate(it, query.category, discoveryKey(query)) })
+              offsets[index] += pageSize
+              active[index] = page.hasMore && offsets[index] < 10000
+              if (targetMode) {
+                uniqueCandidates = groups.sumOf { it.size }
+                candidateCount = discoveredKeys.size
+              } else {
+                uniqueCandidates = balancedCandidates(groups, limit).size
+                candidateCount = uniqueCandidates
+              }
+            } catch (e: ScanStoppedException) {
+              break
+            } catch (e: CancellationException) {
+              throw e
+            } catch (e: Exception) {
+              categoryErrors++
+              lastError = e.message.orEmpty().take(160)
+              active[index] = false
+              if (e is WorkerRequestException && e.throttled)
+                haltReason = "eBay request allowance reached; no further discovery requests sent."
+            }
+          }
+        }
+      }
+      fun pickCandidates(available: List<List<ScanCandidate>>, maximum: Int): List<ScanCandidate> =
+        if (config.automatic) researchCandidates(context, available, maximum, quantityMode, config.adaptiveDiscovery, config.targetCriteria)
+        else balancedCandidates(available, maximum)
+
+      if (!targetMode) discoverThrough(limit)
+      val fixedCandidates = if (!targetMode) pickCandidates(groups, limit) else emptyList()
+      if (!targetMode) candidateCount = fixedCandidates.size
+
+      // Price completed waves as the scan runs and reuse catalog/price
       // results within this scan rather than asking again for the same ASIN.
       val catalogCache = mutableMapOf<String, List<AmazonProduct>>()
       val priceCache = mutableMapOf<String, AmazonPriceResult>()
@@ -6860,4 +7031,156 @@ class MainActivity : ComponentActivity() {
           }
           AlertDialog(onDismissRequest = {
             confirmAction = ""
-            if (action == "prices") settingsOpen = t
+            if (action == "prices") settingsOpen = true
+          }, title = { Text(title) },
+            text = { Text(message) }, confirmButton = {
+              TextButton(onClick = {
+                confirmAction = ""
+                if (!ScanRuntime.scanning) when (action) {
+                  "results" -> { ScanRuntime.clearResults(); expandedResults.clear(); resultDisplayLimit = RESULT_DISPLAY_STEP }
+                  "history" -> { ScanRuntime.clearHistory(context); historyEntryExpanded.clear() }
+                  "amazonSearch" -> {
+                    if (!amazonSearching && !amazonPriceLoading && !priceDataBusy) {
+                      amazonSearchQuery = ""
+                      amazonProducts = emptyList()
+                      amazonSearchMessage = ""
+                      manualOffers.clear()
+                      manualOfferMessages.clear()
+                      manualLoadingAsin = ""
+                    }
+                  }
+                  "discovery" -> { discoveryPrefs(context).edit().clear().apply() }
+                  "prices" -> {
+                    settingsOpen = true
+                    if (!amazonSearching && !amazonPriceLoading && !priceDataBusy) {
+                      priceDataMessage = ""
+                      priceDataBusy = true
+                      scope.launch {
+                        try {
+                          withContext(Dispatchers.IO) { PriceObservationStore(context).use { db -> db.clear() } }
+                          ScanRuntime.scannerResults = ScanRuntime.scannerResults.map { it.copy(historicalPrices = emptyList()) }
+                          MarketUi.revision++
+                          priceDataMessage = "Observed price history cleared."
+                        } catch (e: Exception) {
+                          priceDataMessage = "Could not clear price history: ${e.javaClass.simpleName}"
+                        } finally { priceDataBusy = false }
+                      }
+                    }
+                  }
+                  else -> Unit
+                }
+              }) { Text("Confirm") }
+            }, dismissButton = { TextButton(onClick = {
+              confirmAction = ""
+              if (action == "prices") settingsOpen = true
+            }) { Text("Cancel") } })
+        }
+
+        // -----------------------------------------------------
+        // EDIT DEAL DIALOG
+        // -----------------------------------------------------
+        if (editingDeal != null) {
+          AlertDialog(
+            onDismissRequest = { editingDeal = null },
+            title = { Text("Edit Deal") },
+            text = {
+              Column(Modifier.heightIn(max = 500.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(editName, { editName = it }, label = { Text("Product name") })
+                CategoryPicker(editCategory, { editCategory = it })
+                MoneyInput("eBay price", editEbay) { editEbay = it }
+                MoneyInput("Amazon price", editAmazon) { editAmazon = it }
+                MoneyInput("Shipping", editShipping) { editShipping = it }
+                MoneyInput("Fee percent", editFee) { editFee = it }
+                MoneyInput("Other costs", editOther) { editOther = it }
+                OutlinedTextField(editEbayUrl, { editEbayUrl = it }, label = { Text("eBay URL") })
+                OutlinedTextField(editAmazonUrl, { editAmazonUrl = it }, label = { Text("Amazon URL") })
+                OutlinedTextField(editNotes, { editNotes = it }, label = { Text("Notes") })
+                StatusPicker(editStatus, { editStatus = it })
+                if (editMessage.isNotBlank()) Text(editMessage)
+              }
+            },
+            confirmButton = {
+              TextButton(onClick = {
+                val old = editingDeal
+                val index = savedDeals.indexOf(old)
+                val buy = nonnegative(editEbay)
+                val sale = nonnegative(editAmazon)
+                val ship = nonnegative(editShipping)
+                val fee = validFee(editFee)
+                val extra = nonnegative(editOther)
+                if (old != null && index >= 0 && editName.isNotBlank() &&
+                  buy != null && sale != null && ship != null &&
+                  fee != null && extra != null) {
+                  val updated = savedDeals.toMutableList()
+                  updated[index] = Deal(editName, buy, sale, ship, fee, extra,
+                    editCategory, editEbayUrl, editAmazonUrl, editNotes, editStatus,
+                    sourceKey = if (editEbayUrl == old.ebayUrl && editAmazonUrl == old.amazonUrl) old.sourceKey else "", estimateAvailable = true)
+                  persist(updated)
+                  editingDeal = null
+                } else {
+                  editMessage = "Enter a product name and valid nonnegative prices and costs. Fee must be 0–100%."
+                }
+              }) { Text("Save Changes") }
+            },
+            dismissButton = { TextButton(onClick = { editingDeal = null }) { Text("Cancel") } }
+          )
+        }
+
+        // -----------------------------------------------------
+        // DELETE DEAL DIALOG
+        // -----------------------------------------------------
+        if (deleteDeal != null) {
+          AlertDialog(
+            onDismissRequest = { deleteDeal = null },
+            title = { Text("Delete Deal?") },
+            text = { Text("Are you sure you want to delete ${deleteDeal?.name}?") },
+            confirmButton = {
+              TextButton(onClick = {
+                val updated = savedDeals.toMutableList()
+                updated.remove(deleteDeal)
+                persist(updated)
+                deleteDeal = null
+              }) { Text("Confirm Delete") }
+            },
+            dismissButton = { TextButton(onClick = { deleteDeal = null }) { Text("Cancel") } }
+          )
+        }
+      }
+    }
+  }
+  private fun showCrashDiagnostic(report: String) {
+    val padding = (20 * resources.displayMetrics.density).toInt()
+    val container = LinearLayout(this).apply {
+      orientation = LinearLayout.VERTICAL
+      setBackgroundColor(android.graphics.Color.WHITE)
+      setPadding(padding, padding * 2, padding, padding * 2)
+    }
+    container.addView(TextView(this).apply {
+      text = "FlipFinder startup diagnostic"
+      textSize = 21f
+      setTextColor(android.graphics.Color.BLACK)
+    })
+    container.addView(TextView(this).apply {
+      text = "The previous session ended unexpectedly. Your saved deals and settings have not been cleared. Copy the report below if you need help."
+      textSize = 15f
+      setTextColor(android.graphics.Color.BLACK)
+      setPadding(0, padding / 2, 0, padding / 2)
+    })
+    container.addView(TextView(this).apply {
+      text = report
+      textSize = 12f
+      setTextColor(android.graphics.Color.BLACK)
+      setTextIsSelectable(true)
+    })
+    container.addView(AndroidButton(this).apply {
+      text = "Try opening FlipFinder again"
+      setOnClickListener { CrashDiagnostics.clear(this@MainActivity); recreate() }
+    })
+    val scroll = ScrollView(this).apply {
+      setBackgroundColor(android.graphics.Color.WHITE)
+      addView(container)
+    }
+    setContentView(scroll)
+  }
+}
