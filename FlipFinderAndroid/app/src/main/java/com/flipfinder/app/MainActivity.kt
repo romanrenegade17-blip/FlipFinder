@@ -857,7 +857,7 @@ private data class BatchPriceResult(
 )
 
 enum class ScannerSort {
-  PROFIT, RANK, NAME, BUYING_PRICE, MARGIN, ROI, MATCH_PRIORITY, REVIEW_SCORE
+  PROFIT, RANK, NAME, BUYING_PRICE, MARGIN, ROI, MATCH_PRIORITY, REVIEW_SCORE, TOTAL_LOT_PROFIT
 }
 
 data class Deal(
@@ -3801,7 +3801,8 @@ private fun CopyIdentifierLine(label: String, value: String) {
 
 @Composable
 fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Unit, onUse: () -> Unit,
-  saved: Boolean, onSave: () -> Unit, defaultPeriod: HistoryPeriod = HistoryPeriod.D90, targetPerPack: Double = 0.0) {
+  saved: Boolean, onSave: () -> Unit, defaultPeriod: HistoryPeriod = HistoryPeriod.D90, targetPerPack: Double = 0.0,
+  targetLotProfit: Double? = null) {
   var matchExpanded by rememberSaveable { mutableStateOf(false) }
   var breakdownExpanded by rememberSaveable { mutableStateOf(false) }
   var priceHistoryExpanded by rememberSaveable { mutableStateOf(false) }
@@ -3848,7 +3849,7 @@ fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Un
           if (primaryModelConflict(result.ebay, result.amazon))
             Text("Primary model numbers differ. Verify the exact product.",
               color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
-          if (plan != null) Text("Verify identical units and exact retail packaging. Alternative comparisons for one lot cannot be added together.",
+          if (plan != null) Text("Unit identity is a separate check from retail packaging. Confirm the pack form and product number match the Amazon listing before selling; a split lot is not a factory-sealed smaller pack by default. Alternative comparisons for one lot cannot be added together.",
             color = Color(0xFFFBBF24), style = MaterialTheme.typography.bodySmall)
           Text("Full titles, identifiers and variants are in Listing comparison.", style = MaterialTheme.typography.labelSmall)
         }
@@ -3875,7 +3876,7 @@ fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Un
         DetailLine(if (plan != null) "Estimated profit / complete packs" else "Estimated net profit", money(result.profit), true, profitColor)
         if (plan != null) DetailLine("Profit / Amazon pack", money(result.profitPerSale), color = profitColor)
         Text("Margin ${percent(result.margin)}  ·  ROI ${percent(result.roi)}", style = MaterialTheme.typography.bodySmall)
-        Text("Amazon FBA fees included", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text("Your estimated FBA fees included", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         val warnings = listOfNotNull(
           if (result.fulfillmentCostMissing) "Fulfillment cost not included" else null,
           if (result.activeFeeQuote == null) "FBA fee estimate missing" else null,
@@ -3904,7 +3905,7 @@ fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Un
             style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
           Text(when (result.basis) {
             EstimateBasis.HISTORICAL -> "Historical median · ${result.historyPeriod.label}"
-            EstimateBasis.CURRENT -> "${lowest?.fulfillment ?: "Unknown"} · shipping included"
+            EstimateBasis.CURRENT -> "Competing ${lowest?.fulfillment ?: "Unknown"} offer · shipping included"
             EstimateBasis.UNPRICED -> "Price or FBA fee unavailable"
           }, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
           Text("$amazonUnits units / pack", style = MaterialTheme.typography.labelSmall,
@@ -3915,6 +3916,8 @@ fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Un
         Text("${plan.ebayUnits} units → ${plan.sellablePacks} complete Amazon packs" +
           (if (plan.leftovers > 0) " · ${plan.leftovers} leftover" else ""),
           style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Medium)
+        Text("Retail packaging not verified · may require repackaging",
+          color = Color(0xFFFBBF24), style = MaterialTheme.typography.labelSmall)
         if (result.hasEstimate) DetailLine("Cash after full lot cost", money(result.cashSurplus),
           color = if (result.cashSurplus < 0) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface)
       }
@@ -3983,16 +3986,18 @@ fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Un
         if (offerExpanded) {
           if (result.pricing.noCurrentOffer)
             Text("No current offer returned. This is not proof that all sellers are absent.", style = MaterialTheme.typography.bodySmall)
-          if (lowest != null) DetailLine("Lowest New offer · ${lowest.fulfillment}", money(lowest.totalPrice))
+          if (lowest != null) DetailLine("Lowest competing new offer · ${lowest.fulfillment}", money(lowest.totalPrice))
           val fba = result.pricing.lowestFba
           val fbm = result.pricing.lowestFbm
           if (fba != null || fbm != null) {
             val fbaScenario = fba?.let { result.atPrice(it.totalPrice, EstimateBasis.CURRENT, "FBA") }
             val fbmScenario = fbm?.let { result.atPrice(it.totalPrice, EstimateBasis.CURRENT, "FBM") }
-            ComparisonRow("", "FBA", "FBM", heading = true)
+            ComparisonRow("", "FBA offer", "FBM offer", heading = true)
             ComparisonRow("Price / pack", fba?.let { money(it.totalPrice) }.orEmpty(), fbm?.let { money(it.totalPrice) }.orEmpty())
             ComparisonRow("Your FBA profit / pack", fbaScenario?.takeIf { it.hasEstimate }?.let { money(it.profitPerSale) } ?: "Unavailable",
               fbmScenario?.takeIf { it.hasEstimate }?.let { money(it.profitPerSale) } ?: "Unavailable")
+            Text("Both profit scenarios assume you sell via FBA. A higher competing offer is a price scenario, not a guaranteed resale price.",
+              style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             if (fbaScenario?.fulfillmentCostMissing == true || fbmScenario?.fulfillmentCostMissing == true)
               Text("A matching FBA fee estimate is not available for every competing price.", style = MaterialTheme.typography.labelSmall, color = Color(0xFFFBBF24))
           }
@@ -4036,6 +4041,12 @@ fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Un
         val maxItem = result.maximumItemPrice(targetPerPack)
         DetailLine("Max eBay item price at ${money(targetPerPack)} / pack target",
           if (maxItem >= 0.0) money(maxItem) else "Target unattainable")
+        if (targetLotProfit != null) {
+          val maxLotItem = result.sellingPrice - result.estimatedFee - result.otherCosts - targetLotProfit -
+            (result.ebay.shipping ?: 0.0) - (result.ebay.importCost ?: 0.0)
+          DetailLine("Max eBay item price at ${money(targetLotProfit)} lot-profit target",
+            if (maxLotItem >= 0.0) money(maxLotItem) else "Target unattainable")
+        }
         val lower = result.atPrice((result.sellingPrice / result.sales) * 0.9, result.basis,
           if (result.basis == EstimateBasis.CURRENT) lowest?.fulfillment.orEmpty() else "Unknown")
         DetailLine("Profit / pack if price drops 10%", if (lower.hasEstimate) money(lower.profitPerSale) else "New fee quote required")
@@ -4071,7 +4082,9 @@ private data class ResultCriteria(
   val historyPeriod: HistoryPeriod,
   val useRankFilter: Boolean,
   val maxRank: String,
-  val quantityOnly: Boolean = false
+  val quantityOnly: Boolean = false,
+  val useMinimumLotProfit: Boolean = false,
+  val minimumLotProfit: String = "25"
 )
 private fun readResultCriteria(context: Context): ResultCriteria {
   val p = context.getSharedPreferences("FlipFinderSettings", Context.MODE_PRIVATE)
@@ -4093,12 +4106,19 @@ private fun readResultCriteria(context: Context): ResultCriteria {
     HistoryPeriod.values().firstOrNull { it.name == p.getString("historyPeriod", "D90") } ?: HistoryPeriod.D90,
     p.getBoolean("useRankFilter", false),
     p.getString("maxRank", "100000") ?: "100000",
-    p.getBoolean("quantityOnly", false)
+    p.getBoolean("quantityOnly", false),
+    p.getBoolean("useMinimumLotProfit", false),
+    p.getString("minimumLotProfit", "25") ?: "25"
   )
 }
+// Full-lot cash surplus includes all purchase costs, including unsold leftovers.
+private fun ResultCriteria?.lotProfitThreshold(): Double =
+  if (this != null && this.useMinimumLotProfit) (finiteNumber(this.minimumLotProfit) ?: 0.0).coerceAtLeast(0.0) else 0.0
+
 private fun selectResults(scannerResults: List<ScannerDeal>, criteria: ResultCriteria): List<ScannerDeal> = with(criteria) {
   fun passesProfit(result: ScannerDeal): Boolean {
     if (!result.hasEstimate || result.profitPerSale <= 0.0 || result.cashSurplus <= 0.0) return false
+    if (result.cashSurplus + 0.000001 < criteria.lotProfitThreshold()) return false
     val profitPass = result.profitPerSale >= (finiteNumber(minimumScannerProfit) ?: 0.0)
     val marginPass = result.margin >= (finiteNumber(minimumScannerMargin) ?: 0.0)
     return when {
@@ -4128,7 +4148,7 @@ private fun selectResults(scannerResults: List<ScannerDeal>, criteria: ResultCri
       live != null && showCurrentOpportunity && passesProfit(live) -> live
       raw.pricing.noCurrentOffer && showNoOffer && hypothetical != null && passesProfit(hypothetical) -> hypothetical
       // No-offer research candidates are unpriced, not profitable, and cannot pass numeric profit/margin filters.
-      (raw.pricing.noCurrentOffer || live?.hasEstimate == false) && showNoOffer && !useMinimumProfit && !useMinimumMargin -> raw.copy(basis = EstimateBasis.UNPRICED, historyPeriod = historyPeriod)
+      (raw.pricing.noCurrentOffer || live?.hasEstimate == false) && showNoOffer && !useMinimumProfit && !useMinimumMargin && !useMinimumLotProfit -> raw.copy(basis = EstimateBasis.UNPRICED, historyPeriod = historyPeriod)
       live != null && showHistoricalOpportunity && hypothetical != null && passesProfit(hypothetical) &&
         hypothetical.profitPerSale > live.profitPerSale -> hypothetical
       else -> null
@@ -4277,12 +4297,13 @@ private fun ArchivedProductCard(entry: ScanHistoryEntry, expanded: Boolean, togg
 }
 
 private data class ReverseCatalogCandidate(val product: AmazonProduct, val source: DiscoveryQuery)
-private data class ReverseEconomics(val beforePurchasePerPack: Double, val requiredProfitPerPack: Double) {
+private data class ReverseEconomics(val beforePurchasePerPack: Double, val requiredProfitPerPack: Double,
+  val requiredLotProfit: Double) {
   val ceilingPerPack: Double get() = beforePurchasePerPack - requiredProfitPerPack
   // Allocated per-pack profit and full-lot cash surplus both have to pass.
   fun fullLotCeiling(sales: Int, allocatedFraction: Double): Double =
     if (sales <= 0 || allocatedFraction <= 0.0) 0.0 else
-      minOf(beforePurchasePerPack * sales, ceilingPerPack * sales / allocatedFraction)
+      minOf(beforePurchasePerPack * sales - requiredLotProfit, ceilingPerPack * sales / allocatedFraction)
 }
 private data class ReverseTarget(val candidate: ReverseCatalogCandidate, val pricing: AmazonPriceResult,
   val economics: ReverseEconomics) {
@@ -4308,8 +4329,10 @@ private fun reverseEconomics(product: AmazonProduct, pricing: AmazonPriceResult,
   val fee = pricing.fbaFeeAt(offer.totalPrice)?.total ?: return null
   val extra = config.extraCosts + config.fbaExtra
   val economics = ReverseEconomics(offer.totalPrice - fee - extra,
-    reverseRequiredProfit(config.targetCriteria, offer.totalPrice))
-  return economics.takeIf { it.ceilingPerPack >= 0.01 }
+    reverseRequiredProfit(config.targetCriteria, offer.totalPrice), config.targetCriteria.lotProfitThreshold())
+  // A lot minimum need not be attainable on one pack if bulk discovery is on.
+  return economics.takeIf { it.ceilingPerPack >= 0.01 &&
+    (config.quantityMode || it.fullLotCeiling(1, 1.0) >= 0.01) }
 }
 private fun reverseBarcode(product: AmazonProduct): String? {
   val gtin = product.identifiers.distinct().singleOrNull() ?: return null
@@ -4333,6 +4356,67 @@ private fun reverseKeyword(product: AmazonProduct, shorter: Boolean = false): St
   return (brand + words).distinctBy { it.lowercase(Locale.US) }
     .take(if (shorter) 6 else 9).joinToString(" ")
 }
+private val reverseColorWords = setOf("black", "white", "red", "blue", "green", "pink",
+  "purple", "yellow", "orange", "gray", "grey", "brown", "silver", "gold")
+private val reverseVariantWords = setOf("bold", "fine", "medium", "extra-fine", "ultra-fine",
+  "unscented", "scented", "refill", "refills", "left", "right", "large", "small")
+private val reverseQueryFiller = setOf("premium", "professional", "quality", "ultimate", "deluxe",
+  "best", "improved", "value", "exclusive")
+private fun reverseHasPhysicalPack(product: AmazonProduct): Boolean =
+  product.explicitPhysicalPackCount()?.let { it == product.quantityEvidence.count } == true
+
+// Search wording only: do not require the Amazon retail SKU for a bulk lot.
+// Preserve title variants and meaningful product words; identity checks still
+// use the unmodified catalog titles, identifiers and structured attributes.
+private fun reverseBulkKeyword(product: AmazonProduct): String {
+  val cleaned = stripQuantity(cleanCatalogTitle(product.title)).replace(
+    Regex("""\b([0-9]+(?:\.[0-9]+)?)\s+(mm|cm|oz|ml|g|kg|mg|lb|gb|tb)\b""", RegexOption.IGNORE_CASE)) {
+      it.groupValues[1] + it.groupValues[2]
+    }
+  // Pen titles often repeat point/ink as descriptors. If the exact width
+  // and color are already explicit, requiring these extra words can miss
+  // a genuine listing ("Pilot G2 Black Bold Gel Pens 1.0mm").
+  val penTitle = titleWords(cleaned).any { it == "pen" || it == "pens" }
+  val redundantPenWords = if (penTitle && measurementTokens(cleaned).any { it.endsWith("mm") })
+    setOf("point", "ink") else emptySet()
+  val words = Regex("""[A-Za-z0-9]+(?:[.\-][A-Za-z0-9]+)*""").findAll(cleaned)
+    .map { it.value }.filter {
+      val lower = it.lowercase(Locale.US)
+      lower !in titleNoise && lower !in reverseQueryFiller && lower !in redundantPenWords &&
+        lower !in setOf("lots", "lot", "bulk", "wholesale", "multipack", "pack", "packs", "count")
+    }.toList()
+  val brand = if (knownValue(product.brand).isNotBlank() && !containsPhrase(cleaned, product.brand))
+    listOf(product.brand) else emptyList()
+  val explicitVariants = words.filter { word ->
+    val lower = word.lowercase(Locale.US)
+    lower in reverseColorWords || lower in reverseVariantWords || measurementTokens(word).isNotEmpty()
+  }.distinctBy { it.lowercase(Locale.US) }
+  val titleModels = words.filter { word -> word.any { it.isLetter() } && word.any { it.isDigit() } &&
+    measurementTokens(word).isEmpty() }.distinctBy { it.lowercase(Locale.US) }.take(2)
+  val titleVariants = (explicitVariants.take(5) + titleModels).distinctBy { it.lowercase(Locale.US) }
+  // Include a simple structured color if it isn't already in the title; avoid
+  // adding complex multi-color descriptions or packaging-specific model IDs.
+  val color = product.color.trim().lowercase(Locale.US).takeIf { it in reverseColorWords }
+  val variants = (titleVariants + listOfNotNull(color)).distinctBy { it.lowercase(Locale.US) }
+  val variantKeys = variants.map { it.lowercase(Locale.US) }.toSet()
+  val baseBudget = (12 - brand.size - variants.size).coerceIn(2, 5)
+  val base = words.filterNot { it.lowercase(Locale.US) in variantKeys }.take(baseBudget)
+  return (brand + base + variants).distinctBy { it.lowercase(Locale.US) }
+    .take(12).joinToString(" ").ifBlank { reverseKeyword(product) }
+}
+
+// A summary with clearly different color or unit measurements is not a
+// promising match for that ASIN. Keep it in bounded exploration if needed;
+// other priced ASINs may be compatible. Never relax final identity matching.
+private fun reverseSummaryVariantMismatch(listing: EbayListing, product: AmazonProduct): Boolean {
+  val a = measurementTokens(listing.title)
+  val b = measurementTokens(product.title)
+  if (a.isNotEmpty() && b.isNotEmpty() && a.intersect(b).isEmpty()) return true
+  val colorsA = titleWords(listing.title).intersect(reverseColorWords)
+  val colorsB = titleWords(product.title).intersect(reverseColorWords)
+  return colorsA.isNotEmpty() && colorsB.isNotEmpty() && colorsA.intersect(colorsB).isEmpty()
+}
+
 private fun reverseCatalogEligible(product: AmazonProduct, criteria: ResultCriteria?): Boolean {
   if (!product.asin.matches(Regex("[A-Z0-9]{10}")) || product.isParent ||
       product.quantityEvidence.conflict || alternativeListing(product.title, product.brand) ||
@@ -4460,7 +4544,7 @@ private fun reverseSummaryScore(listing: EbayListing, target: ReverseTarget, qua
   val model = a.models.intersect(b.models).isNotEmpty()
   val estimate = reverseSummaryEconomics(listing, target, quantityMode)
   val surplus = minOf(estimate.net - target.economics.requiredProfitPerPack,
-    estimate.cash / estimate.sales.coerceAtLeast(1))
+    (estimate.cash - target.economics.requiredLotProfit) / estimate.sales.coerceAtLeast(1))
   // Economics is the primary ranking signal. Identity evidence and shipping
   // certainty prevent generic cheap items from dominating the verification queue.
   return evidence * 0.6 + (if (barcode) 28.0 else 0.0) + (if (brand) 10.0 else 0.0) +
@@ -4468,7 +4552,8 @@ private fun reverseSummaryScore(listing: EbayListing, target: ReverseTarget, qua
     (if (surplus >= 0.0) 22.0 else -20.0) +
     (surplus / maxOf(1.0, target.economics.ceilingPerPack)).coerceIn(-2.0, 1.0) * 16.0 +
     (estimate.cash / 20.0).coerceIn(-4.0, 6.0) * 3.0 +
-    (if (listing.shipping != null) 5.0 else -5.0) +
+    (if (listing.shipping != null) 5.0 else -5.0) -
+    (if (reverseSummaryVariantMismatch(listing, target.product)) 45.0 else 0.0) +
     (if (quantityMode && estimate.room > 0.0 && estimate.certainQuantity &&
       (estimate.sales > 1 || estimate.allocation < 1.0)) 15.0 else 0.0)
 }
@@ -4520,10 +4605,11 @@ private fun prioritizedReverseChecks(candidates: Collection<ReverseCheck>, limit
   val promising = ranked.filter { it.promising }
   val exploration = ranked.filterNot { it.promising }
 
-  // A fixed per-ASIN cap in an automatic scan prevents six near-identical
+  // An initial per-ASIN soft cap in an automatic scan prevents six near-identical
   // regular listings crowding out other ASINs. Quantity plans get a separate
   // allowance. Manual searches retain the full user-selected cap.
-  fun addDiverse(rows: List<ReverseCheck>, count: Int, exploratory: Boolean = false) {
+  fun addDiverse(rows: List<ReverseCheck>, count: Int, exploratory: Boolean = false,
+    relax: Boolean = false) {
     if (count <= 0) return
     val groups = rows.groupBy { it.target.product.asin }.values.toList()
     var added = 0
@@ -4537,7 +4623,7 @@ private fun prioritizedReverseChecks(candidates: Collection<ReverseCheck>, limit
         val counts = if (exploratory) explorationCounts
           else if (row.quantityCandidate) quantityCounts else normalCounts
         val used = counts[asin] ?: 0
-        val perAsinCap = if (!automatic) limit else if (exploratory) 2 else 3
+        val perAsinCap = if (!automatic || relax) limit else if (exploratory) 2 else 3
         if (used >= perAsinCap) continue
         counts[asin] = used + 1
         selected[key] = row
@@ -4547,15 +4633,18 @@ private fun prioritizedReverseChecks(candidates: Collection<ReverseCheck>, limit
   }
 
   if (quantityMode) addDiverse(promising.filter { it.quantityCandidate },
-    maxOf(1, limit * 2 / 5))
+    maxOf(1, limit / 2))
   // Reserve a small budget for uncertain summaries that may reveal a real
   // pack size, clearer title or a better shipping quote in full details.
   val explorationReserve = minOf(limit - selected.size, maxOf(1, limit / (if (automatic) 5 else 3)))
   addDiverse(promising, (limit - selected.size - explorationReserve).coerceAtLeast(0))
   addDiverse(exploration, explorationReserve, exploratory = true)
   addDiverse(promising, limit - selected.size)
-  // An automatic scan may deliberately finish below the cap; a cap is not
-  // a quota. Never fill it with redundant listings just to reach a number.
+  // After diverse coverage, use remaining capacity on promising rows rather
+  // than ending early solely due to a per-ASIN soft cap. Keep strong bulk
+  // opportunities first, then other promising rows; no blind exploration fill.
+  if (quantityMode) addDiverse(promising.filter { it.quantityCandidate }, limit - selected.size, relax = true)
+  addDiverse(promising, limit - selected.size, relax = true)
   return selected.values.toList()
 }
 
@@ -4711,6 +4800,8 @@ private object ScanRuntime {
     var skippedSummary = 0
     var reusedSearches = 0
     var queuedSummaryCount = 0
+    var promisingQuantitySummaries = 0
+    var checkedQuantityCandidates = 0
     var rateRetries = 0
     var ratePauses = 0
     var unknownShipping = 0
@@ -4835,7 +4926,8 @@ private object ScanRuntime {
           }
           val eligible = products.filter { reverseCatalogEligible(it, criteria) }
             .sortedWith(compareBy<AmazonProduct> { if (config.adaptiveDiscovery && it.asin in recentAsins) 1 else 0 }
-              .thenByDescending { if (config.adaptiveDiscovery) reverseCatalogPriority(it) else reverseCatalogEvidence(it).toDouble() })
+              .thenByDescending { (if (config.adaptiveDiscovery) reverseCatalogPriority(it) else reverseCatalogEvidence(it).toDouble()) +
+                (if (config.quantityMode && reverseHasPhysicalPack(it)) 3.0 else 0.0) })
           eligible.forEach { allCatalogAsins.add(it.asin) }
           eligibleCatalog = allCatalogAsins.size
           groups.add(eligible.map { ReverseCatalogCandidate(it, query) })
@@ -4848,7 +4940,8 @@ private object ScanRuntime {
         }
       }
       eligibleCatalog = allCatalogAsins.size
-      val searchBudget = minOf(160, maxOf(8, (limit + 1) / 2))
+      val searchBudget = minOf(160, maxOf(8,
+        if (config.quantityMode && config.automatic) (limit * 3 + 4) / 5 else (limit + 1) / 2))
       val previousAmazonCap = if (config.automatic && config.adaptiveDiscovery)
         minOf(80, maxOf(10, (limit * 3 + 9) / 10))
         else minOf(40, maxOf(10, (limit + 3) / 4))
@@ -4916,7 +5009,8 @@ private object ScanRuntime {
         compareByDescending<ReverseTarget> {
           // Room per retail pack is a screening clue only. Use it within a
           // bounded score so expensive products do not crowd out smaller lots.
-          reverseCatalogPriority(it.product) + minOf(8.0, it.economics.ceilingPerPack / 5.0) -
+          reverseCatalogPriority(it.product) + minOf(8.0, it.economics.ceilingPerPack / 5.0) +
+            (if (config.quantityMode && reverseHasPhysicalPack(it.product)) 3.0 else 0.0) -
             (if (it.product.asin in recentAsins) 8.0 else 0.0)
         }) else targets
       // Give each priced target a primary search as the budget permits before
@@ -4927,15 +5021,23 @@ private object ScanRuntime {
       val exactSearched = mutableSetOf<String>()
       val broadSearched = mutableSetOf<String>()
       val packSearched = mutableSetOf<String>()
-      for (pass in 0..3) {
-        for ((index, target) in orderedTargets.withIndex()) {
+      val bulkSearched = mutableSetOf<String>()
+      val fallbackSearched = mutableSetOf<String>()
+      for (pass in 0..5) {
+        // First round reaches diverse ASINs. Subsequent rounds prioritize
+        // confirmed physical pack sizes with no promising quantity hit yet.
+        val passTargets = if (pass > 0 && config.quantityMode) orderedTargets.sortedWith(
+          compareByDescending<ReverseTarget> { reverseHasPhysicalPack(it.product) }
+            .thenBy { (quantityHitsByAsin[it.product.asin] ?: 0) > 0 }) else orderedTargets
+        for ((index, target) in passTargets.withIndex()) {
           if (stopRequested || haltReason.isNotBlank() || ebayQueries >= searchBudget) break
           val product = target.product
           val source = target.candidate.source
           val keyword = reverseKeyword(product)
           val shortKeyword = reverseKeyword(product, shorter = true)
+          val variantKeyword = reverseBulkKeyword(product)
           val barcode = reverseBarcode(product)
-          val directCeiling = minOf(target.economics.ceilingPerPack, userMax ?: 1000000.0, 1000000.0)
+          val directCeiling = minOf(target.economics.fullLotCeiling(1, 1.0), userMax ?: 1000000.0, 1000000.0)
           val label = "Amazon-first · eBay target ${index + 1}/${orderedTargets.size}: ${product.title.take(80)}"
           searchMessage = label
           suspend fun discover(term: String, code: String?, max: Double?, bulk: Boolean): Int {
@@ -5000,6 +5102,8 @@ private object ScanRuntime {
                 val viable = plausible.filter { other ->
                   val estimate = reverseSummaryEconomics(listing, other, config.quantityMode)
                   estimate.room > 0.0 && estimate.net + 0.000001 >= other.economics.requiredProfitPerPack &&
+                    estimate.cash + 0.000001 >= other.economics.requiredLotProfit &&
+                    !reverseSummaryVariantMismatch(listing, other.product) &&
                     reverseRelatedSummary(identity, identities.getValue(other.product.asin)) &&
                     (!quantityOnly || estimate.sales > 1 || estimate.allocation < 1.0)
                 }
@@ -5034,55 +5138,47 @@ private object ScanRuntime {
               0
             }
           }
-          // A product might be a "6 pack", "case", "bundle" or "lot".
-          // Do not require the word lot in the primary quantity search, nor
-          // apply a one-pack price ceiling to a multi-pack source.
+          // A first pass covers different ASINs without a compulsory "lot"
+          // word. Later passes add focused bulk wording and exact-ID searches;
+          // a shorter fallback avoids losing a valid lot to over-specific text.
           val broad = shortKeyword.ifBlank { keyword }
-          // If the Amazon physical pack is not known, a quantity conversion
-          // would fail final validation. Spend the first request on exact ID
-          // where available instead of a blind bulk search.
-          val knownPack = product.explicitPhysicalPackCount() != null &&
-            product.explicitPhysicalPackCount() == product.quantityEvidence.count
-          if (pass == 0) {
-            if (config.quantityMode && broad.isNotBlank() && (knownPack || quantityOnly || barcode == null)) {
-              broadSearched.add(product.asin)
-              discover(broad, null, userMax, true)
-            } else if (!quantityOnly) {
-              directHitsByAsin[product.asin] = if (barcode != null) {
-                exactSearched.add(product.asin)
+          val variant = variantKeyword.ifBlank { broad }
+          val knownPack = reverseHasPhysicalPack(product)
+          val bulkEligible = config.quantityMode && knownPack && variant.isNotBlank()
+          val asin = product.asin
+          if (bulkEligible) {
+            when (pass) {
+              0 -> if (broadSearched.add(asin)) discover(variant, null, userMax, true)
+              1 -> if ((quantityHitsByAsin[asin] ?: 0) == 0 && broad.isNotBlank() && broad != variant &&
+                fallbackSearched.add(asin)) discover(broad, null, userMax, true)
+                else if (lotSearched.add(asin)) discover("$variant lot", null, userMax, true)
+              2 -> if (!quantityOnly && barcode != null && directCeiling >= 0.01 && exactSearched.add(asin))
                 discover("", barcode, directCeiling, false)
-              } else discover(broad, null, directCeiling, false)
+                else if (bulkSearched.add(asin)) discover("$variant bulk", null, userMax, true)
+              3 -> if (lotSearched.add(asin)) discover("$variant lot", null, userMax, true)
+                else if (bulkSearched.add(asin)) discover("$variant bulk", null, userMax, true)
+              4 -> if (bulkSearched.add(asin)) discover("$variant bulk", null, userMax, true)
+                else if (broad.isNotBlank() && broad != variant && fallbackSearched.add(asin))
+                  discover(broad, null, userMax, true)
+                else if (packSearched.add(asin)) discover("$variant pack", null, userMax, true)
+              5 -> if (packSearched.add(asin)) discover("$variant pack", null, userMax, true)
             }
-          } else if (config.quantityMode && broad.isNotBlank() && (knownPack || quantityOnly)) {
-            val foundQuantity = (quantityHitsByAsin[product.asin] ?: 0) > 0
-            val canExact = !quantityOnly && barcode != null && product.asin !in exactSearched
-            val canLot = product.asin !in lotSearched
-            val preferLot = quantityOnly || !canExact || (!foundQuantity && index % 2 == 0)
-            if (product.asin !in broadSearched) {
-              broadSearched.add(product.asin)
-              discover(broad, null, userMax, true)
-            } else if (canLot && preferLot) {
-              lotSearched.add(product.asin)
-              discover("$broad lot", null, userMax, true)
-            } else if (canExact && barcode != null) {
-              exactSearched.add(product.asin)
-              discover("", barcode, directCeiling, false)
-            } else if (canLot) {
-              lotSearched.add(product.asin)
-              discover("$broad lot", null, userMax, true)
-            } else if (product.asin !in packSearched && !foundQuantity) {
-              packSearched.add(product.asin)
-              discover("$broad pack", null, userMax, true)
-            }
-          } else if (!quantityOnly && barcode != null) {
-            if (exactSearched.add(product.asin)) discover("", barcode, directCeiling, false)
-            else if (pass == 1 && (directHitsByAsin[product.asin] ?: 0) == 0)
+          } else if (!quantityOnly) {
+            // Without a confirmed physical Amazon pack we cannot validate a
+            // split against this ASIN. Use direct search (and its safe ceiling).
+            if (pass == 0) {
+              directHitsByAsin[asin] = if (barcode != null && exactSearched.add(asin))
+                discover("", barcode, directCeiling, false)
+              else discover(variant, null, directCeiling, false)
+            } else if (pass == 1 && (directHitsByAsin[asin] ?: 0) == 0 && fallbackSearched.add(asin)) {
               discover(broad, null, directCeiling, false)
+            }
           }
         }
       }
       val rows = prioritizedReverseChecks(queued.values, limit, config.automatic, config.quantityMode)
       queuedSummaryCount = queued.size
+      promisingQuantitySummaries = queued.values.count { it.promising && it.quantityCandidate }
       candidateCount = rows.size
       for (row in rows) {
           if (stopRequested || haltReason.isNotBlank() || checked >= limit) break
@@ -5091,6 +5187,7 @@ private object ScanRuntime {
           val key = listingKey(summary)
           if (!checkedKeys.add(key)) continue
           diagnostics.checkedTargetAsins.add(row.target.product.asin)
+          if (row.quantityCandidate) checkedQuantityCandidates++
           searchMessage = "Amazon-first · verifying ${checked + 1}/${rows.size}: ${summary.title}"
           val listing = try { ebayRequest("Verifying eBay listing ${checked + 1}") { fetchEbayDetails(summary, config.deliveryZip) } }
           catch (e: ScanStoppedException) { throw e }
@@ -5209,7 +5306,8 @@ private object ScanRuntime {
             val targetProfit = matchedTarget.economics.requiredProfitPerPack
             if (deal.profitPerSale > 0.0 && deal.cashSurplus > 0.0) {
               positiveMatch = true
-              if (deal.profitPerSale + 0.000001 >= targetProfit) {
+              if (deal.profitPerSale + 0.000001 >= targetProfit &&
+                  deal.cashSurplus + 0.000001 >= matchedTarget.economics.requiredLotProfit) {
                 profitableMatch = true
                 scannerResults = scannerResults + deal
               }
@@ -5217,7 +5315,7 @@ private object ScanRuntime {
           }
           diagnostics.count(diagnostics.terminal, when {
             profitableMatch -> "passes scan-start profit"
-            positiveMatch -> "positive below requested net/margin"
+            positiveMatch -> "positive below requested profit filters"
             else -> "matched, no positive full-lot profit"
           })
           learned.add(ScanCandidate(listing, source.category, "reverse|${discoveryKey(source)}"))
@@ -5254,10 +5352,12 @@ private object ScanRuntime {
       "$checked of $candidateCount queued listings checked (cap $limit), $skippedSummary unsuitable summaries skipped, ${economicSkippedKeys.count { it !in checkedKeys && it !in diagnostics.incompatiblePackSkipped }} impossible-price summaries skipped, ${diagnostics.incompatiblePackSkipped.count { it !in checkedKeys }} incompatible-pack summaries skipped, ${maxOf(0, queuedSummaryCount - candidateCount)} summaries not selected by score/diversity limits, $reusedSearches searches reused. " +
       "$identityRejected identity/condition or unpriced-match rejections. Shipping to ZIP ${config.deliveryZip}: " +
       "$recoveredShipping quotes recovered in details, $pickupOnly pickup-only, $unknownShipping unresolved. $unknownImports unknown import costs, $originSkipped non-US or unknown origins excluded; $unavailableFees ASINs without FBA fees. " +
+      (if (criteria?.useMinimumLotProfit == true) "Scan-start minimum full-lot profit: ${money(criteria.lotProfitThreshold())}. " else "") +
       "Current-price funnel: ${matchedKeys.size} matched unique listings; ${uniquePositive.size} positive after full-lot cost; " +
-      "${qualified.size} listings meet scan-start net/margin criteria (${confident.size} medium/high), $qualifiedProducts unique Amazon products. " +
+      "${qualified.size} listings meet scan-start profit criteria (${confident.size} medium/high), $qualifiedProducts unique Amazon products. " +
+      "Quantity discovery: $promisingQuantitySummaries promising bulk summaries queued, $checkedQuantityCandidates likely bulk comparisons checked. " +
       "Quantity comparisons: ${quantityMatched.size} matched, $quantityPositive positive after full-lot cost, " +
-      "${quantityMatched.size - quantityPositive} without positive full-lot profit, ${scannerResults.count { it.quantityPlan != null }} meet scan-start net/margin criteria. " +
+      "${quantityMatched.size - quantityPositive} without positive full-lot profit, ${scannerResults.count { it.quantityPlan != null }} meet scan-start profit criteria. " +
       "${visible.map { listingKey(it.ebay) }.distinct().size} unique eBay listings across $visibleProducts visible Amazon products at scan start. " +
       diagnostics.summary() + " " +
       "Efficiency: $ebayAttempts eBay request attempts, ${(SystemClock.elapsedRealtime() - scanStartedAt) / 1000L}s elapsed, " +
@@ -6310,6 +6410,8 @@ class MainActivity : ComponentActivity() {
         }
         var useMinimumProfit by remember { mutableStateOf(prefs.getBoolean("useMinimumProfit", false)) }
         var minimumScannerProfit by remember { mutableStateOf(setting("minimumScannerProfit", "10")) }
+        var useMinimumLotProfit by remember { mutableStateOf(prefs.getBoolean("useMinimumLotProfit", false)) }
+        var minimumLotProfit by remember { mutableStateOf(setting("minimumLotProfit", "25")) }
         var useMinimumMargin by remember { mutableStateOf(prefs.getBoolean("useMinimumMargin", false)) }
         var minimumScannerMargin by remember { mutableStateOf(setting("minimumScannerMargin", "20")) }
         var requireBothFilters by remember { mutableStateOf(prefs.getBoolean("requireBothFilters", true)) }
@@ -6443,7 +6545,7 @@ class MainActivity : ComponentActivity() {
           automaticMode, amazonFirst, productSearch, selectedCategories, scanLimit, matchPriorityFilter,
           targetScanMode, targetDealCount, targetRoundSize,
           scannerFee, scannerOtherCosts, autoReferralFees, adaptiveDiscovery, quantityOnly, useBuyingPriceRange, ebayPriceRange.start,
-          ebayPriceRange.endInclusive, useMinimumProfit, minimumScannerProfit,
+          ebayPriceRange.endInclusive, useMinimumProfit, minimumScannerProfit, useMinimumLotProfit, minimumLotProfit,
           useMinimumMargin, minimumScannerMargin, requireBothFilters, includeQuantityMatches,
           scannerSort, scannerSortDescending, filterMinimumProfit, filterMinimumROI,
           filterCategory, sortDescending, targetProfit, scannerFbaExtra, scannerFbmExtra, deliveryZip, usOriginOnly,
@@ -6473,6 +6575,8 @@ class MainActivity : ComponentActivity() {
               .putFloat("buyingPriceHigh", ebayPriceRange.endInclusive)
               .putBoolean("useMinimumProfit", useMinimumProfit)
               .putString("minimumScannerProfit", minimumScannerProfit)
+              .putBoolean("useMinimumLotProfit", useMinimumLotProfit)
+              .putString("minimumLotProfit", minimumLotProfit)
               .putBoolean("useMinimumMargin", useMinimumMargin)
               .putString("minimumScannerMargin", minimumScannerMargin)
               .putBoolean("requireBothFilters", requireBothFilters)
@@ -6591,10 +6695,11 @@ class MainActivity : ComponentActivity() {
 
         val currentCriteria = ResultCriteria(useBuyingPriceRange, ebayPriceRange, useMinimumProfit, minimumScannerProfit,
           useMinimumMargin, minimumScannerMargin, requireBothFilters, matchPriorityFilter, includeQuantityMatches,
-          showCurrentOpportunity, showHistoricalOpportunity, showNoOffer, historyPeriod, useRankFilter, maxRank, quantityOnly)
+          showCurrentOpportunity, showHistoricalOpportunity, showNoOffer, historyPeriod, useRankFilter, maxRank, quantityOnly,
+          useMinimumLotProfit, minimumLotProfit)
 
         val visibleScannerResults = remember(scannerResults, useBuyingPriceRange, ebayPriceRange,
-          useMinimumProfit, minimumScannerProfit, useMinimumMargin, minimumScannerMargin,
+          useMinimumProfit, minimumScannerProfit, useMinimumLotProfit, minimumLotProfit, useMinimumMargin, minimumScannerMargin,
           requireBothFilters, matchPriorityFilter, includeQuantityMatches, quantityOnly, scannerSort, scannerSortDescending,
           showCurrentOpportunity, showHistoricalOpportunity, showNoOffer, historyPeriod, useRankFilter, maxRank) {
           val results = selectResults(scannerResults, currentCriteria)
@@ -6605,6 +6710,7 @@ class MainActivity : ComponentActivity() {
           }
           when (scannerSort) {
             ScannerSort.PROFIT -> orderedNumeric { it.profitPerSale }
+            ScannerSort.TOTAL_LOT_PROFIT -> orderedNumeric { it.cashSurplus }
             ScannerSort.REVIEW_SCORE -> orderedNumeric { it.reviewScore.toDouble() }
             ScannerSort.RANK -> {
               val ranked = results.filter { it.amazon.rank != null }
@@ -6729,7 +6835,7 @@ class MainActivity : ComponentActivity() {
                     if (amazonFirst || !targetScanMode) Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(0.dp)) {
                       Row(verticalAlignment = Alignment.CenterVertically) {
                         Text("Listings to Check", style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f))
-                        HelpTip("Listings to Check", if (amazonFirst) "Maximum unique eBay listings selected for detailed verification. The scan also has a bounded Amazon catalog sample and can finish below the cap when those targets are exhausted. Uncapped bulk searches still verify shipping and quantity." else "Category searches share the scan limit. Unique listings are collected across pages. Large scans take longer; matches appear in groups.")
+                        HelpTip("Listings to Check", if (amazonFirst) "Maximum unique eBay listings selected for detailed verification. The scan has separate catalog and eBay search budgets. It checks diverse products first, then additional promising listings up to your cap. It may finish below the cap if no worthwhile candidates remain." else "Category searches share the scan limit. Unique listings are collected across pages. Large scans take longer; matches appear in groups.")
                       }
                       CompactDropdown(scanLimit.toString(), scanSizes.map { it.toString() }, { scanLimit = it.toInt() }, enabled = !scanning)
                     }
@@ -6749,7 +6855,8 @@ class MainActivity : ComponentActivity() {
                         Text(listOfNotNull(if (useBuyingPriceRange) "${money(ebayPriceRange.start.toDouble())}–${money(ebayPriceRange.endInclusive.toDouble())}" else "Any price",
                           if (quantityOnly) "Quantity only" else if (includeQuantityMatches) "Quantity on" else "Quantity off",
                           "ZIP $deliveryZip",
-                          if (useMinimumProfit) "Profit ≥ ${money(finiteNumber(minimumScannerProfit) ?: 0.0)}" else null,
+                          if (useMinimumProfit) "Profit/pack ≥ ${money(finiteNumber(minimumScannerProfit) ?: 0.0)}" else null,
+                          if (useMinimumLotProfit) "Lot profit ≥ ${money(finiteNumber(minimumLotProfit) ?: 0.0)}" else null,
                           if (useMinimumMargin) "Margin ≥ ${percent(finiteNumber(minimumScannerMargin) ?: 0.0)}" else null).joinToString(" · "),
                           style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(bottom = 4.dp))
                       } else {
@@ -6796,11 +6903,15 @@ class MainActivity : ComponentActivity() {
                         HorizontalDivider()
                         Row(verticalAlignment = Alignment.CenterVertically) {
                           Text("Profit Filters", style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
-                          HelpTip("Profit Filters", "If neither filter is enabled, no minimum threshold is applied. Quantity-adjusted minimum net profit is per Amazon pack, using its allocated buying cost. Cash surplus after the full lot cost is separate.")
+                          HelpTip("Profit Filters", "Min. net/pack uses allocated cost per Amazon pack; min. total lot profit uses cash after buying the entire eBay lot, with no assumed sale of leftovers. The lot minimum is independent and must also pass when enabled. Both/Either applies only to net/pack and margin.")
                         }
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                          CompactCheck("Min. Net Profit (\$)", useMinimumProfit, { useMinimumProfit = it }, modifier = Modifier.weight(1f))
+                          CompactCheck("Min. Net / pack (\$)", useMinimumProfit, { useMinimumProfit = it }, modifier = Modifier.weight(1f))
                           CompactMoney("Amount", minimumScannerProfit, useMinimumProfit, Modifier.width(100.dp)) { minimumScannerProfit = it }
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                          CompactCheck("Min. Total Lot Profit", useMinimumLotProfit, { useMinimumLotProfit = it }, modifier = Modifier.weight(1f))
+                          CompactMoney("Amount", minimumLotProfit, useMinimumLotProfit, Modifier.width(100.dp)) { minimumLotProfit = it }
                         }
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                           CompactCheck("Min. Margin (%)", useMinimumMargin, { useMinimumMargin = it }, modifier = Modifier.weight(1f))
@@ -6813,7 +6924,7 @@ class MainActivity : ComponentActivity() {
                         }
                         if (useMinimumProfit && useMinimumMargin) Row(verticalAlignment = Alignment.CenterVertically) {
                           RadioButton(requireBothFilters, { requireBothFilters = true })
-                          Text("Both", style = MaterialTheme.typography.bodyMedium)
+                          Text("Both net/margin", style = MaterialTheme.typography.bodySmall)
                           Spacer(Modifier.weight(1f))
                           RadioButton(!requireBothFilters, { requireBothFilters = false })
                           Text("Either", style = MaterialTheme.typography.bodyMedium)
@@ -6869,6 +6980,8 @@ class MainActivity : ComponentActivity() {
                           ScanRuntime.searchMessage = "Select at least one opportunity type for target mode."
                         } else if (!deliveryZip.matches(Regex("[0-9]{5}"))) {
                           ScanRuntime.searchMessage = "Enter your five-digit delivery ZIP in Scan Filters."
+                        } else if (useMinimumLotProfit && nonnegative(minimumLotProfit) == null) {
+                          ScanRuntime.searchMessage = "Enter a nonnegative minimum total lot profit."
                         } else if (extraCosts == null || fbaExtra == null) {
                           ScanRuntime.searchMessage = "Enter nonnegative inbound, preparation and other costs."
                         } else {
@@ -6924,14 +7037,15 @@ class MainActivity : ComponentActivity() {
                       horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
                       Text("${minOf(resultDisplayLimit, visibleScannerGroups.size)}/${visibleScannerGroups.size} products · ${visibleScannerResults.size} matches",
                         style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
-                      HelpTip("Result sorting", "Results are grouped by Amazon ASIN. The first comparison follows your selected sort; expand Other eBay listings to inspect alternatives. Changing filters or sorting does not rerun a scan. Target mode still counts qualifying unique listings. Profit sorts per sellable pack.")
+                      HelpTip("Result sorting", "Results are grouped by Amazon ASIN. The first comparison follows your selected sort; expand Other eBay listings to inspect alternatives. Changing filters or sorting does not rerun a scan. Target mode still counts qualifying unique listings. Profit / pack ranks per sellable pack; Total lot profit uses cash surplus after the entire purchase.")
                       Box {
                         TextButton(onClick = { sortMenuExpanded = true }) { Text("Sort ▼") }
                         DropdownMenu(sortMenuExpanded, { sortMenuExpanded = false }) {
                           ScannerSort.values().forEach { option ->
                             DropdownMenuItem(text = {
                               Text(when (option) {
-                                ScannerSort.PROFIT -> "Profit"
+                                ScannerSort.PROFIT -> "Profit / pack"
+                                ScannerSort.TOTAL_LOT_PROFIT -> "Total lot profit"
                                 ScannerSort.REVIEW_SCORE -> "Review Score"
                                 ScannerSort.RANK -> "Main Amazon Rank"
                                 ScannerSort.NAME -> "Name"
@@ -6979,6 +7093,7 @@ class MainActivity : ComponentActivity() {
                                 onSave = { saveScanDeal(candidate) },
                                 defaultPeriod = historyPeriod,
                                 targetPerPack = if (useMinimumProfit) finiteNumber(minimumScannerProfit) ?: 0.0 else currentTarget ?: 0.0,
+                                targetLotProfit = currentCriteria.lotProfitThreshold().takeIf { useMinimumLotProfit },
                                 expanded = expandedResults[resultKey] == true,
                                 onExpand = { expandedResults[resultKey] = expandedResults[resultKey] != true },
                                 onUse = {
