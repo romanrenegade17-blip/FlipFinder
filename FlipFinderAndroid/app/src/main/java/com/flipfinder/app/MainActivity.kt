@@ -474,7 +474,11 @@ data class EbayListing(
   val restricted: Boolean = false,
   val quantityEvidence: QuantityEvidence = QuantityEvidence(null),
   val ambiguousLot: Boolean = false,
-  val deliveryUnavailable: Boolean = false
+  val deliveryUnavailable: Boolean = false,
+  val importCost: Double? = null,
+  val originCountry: String = "",
+  val deliveryWindow: String = "",
+  val sellerFeedback: String = ""
 )
 
 data class AmazonCategoryRank(val categoryId: String, val category: String, val rank: Int)
@@ -514,6 +518,11 @@ data class AmazonOffer(
   val feedbackCount: Int? = null
 )
 
+data class FbaFeeQuote(val asin: String, val price: Double, val total: Double,
+  val referral: Double?, val fulfillment: Double?, val estimatedAt: String)
+
+private fun feeCents(value: Double): Long = Math.round(value * 100.0)
+
 data class AmazonPriceResult(
   val lowestOffer: AmazonOffer?,
   val nextLowestFba: AmazonOffer?,
@@ -523,8 +532,12 @@ data class AmazonPriceResult(
   val noCurrentOffer: Boolean = false,
   val lowestFba: AmazonOffer? = null,
   val offers: List<AmazonOffer> = emptyList(),
-  val observedAt: Long = System.currentTimeMillis()
-)
+  val observedAt: Long = System.currentTimeMillis(),
+  val fbaFeeQuotes: List<FbaFeeQuote> = emptyList()
+) {
+  fun fbaFeeAt(price: Double): FbaFeeQuote? =
+    fbaFeeQuotes.firstOrNull { feeCents(it.price) == feeCents(price) }
+}
 
 // Public US referral schedule, checked December 19, 2026.
 // Ranking categories are NOT authoritative fee categories; infer only from clear names.
@@ -609,36 +622,36 @@ data class ScannerDeal(
   val cashSurplus: Double get() = sellingPrice - buyingTotal - estimatedFee - otherCosts
   val hasEstimate: Boolean get() = basis != EstimateBasis.UNPRICED
 
-  fun estimatedExtra(fulfillment: String): Double = baseExtraPerSale + when (fulfillment) {
-    "FBA" -> fbaExtraPerSale
-    "FBM" -> fbmExtraPerSale
-    else -> maxOf(fbaExtraPerSale, fbmExtraPerSale)
-  }
+  fun estimatedExtra(fulfillment: String): Double = baseExtraPerSale + fbaExtraPerSale
+
+  val activeFeeQuote: FbaFeeQuote? get() =
+    if (hasEstimate) pricing.fbaFeeAt(sellingPrice / sales) else null
 
   fun atPrice(price: Double, newBasis: EstimateBasis, fulfillment: String = "Unknown",
     period: HistoryPeriod = historyPeriod): ScannerDeal {
-    val revenue = price * sales
-    val categories = (amazon.subcategoryRanks + amazon.mainCategoryRanks).map { it.category }
-    val referral = referralEstimate(categories, price, referralRateInput, autoReferralFees)
-    // Minimum and closing fees apply to each sellable Amazon pack, not the whole lot.
-    val fee = referral.dollars * sales
-    val extra = estimatedExtra(fulfillment) * sales
+    val quote = pricing.fbaFeeAt(price)
+    if (quote == null || price <= 0.0 || ebay.importCost == null)
+      return copy(sellingPrice = 0.0, estimatedFee = 0.0, otherCosts = 0.0,
+        profit = 0.0, margin = 0.0, roi = 0.0, feePercent = 0.0,
+        referralDescription = "ASIN-specific FBA fee estimate unavailable",
+        inferredReferral = false, fulfillmentAssumption = "FBA",
+        basis = EstimateBasis.UNPRICED, historyPeriod = period)
+    val revenue = quote.price * sales
+    // Amazon's total already includes fulfillment and referral; apply per complete pack.
+    val fee = quote.total * sales
+    val extra = estimatedExtra("FBA") * sales
     val net = revenue - allocatedBuyingTotal - fee - extra
     val investment = allocatedBuyingTotal + fee + extra
     return copy(sellingPrice = revenue, estimatedFee = fee, otherCosts = extra,
       feePercent = if (revenue > 0) fee / revenue * 100.0 else 0.0,
-      referralDescription = referral.description, inferredReferral = referral.inferred,
-      fulfillmentAssumption = fulfillment,
+      referralDescription = "Amazon SP-API · ASIN-specific FBA estimate",
+      inferredReferral = false, fulfillmentAssumption = "FBA",
       profit = net, margin = if (revenue > 0) net / revenue * 100 else 0.0,
       roi = if (investment > 0) net / investment * 100 else 0.0,
       basis = newBasis, historyPeriod = period)
   }
 
-  val fulfillmentCostMissing: Boolean get() = when (fulfillmentAssumption) {
-    "FBA" -> fbaExtraPerSale <= 0.0
-    "FBM" -> fbmExtraPerSale <= 0.0
-    else -> fbaExtraPerSale <= 0.0 || fbmExtraPerSale <= 0.0
-  }
+  val fulfillmentCostMissing: Boolean get() = activeFeeQuote == null
 
   // A research review score, not a sale likelihood or a comparison of ranks
   // across categories. Missing costs and weak matching reduce the score.
@@ -654,12 +667,16 @@ data class ScannerDeal(
     val r = (roi / 60.0).coerceIn(0.0, 1.0) * 15.0
     val estimates = (if (basis == EstimateBasis.CURRENT) 4.0 else 0.0) +
       (if (!fulfillmentCostMissing) 4.0 else 0.0) +
-      (if (!autoReferralFees || inferredReferral) 2.0 else 0.0)
+      (if (activeFeeQuote != null) 2.0 else 0.0)
     return (identity + net + m + r + estimates).toInt().coerceIn(0, 100)
   }
 
-  fun maximumItemPrice(targetPerPack: Double): Double =
-    sellingPrice - estimatedFee - otherCosts - (ebay.shipping ?: 0.0) - targetPerPack * sales
+  fun maximumItemPrice(targetPerPack: Double): Double {
+    val fraction = quantityPlan?.let { it.sellablePacks * it.amazonUnits.toDouble() / it.ebayUnits } ?: 1.0
+    val beforePurchase = sellingPrice - estimatedFee - otherCosts
+    return minOf(beforePurchase, (beforePurchase - targetPerPack * sales) / fraction) -
+      (ebay.shipping ?: 0.0) - (ebay.importCost ?: 0.0)
+  }
 }
 
 enum class EstimateBasis { CURRENT, HISTORICAL, UNPRICED }
@@ -897,9 +914,9 @@ private fun ScannerDeal.toSavedDeal(): Deal {
     plan?.let { "Quantity-adjusted per Amazon pack: one eBay lot of ${it.ebayUnits} units costs ${money(buyingTotal)} with shipping; ${it.sellablePacks} complete ${it.amazonUnits}-packs, ${it.leftovers} leftover units retain ${money(leftoverInventoryCost)} of the cost. " +
       (if (hasEstimate) "Estimated profit for complete packs: ${money(profit)}. Cash surplus after full lot cost: ${money(cashSurplus)}. " else "") + "Verify retail packaging." },
     if (fulfillmentCostMissing && hasEstimate) "Fulfillment cost not included; verify fees." else null,
-    if (hasEstimate) "Referral: $referralDescription. Fulfillment: $fulfillmentAssumption." else null
+    if (hasEstimate) "Fees: $referralDescription. Fulfillment: $fulfillmentAssumption. eBay import charges: ${money(ebay.importCost ?: 0.0)} per lot." else null
   ).joinToString("\n")
-  return Deal(name, ebay.price * costShare, sale, (ebay.shipping ?: 0.0) * costShare, rate, extra,
+  return Deal(name, ebay.price * costShare, sale, ((ebay.shipping ?: 0.0) + (ebay.importCost ?: 0.0)) * costShare, rate, extra,
     category, ebay.url, amazon.url, details, "Watching", listingKey(ebay) + "|" + amazon.asin, hasEstimate)
 }
 
@@ -1281,7 +1298,9 @@ private suspend fun searchEbayPage(query: DiscoveryQuery, limit: Int, offset: In
         restricted = item.optBoolean("adultOnly", false) || excludedResearchTitle(title),
         quantityEvidence = ebayQuantityEvidence(item, title),
         ambiguousLot = mixedLot.containsMatchIn(title),
-        deliveryUnavailable = shippingQuote.pickupOnly
+        deliveryUnavailable = shippingQuote.pickupOnly,
+        importCost = shippingQuote.importCost, originCountry = ebayOrigin(item),
+        deliveryWindow = shippingQuote.deliveryWindow, sellerFeedback = ebayFeedback(item)
       )
     )
   }
@@ -1294,7 +1313,8 @@ private suspend fun searchEbayPage(query: DiscoveryQuery, limit: Int, offset: In
 }
 
 private data class EbayShippingQuote(val cost: Double?, val description: String,
-  val pickupOnly: Boolean = false, val locationMismatch: Boolean = false)
+  val pickupOnly: Boolean = false, val locationMismatch: Boolean = false,
+  val importCost: Double? = null, val deliveryWindow: String = "")
 
 private fun isPickupOption(option: JSONObject): Boolean {
   val codes = listOf("type", "shippingServiceCode", "shippingServiceName", "shippingCarrierCode")
@@ -1302,11 +1322,24 @@ private fun isPickupOption(option: JSONObject): Boolean {
   return codes.any { it.contains("pickup") || it.contains("collectinperson") || it.contains("clickandcollect") }
 }
 
-private fun ebayShipping(item: JSONObject, currency: String, deliveryZip: String): EbayShippingQuote {
+private fun ebayOrigin(item: JSONObject): String =
+  item.optJSONObject("itemLocation")?.optString("country", "").orEmpty().trim().uppercase(Locale.US)
+    .takeIf { it.matches(Regex("[A-Z]{2}")) }.orEmpty()
+
+private fun ebayFeedback(item: JSONObject): String {
+  val seller = item.optJSONObject("seller") ?: return ""
+  val feedback = seller.optDouble("feedbackPercentage", Double.NaN)
+  val count = seller.optLong("feedbackScore", -1L)
+  return listOfNotNull(feedback.takeIf { it.isFinite() && it in 0.0..100.0 }?.let { percent(it) + " positive" },
+    count.takeIf { it >= 0 }?.let { "$it feedback" }).joinToString(" · ")
+}
+
+private fun ebayShipping(item: JSONObject, currency: String, deliveryZip: String,
+  origin: String = ebayOrigin(item)): EbayShippingQuote {
   val options = item.optJSONArray("shippingOptions") ?: JSONArray()
   var pickupOptions = 0
   var mismatchedLocations = 0
-  val costs = mutableListOf<Double>()
+  val quotes = mutableListOf<EbayShippingQuote>()
   for (i in 0 until options.length()) {
     val option = options.optJSONObject(i) ?: continue
     // Pickup can be priced at zero, but is not shipping to the delivery ZIP.
@@ -1324,11 +1357,20 @@ private fun ebayShipping(item: JSONObject, currency: String, deliveryZip: String
     // A missing or malformed amount never means zero, and no currency conversion
     // is assumed. A numeric 0.00 from eBay is a legitimate free delivery quote.
     if (amount.optString("currency", "").uppercase(Locale.US) != currency.uppercase(Locale.US)) continue
-    nonnegative(amount.optString("value", ""))?.let { costs.add(it) }
+    val deliveryCost = nonnegative(amount.optString("value", "")) ?: continue
+    val importObject = option.optJSONObject("importCharges")
+    val importCost = if (importObject != null && importObject.optString("currency", "").equals(currency, true))
+      nonnegative(importObject.optString("value", ""))
+    else if (!option.has("importCharges") && origin == "US") 0.0 else null
+    val dates = listOf(option.optString("minEstimatedDeliveryDate", ""), option.optString("maxEstimatedDeliveryDate", ""))
+      .map { it.take(10) }.filter { it.matches(Regex("[0-9]{4}-[0-9]{2}-[0-9]{2}")) }.distinct()
+    quotes.add(EbayShippingQuote(deliveryCost,
+      if (deliveryCost == 0.0) "Free shipping to ZIP $deliveryZip" else "$currency ${"%.2f".format(Locale.US, deliveryCost)} to ZIP $deliveryZip",
+      importCost = importCost, deliveryWindow = dates.joinToString(" – ")))
   }
-  val cheapest = costs.minOrNull()
-  if (cheapest != null) return EbayShippingQuote(cheapest,
-    if (cheapest == 0.0) "Free shipping to ZIP $deliveryZip" else "$currency ${"%.2f".format(Locale.US, cheapest)} to ZIP $deliveryZip")
+  val cheapest = quotes.filter { it.importCost != null }.minByOrNull { (it.cost ?: 0.0) + (it.importCost ?: 0.0) }
+    ?: quotes.minByOrNull { it.cost ?: Double.MAX_VALUE }
+  if (cheapest != null) return cheapest
   if (options.length() > 0 && pickupOptions == options.length())
     return EbayShippingQuote(null, "Pickup only; no delivery quote", pickupOnly = true)
   if (mismatchedLocations > 0)
@@ -1370,9 +1412,10 @@ private suspend fun fetchEbayDetails(listing: EbayListing,
     ?: listing.currency
   val price = priceObject?.optString("value", "")?.let { nonnegative(it) }
     ?: listing.price
-  val detailQuote = ebayShipping(root, currency, deliveryZip)
+  val origin = ebayOrigin(root).ifBlank { listing.originCountry }
+  val detailQuote = ebayShipping(root, currency, deliveryZip, origin)
   val summaryFallback = listing.shipping.takeIf {
-    currency == listing.currency && !detailQuote.pickupOnly && !detailQuote.locationMismatch &&
+    currency == listing.currency && origin == listing.originCountry && !detailQuote.pickupOnly && !detailQuote.locationMismatch &&
       !listing.deliveryUnavailable
   }
   val shipping = detailQuote.cost ?: summaryFallback
@@ -1395,6 +1438,10 @@ private suspend fun fetchEbayDetails(listing: EbayListing,
     url = root.optString("itemWebUrl", "").ifBlank { listing.url },
     shipping = shipping,
     shippingText = quoteDescription,
+    originCountry = origin,
+    importCost = if (detailQuote.cost != null) detailQuote.importCost else if (summaryFallback != null) listing.importCost else null,
+    deliveryWindow = if (detailQuote.cost != null) detailQuote.deliveryWindow else if (summaryFallback != null) listing.deliveryWindow else "",
+    sellerFeedback = ebayFeedback(root).ifBlank { listing.sellerFeedback },
     deliveryUnavailable = detailQuote.pickupOnly || (shipping == null && listing.deliveryUnavailable),
     identifiers = ids, brand = brand, model = models.firstOrNull().orEmpty(),
     models = models,
@@ -2240,7 +2287,7 @@ private fun discoveryUnitCost(listing: EbayListing, preferQuantity: Boolean): Do
   if (listing.currency != "USD") return null
   val units = if (preferQuantity && !listing.quantityEvidence.conflict)
     (listing.quantityEvidence.count ?: 1).coerceAtLeast(1) else 1
-  return (listing.price + shipping) / units
+  return (listing.price + shipping + (listing.importCost ?: return null)) / units
 }
 
 private fun researchCandidates(context: Context, groups: List<List<ScanCandidate>>, limit: Int,
@@ -2348,6 +2395,84 @@ private suspend fun fetchAmazonPriceBatch(
     }
   }
   return BatchPriceResult(prices, errors, unassignedError, throttled)
+}
+
+private val feeLock = Mutex()
+private var lastFeeRequest: Long? = null
+
+private suspend fun getFbaFeeBatch(items: List<Pair<String, Double>>,
+  stop: () -> Boolean = { false }, onWait: (String) -> Unit = {}): List<FbaFeeQuote> {
+  val unique = items.filter { it.second.isFinite() && it.second > 0.0 && it.second <= 1000000.0 }
+    .distinctBy { it.first.uppercase(Locale.US) to feeCents(it.second) }
+  if (unique.isEmpty()) return emptyList()
+  require(unique.size <= 20)
+  val expected = unique.map { it.first.uppercase(Locale.US) to feeCents(it.second) }.toSet()
+  val encoded = URLEncoder.encode(unique.joinToString(",") { "${it.first}:${"%.2f".format(Locale.US, it.second)}" }, "UTF-8")
+  val root = feeLock.withLock {
+    var retryDeadline = 0L
+    for (attempt in 0..1) {
+      waitForAmazonSlot(maxOf((lastFeeRequest ?: -2100L) + 2100L, retryDeadline), stop, onWait, "Amazon FBA fees")
+      if (stop()) throw ScanStoppedException()
+      lastFeeRequest = SystemClock.elapsedRealtime()
+      try { return@withLock workerGet("amazon-fees-batch?items=$encoded") }
+      catch (e: WorkerRequestException) {
+        if (!e.throttled || attempt == 1 || (e.retryAfterSeconds ?: 0L) > 120L) throw e
+        retryDeadline = SystemClock.elapsedRealtime() + maxOf(2100L, (e.retryAfterSeconds ?: 3L) * 1000L)
+      }
+    }
+    throw IllegalStateException("Amazon fee request did not complete.")
+  }
+  if (root.optInt("feeEstimationVersion", 0) < 1) throw IllegalStateException("Deploy the FBA fees Worker.")
+  val estimates = root.optJSONArray("estimates") ?: throw IllegalStateException("Amazon fee estimates missing.")
+  val result = mutableListOf<FbaFeeQuote>()
+  for (i in 0 until estimates.length()) {
+    val row = estimates.optJSONObject(i) ?: continue
+    val asin = row.optString("asin", "").uppercase(Locale.US)
+    val price = row.optDouble("salePrice", Double.NaN)
+    if (!price.isFinite() || (asin to feeCents(price)) !in expected ||
+        row.optString("status") != "Success" || row.optString("currency") != "USD" ||
+        row.optString("fulfillment") != "FBA") continue
+    val total = row.optDouble("totalFeesEstimate", Double.NaN)
+    if (!total.isFinite() || total < 0.0) continue
+    val details = row.optJSONArray("feeDetails") ?: JSONArray()
+    fun amount(type: String): Double? {
+      for (j in 0 until details.length()) {
+        val d = details.optJSONObject(j) ?: continue
+        if (d.optString("FeeType") != type) continue
+        val value = d.optJSONObject("FinalFee") ?: continue
+        if (value.optString("CurrencyCode") != "USD") continue
+        return value.optDouble("Amount", Double.NaN).takeIf { it.isFinite() && it >= 0.0 }
+      }
+      return null
+    }
+    result.add(FbaFeeQuote(asin, price, total, amount("ReferralFee"), amount("FBAFees"), row.optString("estimatedAt")))
+  }
+  return result.groupBy { it.asin to feeCents(it.price) }.values.mapNotNull { it.singleOrNull() }
+}
+
+// Primary offers first; optional competing offer prices are independently quoted.
+private suspend fun attachFbaFees(prices: Map<String, AmazonPriceResult>, stop: () -> Boolean,
+  recovery: ScanConnectionRecovery, label: String, onWait: (String) -> Unit,
+  onError: (String) -> Unit, historical: List<Pair<String, Double>> = emptyList()): Map<String, AmazonPriceResult> {
+  val primary = prices.mapNotNull { (asin, p) -> p.lowestOffer?.takeIf { it.currency == "USD" && it.totalPrice > 0.0 }?.let { asin to it.totalPrice } }
+  val secondary = prices.flatMap { (asin, p) -> listOfNotNull(p.lowestFba, p.lowestFbm)
+    .filter { it.currency == "USD" && it.totalPrice > 0.0 }.map { asin to it.totalPrice } }
+  val downside = (primary + historical).map { (asin, value) -> asin to (feeCents(value * 0.9) / 100.0) }
+  val requests = (primary + secondary + historical + downside)
+    .filter { it.second.isFinite() && it.second > 0.0 && it.second <= 1000000.0 }
+    .distinctBy { it.first to feeCents(it.second) }
+  val quotes = mutableListOf<FbaFeeQuote>()
+  for (group in requests.chunked(20)) {
+    if (stop()) throw ScanStoppedException()
+    onWait("$label — estimating Amazon FBA fees")
+    try {
+      quotes.addAll(recovery.request(label) { getFbaFeeBatch(group, stop, onWait) })
+    } catch (e: ScanStoppedException) { throw e }
+    catch (e: CancellationException) { throw e }
+    catch (e: Exception) { onError(e.message.orEmpty().take(180)) }
+  }
+  val byAsin = quotes.groupBy { it.asin }
+  return prices.mapValues { (asin, p) -> p.copy(fbaFeeQuotes = byAsin[asin].orEmpty()) }
 }
 
 private fun parseAmazonPriceResponse(first: JSONObject): AmazonPriceResult {
@@ -3594,15 +3719,16 @@ fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Un
         DetailLine(if (plan != null) "Estimated profit / complete packs" else "Estimated net profit", money(result.profit), true, profitColor)
         if (plan != null) DetailLine("Profit / Amazon pack", money(result.profitPerSale), color = profitColor)
         Text("Margin ${percent(result.margin)}  ·  ROI ${percent(result.roi)}", style = MaterialTheme.typography.bodySmall)
+        Text("Amazon FBA fees included", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         val warnings = listOfNotNull(
           if (result.fulfillmentCostMissing) "Fulfillment cost not included" else null,
-          if (result.autoReferralFees && !result.inferredReferral) "Fallback referral rate" else null,
+          if (result.activeFeeQuote == null) "FBA fee estimate missing" else null,
           if (result.cashSurplus <= 0.0 && plan != null) "Full-lot cash surplus is not positive" else null)
         if (warnings.isNotEmpty()) Text(warnings.joinToString(" · "), style = MaterialTheme.typography.labelSmall,
           color = Color(0xFFFBBF24))
       } else {
         Text("Profit unavailable", style = MaterialTheme.typography.titleMedium, color = Color(0xFFFBBF24))
-        Text("No current offer or usable historical price for this comparison.", style = MaterialTheme.typography.bodySmall,
+        Text("No fee-verified price scenario is available for this comparison.", style = MaterialTheme.typography.bodySmall,
           color = MaterialTheme.colorScheme.onSurfaceVariant)
       }
 
@@ -3612,7 +3738,7 @@ fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Un
           MaterialTheme.shapes.small).padding(9.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
           Text("eBay · total lot", style = MaterialTheme.typography.labelMedium)
           Text(money(result.buyingTotal), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-          Text("$ebayUnits units · shipping included", style = MaterialTheme.typography.labelSmall,
+          Text("$ebayUnits units · shipping & known import costs included", style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         Column(Modifier.weight(1f).background(MaterialTheme.colorScheme.surfaceContainerLowest,
@@ -3623,7 +3749,7 @@ fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Un
           Text(when (result.basis) {
             EstimateBasis.HISTORICAL -> "Historical median · ${result.historyPeriod.label}"
             EstimateBasis.CURRENT -> "${lowest?.fulfillment ?: "Unknown"} · shipping included"
-            EstimateBasis.UNPRICED -> "No current price returned"
+            EstimateBasis.UNPRICED -> "Price or FBA fee unavailable"
           }, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
           Text("$amazonUnits units / pack", style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -3662,6 +3788,10 @@ fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Un
           HorizontalDivider()
           ComparisonRow("Item price", money(result.ebay.price), lowest?.let { money(it.listingPrice) }.orEmpty())
           ComparisonRow("Shipping", result.ebay.shipping?.let { money(it) } ?: "Unknown", lowest?.let { money(it.shipping) }.orEmpty())
+          ComparisonRow("Import fees", result.ebay.importCost?.let { money(it) } ?: "Unknown", "—")
+          ComparisonRow("Item location", result.ebay.originCountry.ifBlank { "Unknown" }, "—")
+          ComparisonRow("Delivery estimate", result.ebay.deliveryWindow.ifBlank { "Unavailable" }, "—")
+          ComparisonRow("Seller feedback", result.ebay.sellerFeedback.ifBlank { "Unavailable" }, "—")
           ComparisonRow("Live total", money(result.buyingTotal), lowest?.let { money(it.totalPrice) } ?: "Unavailable")
           if (result.basis == EstimateBasis.HISTORICAL)
             ComparisonRow("Historical / pack", "—", money(result.sellingPrice / result.sales))
@@ -3702,20 +3832,21 @@ fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Un
             val fbmScenario = fbm?.let { result.atPrice(it.totalPrice, EstimateBasis.CURRENT, "FBM") }
             ComparisonRow("", "FBA", "FBM", heading = true)
             ComparisonRow("Price / pack", fba?.let { money(it.totalPrice) }.orEmpty(), fbm?.let { money(it.totalPrice) }.orEmpty())
-            ComparisonRow("Profit / pack", fbaScenario?.let { money(it.profitPerSale) }.orEmpty(), fbmScenario?.let { money(it.profitPerSale) }.orEmpty())
+            ComparisonRow("Your FBA profit / pack", fbaScenario?.takeIf { it.hasEstimate }?.let { money(it.profitPerSale) } ?: "Unavailable",
+              fbmScenario?.takeIf { it.hasEstimate }?.let { money(it.profitPerSale) } ?: "Unavailable")
             if (fbaScenario?.fulfillmentCostMissing == true || fbmScenario?.fulfillmentCostMissing == true)
-              Text("Entered fulfillment costs may be incomplete.", style = MaterialTheme.typography.labelSmall, color = Color(0xFFFBBF24))
+              Text("A matching FBA fee estimate is not available for every competing price.", style = MaterialTheme.typography.labelSmall, color = Color(0xFFFBBF24))
           }
           result.pricing.featuredPrice?.let { DetailLine("Featured offer reference", money(it)) }
           if (result.basis == EstimateBasis.HISTORICAL && lowest != null)
-            DetailLine("Current profit / pack", money(result.atPrice(lowest.totalPrice, EstimateBasis.CURRENT, lowest.fulfillment).profitPerSale))
+            DetailLine("Current profit / pack", result.atPrice(lowest.totalPrice, EstimateBasis.CURRENT, lowest.fulfillment).takeIf { it.hasEstimate }?.let { money(it.profitPerSale) } ?: "Unavailable")
         }
       }
 
       HorizontalDivider()
       CompactHeader("Profit breakdown", breakdownExpanded, { breakdownExpanded = !breakdownExpanded })
       if (breakdownExpanded && !result.hasEstimate) {
-        Text("An estimated selling price is required before profit or fees can be calculated.", style = MaterialTheme.typography.bodySmall)
+        Text("A selling price and matching ASIN-specific FBA fee estimate are required to calculate profit.", style = MaterialTheme.typography.bodySmall)
       }
       if (breakdownExpanded && result.hasEstimate) {
         Text(if (result.basis == EstimateBasis.HISTORICAL)
@@ -3723,10 +3854,14 @@ fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Un
           style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         DetailLine("Revenue · ${result.sales} pack(s)", money(result.sellingPrice))
         DetailLine(if (plan != null) "Cost allocated to complete packs" else "eBay cost incl. shipping", "−${money(result.allocatedBuyingTotal)}")
-        DetailLine("Referral fees · ${percent(result.feePercent)} effective", "−${money(result.estimatedFee)}")
+        DetailLine("Amazon FBA total · ${percent(result.feePercent)} effective", "−${money(result.estimatedFee)}")
+        result.activeFeeQuote?.let { quote ->
+          quote.referral?.let { DetailLine("  Referral fee", money(it * result.sales)) }
+          quote.fulfillment?.let { DetailLine("  FBA fulfillment fee", money(it * result.sales)) }
+        }
         Text(result.referralDescription, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         DetailLine("Other estimated costs", "−${money(result.baseExtraPerSale * result.sales)}")
-        DetailLine("Fulfillment estimate · ${result.fulfillmentAssumption}", "−${money((result.otherCosts - result.baseExtraPerSale * result.sales).coerceAtLeast(0.0))}")
+        DetailLine("Inbound shipping / prep (additional)", "−${money((result.otherCosts - result.baseExtraPerSale * result.sales).coerceAtLeast(0.0))}")
         HorizontalDivider()
         DetailLine("Estimated net profit", money(result.profit), true, profitColor)
         if (plan != null) {
@@ -3744,9 +3879,9 @@ fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Un
           if (maxItem >= 0.0) money(maxItem) else "Target unattainable")
         val lower = result.atPrice((result.sellingPrice / result.sales) * 0.9, result.basis,
           if (result.basis == EstimateBasis.CURRENT) lowest?.fulfillment.orEmpty() else "Unknown")
-        DetailLine("Profit / pack if price drops 10%", money(lower.profitPerSale))
+        DetailLine("Profit / pack if price drops 10%", if (lower.hasEstimate) money(lower.profitPerSale) else "New fee quote required")
         DetailLine("Review score", "${result.reviewScore}/100")
-        Text("Fees and fulfillment are estimates. The score is not a sale probability.",
+        Text("Amazon fees are estimates, not final charges. Verify import costs, prep, inbound shipping and other expenses. The score is not a sale probability.",
           style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
       }
       HorizontalDivider()
@@ -3804,7 +3939,7 @@ private fun readResultCriteria(context: Context): ResultCriteria {
 }
 private fun selectResults(scannerResults: List<ScannerDeal>, criteria: ResultCriteria): List<ScannerDeal> = with(criteria) {
   fun passesProfit(result: ScannerDeal): Boolean {
-    if (!result.hasEstimate || result.profitPerSale <= 0.0) return false
+    if (!result.hasEstimate || result.profitPerSale <= 0.0 || result.cashSurplus <= 0.0) return false
     val profitPass = result.profitPerSale >= (finiteNumber(minimumScannerProfit) ?: 0.0)
     val marginPass = result.margin >= (finiteNumber(minimumScannerMargin) ?: 0.0)
     return when {
@@ -3834,7 +3969,7 @@ private fun selectResults(scannerResults: List<ScannerDeal>, criteria: ResultCri
       live != null && showCurrentOpportunity && passesProfit(live) -> live
       raw.pricing.noCurrentOffer && showNoOffer && hypothetical != null && passesProfit(hypothetical) -> hypothetical
       // No-offer research candidates are unpriced, not profitable, and cannot pass numeric profit/margin filters.
-      raw.pricing.noCurrentOffer && showNoOffer && !useMinimumProfit && !useMinimumMargin -> raw.copy(basis = EstimateBasis.UNPRICED, historyPeriod = historyPeriod)
+      (raw.pricing.noCurrentOffer || live?.hasEstimate == false) && showNoOffer && !useMinimumProfit && !useMinimumMargin -> raw.copy(basis = EstimateBasis.UNPRICED, historyPeriod = historyPeriod)
       live != null && showHistoricalOpportunity && hypothetical != null && passesProfit(hypothetical) &&
         hypothetical.profitPerSale > live.profitPerSale -> hypothetical
       else -> null
@@ -3899,7 +4034,7 @@ private fun archiveEntry(row: ScannerDeal, timestamp: Long): ScanHistoryEntry? {
     row.amazon.asin, row.amazon.imageUrl, row.ebay.title, row.ebay.url, row.amazon.url, row.buyingTotal,
     if (priced) row.sellingPrice / row.sales else null, row.profitPerSale.takeIf { priced },
     row.margin.takeIf { priced }, row.roi.takeIf { priced }, row.matchConfidence.label,
-    if (!priced) "No current offer" else if (row.basis == EstimateBasis.HISTORICAL) "Historical estimate" else "Price at scan",
+    if (!priced) "Price or fee unavailable" else if (row.basis == EstimateBasis.HISTORICAL) "Historical estimate" else "Price at scan",
     row.amazon.rank, row.category, row.quantityPlan?.let { "${it.ebayUnits} units → ${it.sellablePacks} × ${it.amazonUnits}-pack · ${it.leftovers} leftover" }.orEmpty(),
     row.cashSurplus.takeIf { priced }, row.matchReason, row.toSavedDeal())
 }
@@ -4011,13 +4146,8 @@ private fun reverseEconomics(product: AmazonProduct, pricing: AmazonPriceResult,
   config: ScanConfig): ReverseEconomics? {
   val offer = pricing.lowestOffer ?: return null
   if (offer.currency != "USD" || offer.totalPrice <= 0.0) return null
-  val names = (product.subcategoryRanks + product.mainCategoryRanks).map { it.category }
-  val fee = referralEstimate(names, offer.totalPrice, config.feeRate, config.autoReferralFees).dollars
-  val extra = config.extraCosts + when (offer.fulfillment) {
-    "FBA" -> config.fbaExtra
-    "FBM" -> config.fbmExtra
-    else -> maxOf(config.fbaExtra, config.fbmExtra)
-  }
+  val fee = pricing.fbaFeeAt(offer.totalPrice)?.total ?: return null
+  val extra = config.extraCosts + config.fbaExtra
   val economics = ReverseEconomics(offer.totalPrice - fee - extra,
     reverseRequiredProfit(config.targetCriteria, offer.totalPrice))
   return economics.takeIf { it.ceilingPerPack >= 0.01 }
@@ -4131,7 +4261,7 @@ private fun reverseSummaryEconomics(listing: EbayListing, target: ReverseTarget,
     return ReverseSummaryEconomics(0, 0.0, 0.0, -listing.price, -listing.price, true)
   val sales = plan?.sellablePacks ?: 1
   val allocation = plan?.let { (it.sellablePacks * it.amazonUnits).toDouble() / it.ebayUnits } ?: 1.0
-  val landed = listing.price + (listing.shipping ?: 0.0)
+  val landed = listing.price + (listing.shipping ?: 0.0) + (listing.importCost ?: 0.0)
   val economics = target.economics
   return ReverseSummaryEconomics(sales, allocation, economics.fullLotCeiling(sales, allocation),
     economics.beforePurchasePerPack - landed * allocation / sales,
@@ -4236,7 +4366,7 @@ private data class ScanConfig(
   val fbaExtra: Double, val fbmExtra: Double,
   val autoReferralFees: Boolean = true, val adaptiveDiscovery: Boolean = true,
   val dealTarget: Int = 0, val targetCriteria: ResultCriteria? = null, val amazonFirst: Boolean = false,
-  val deliveryZip: String = DEFAULT_DELIVERY_ZIP
+  val deliveryZip: String = DEFAULT_DELIVERY_ZIP, val usOriginOnly: Boolean = false
 )
 
 // One scan per process. UI can be recreated without restarting the scan.
@@ -4383,6 +4513,9 @@ private object ScanRuntime {
     var rateRetries = 0
     var ratePauses = 0
     var unknownShipping = 0
+    var unknownImports = 0
+    var originSkipped = 0
+    var unavailableFees = 0
     var pickupOnly = 0
     var recoveredShipping = 0
     var identityRejected = 0
@@ -4473,6 +4606,7 @@ private object ScanRuntime {
         throw IllegalStateException("Deploy the reverse-search Worker before using Amazon-first.")
       if (capabilities.optInt("shippingContextVersion", 0) < 1)
         throw IllegalStateException("Deploy the shipping-context Worker before scanning.")
+      if (capabilities.optInt("feeEstimationVersion", 0) < 1) throw IllegalStateException("Deploy the FBA fees Worker before scanning.")
       if (config.automatic) advanceReverseDiscovery(context, config.queries, config.adaptiveDiscovery)
       val groups = mutableListOf<List<ReverseCatalogCandidate>>()
       // Distinct product families are sampled first; do not assume a product's
@@ -4530,16 +4664,22 @@ private object ScanRuntime {
           val result = recovery.request(label) {
             fetchAmazonPriceBatch(rows.map { it.product.asin }, { stopRequested }) { searchMessage = "$label — $it" }
           }
+          val quoted = attachFbaFees(result.prices, { stopRequested }, recovery, label,
+            { searchMessage = it }, { lastError = it })
           for (row in rows) {
             val asin = row.product.asin
-            val price = result.prices[asin.uppercase(Locale.US)]
+            val price = quoted[asin.uppercase(Locale.US)]
             if (price == null) {
               pricingErrors++
               lastError = result.errors[asin.uppercase(Locale.US)] ?: result.unassignedError.ifBlank { "No pricing response for $asin" }
               continue
             }
-            if (price.lowestOffer == null) { withoutOffer++; processedAsins.add(asin); continue }
+            val lowestOffer = price.lowestOffer
+            if (lowestOffer == null) { withoutOffer++; processedAsins.add(asin); continue }
             pricedAsins++
+            if (price.fbaFeeAt(lowestOffer.totalPrice) == null) {
+              unavailableFees++; continue
+            }
             val economics = reverseEconomics(row.product, price, config)
             if (economics == null) { noBuyingRoom++; processedAsins.add(asin); continue }
             targets.add(ReverseTarget(row, price, economics))
@@ -4699,6 +4839,8 @@ private object ScanRuntime {
             learned.add(ScanCandidate(listing, source.category, "reverse|${discoveryKey(source)}"))
             continue
           }
+          if (config.usOriginOnly && listing.originCountry != "US") { originSkipped++; continue }
+          if (listing.importCost == null) { unknownImports++; continue }
           if (summary.shipping == null) recoveredShipping++
           // Include all eligible catalog candidates in identity validation, even
           // unpriced alternatives. Only priced targets may become opportunities.
@@ -4721,7 +4863,7 @@ private object ScanRuntime {
                 emptyList()
               }
             }.also { historyCache[match.product.asin] = it }
-            val deal = ScannerDeal(listing, match.product, price, listing.price + shipping,
+            val deal = ScannerDeal(listing, match.product, price, listing.price + shipping + (listing.importCost ?: 0.0),
               0.0, 0.0, 0.0, 0.0, config.feeRate, 0.0, 0.0, source.category,
               "Amazon-first · ${match.reason}", match.confidence, match.quantityPlan, prior,
               EstimateBasis.UNPRICED, HistoryPeriod.D90, config.extraCosts,
@@ -4764,7 +4906,7 @@ private object ScanRuntime {
       "$ebayQueries eBay searches ($exactSearches exact barcode, $lotSearches bulk/quantity), ${summaryKeys.size} unique eBay summaries, " +
       "$checked of $candidateCount queued listings checked (cap $limit), $skippedSummary unsuitable summaries skipped, ${economicSkippedKeys.count { it !in checkedKeys }} impossible-price summaries skipped, ${maxOf(0, queuedSummaryCount - candidateCount)} lower-potential summaries not selected, $reusedSearches searches reused. " +
       "$identityRejected identity/condition or unpriced-match rejections. Shipping to ZIP ${config.deliveryZip}: " +
-      "$recoveredShipping quotes recovered in details, $pickupOnly pickup-only, $unknownShipping unresolved. " +
+      "$recoveredShipping quotes recovered in details, $pickupOnly pickup-only, $unknownShipping unresolved. $unknownImports unknown import costs, $originSkipped non-US or unknown origins excluded; $unavailableFees ASINs without FBA fees. " +
       "Current-price funnel: ${matchedKeys.size} matched unique listings; ${uniquePositive.size} positive after full-lot cost; " +
       "${qualified.size} meet scan-start net/margin criteria (${confident.size} medium/high); ${scannerResults.count { it.quantityPlan != null }} profitable quantity-adjusted rows. " +
       "${visible.map { listingKey(it.ebay) }.distinct().size} unique listings visible at scan-start display filters. " +
@@ -4799,6 +4941,9 @@ private object ScanRuntime {
     searchMessage = "Searching eBay..."
     var checked = 0
     var noShipping = 0
+    var unknownImports = 0
+    var originSkipped = 0
+    var unavailableFees = 0
     var noDelivery = 0
     var shippingRecovered = 0
     var notNew = 0
@@ -4839,6 +4984,7 @@ private object ScanRuntime {
       val capabilities = recovery.request("Checking shipping-context Worker") { workerGet("capabilities") }
       if (capabilities.optInt("shippingContextVersion", 0) < 1)
         throw IllegalStateException("Deploy the shipping-context Worker before scanning.")
+      if (capabilities.optInt("feeEstimationVersion", 0) < 1) throw IllegalStateException("Deploy the FBA fees Worker before scanning.")
       withContext(Dispatchers.IO) {
         try { priceStore.prune(config.retainHistoryDays) }
         catch (e: Exception) { historyWarning = "Local market history unavailable: ${e.javaClass.simpleName}" }
@@ -5069,6 +5215,8 @@ private object ScanRuntime {
             if (listing.deliveryUnavailable) noDelivery++ else noShipping++
             continue
           }
+          if (config.usOriginOnly && listing.originCountry != "US") { originSkipped++; continue }
+          if (listing.importCost == null) { unknownImports++; continue }
           if (missingSummaryShipping) shippingRecovered++
           try {
             val matches = findScannerMatches(
@@ -5130,7 +5278,7 @@ private object ScanRuntime {
             val listing = row.candidate.listing
             val shippingCost = listing.shipping ?: return@mapNotNull null
             val plan = row.match.quantityPlan
-            val deal = ScannerDeal(listing, row.match.product, pricing, listing.price + shippingCost,
+            val deal = ScannerDeal(listing, row.match.product, pricing, listing.price + shippingCost + (listing.importCost ?: 0.0),
               0.0, 0.0, 0.0, 0.0, feeRate, 0.0, 0.0, row.candidate.category, row.match.reason,
               row.match.confidence, plan, prior, EstimateBasis.UNPRICED, HistoryPeriod.D90,
               extraCosts, config.fbaExtra, config.fbmExtra, config.autoReferralFees, feeRate)
@@ -5163,9 +5311,24 @@ private object ScanRuntime {
                 onWait = { searchMessage = "$batchLabel — $it" })
             }
             if (stopRequested) break
+            val historicalRequests = if (config.targetCriteria?.showHistoricalOpportunity == true || config.targetCriteria?.showNoOffer == true) {
+              val period = config.targetCriteria?.historyPeriod ?: HistoryPeriod.D90
+              withContext(Dispatchers.IO) {
+                batch.prices.keys.mapNotNull { asin ->
+                  if (stopRequested) return@mapNotNull null
+                  val prior = try { priceStore.prior(asin, config.retainHistoryDays) }
+                    catch (e: CancellationException) { throw e }
+                    catch (_: Exception) { emptyList() }
+                  historyStats(prior, period)?.takeIf { it.sufficientlySampled }?.let { asin to (feeCents(it.median) / 100.0) }
+                }
+              }
+            } else emptyList()
+            val quoted = attachFbaFees(batch.prices, { stopRequested }, recovery, batchLabel,
+              { searchMessage = it }, { lastError = it }, historicalRequests)
             for (asin in asins) {
-              val pricing = batch.prices[asin]
+              val pricing = quoted[asin]
               if (pricing != null) {
+                pricing.lowestOffer?.let { if (pricing.fbaFeeAt(it.totalPrice) == null) unavailableFees++ }
                 priceCache[asin] = pricing
                 applyPrice(asin, pricing)
               } else {
@@ -5256,7 +5419,7 @@ private object ScanRuntime {
         "${scannerResults.count { it.matchConfidence == MatchConfidence.LOW }} low), " +
         "${scannerResults.count { it.quantityPlan != null }} quantity-adjusted candidates, " +
         "$noMatch unmatched, " +
-        "$notNew non-New or unknown condition. Shipping to ZIP ${config.deliveryZip}: $shippingRecovered quotes recovered in details, $noDelivery pickup-only, $noShipping unresolved. " +
+        "$notNew non-New or unknown condition. Shipping to ZIP ${config.deliveryZip}: $shippingRecovered quotes recovered in details, $noDelivery pickup-only, $noShipping unresolved. $unknownImports unknown import costs, $originSkipped non-US or unknown origins excluded; $unavailableFees ASINs without FBA fees. " +
         "$wrongCurrency non-USD, $ambiguousListings ambiguous variants or mixed/uncertain lots, " +
         "$alternativeListings alternative/generic listings skipped, " +
         "$restrictedListings restricted listings skipped. " +
@@ -5745,7 +5908,8 @@ class MainActivity : ComponentActivity() {
         var adaptiveDiscovery by remember { mutableStateOf(prefs.getBoolean("adaptiveDiscovery", true)) }
         var scannerOtherCosts by remember { mutableStateOf(setting("scannerOtherCosts", "0")) }
         var deliveryZip by remember { mutableStateOf(setting("deliveryZip", DEFAULT_DELIVERY_ZIP)) }
-        var scannerFbaExtra by remember { mutableStateOf(setting("scannerFbaExtra", "0")) }
+        var scannerFbaExtra by remember { mutableStateOf(setting("scannerInboundPrep", "0")) }
+        var usOriginOnly by remember { mutableStateOf(prefs.getBoolean("usOriginOnly", false)) }
         var scannerFbmExtra by remember { mutableStateOf(setting("scannerFbmExtra", "0")) }
         var showCurrentOpportunity by remember { mutableStateOf(prefs.getBoolean("showCurrentOpportunity", true)) }
         var showHistoricalOpportunity by remember { mutableStateOf(prefs.getBoolean("showHistoricalOpportunity", true)) }
@@ -5899,6 +6063,9 @@ class MainActivity : ComponentActivity() {
         var amazonPrice by remember { mutableStateOf("") }
         var shipping by remember { mutableStateOf("0") }
         var feePercent by remember { mutableStateOf("15") }
+        var calculatorFbaQuote by remember { mutableStateOf<FbaFeeQuote?>(null) }
+        var calculatorFeeLoading by remember { mutableStateOf(false) }
+        var calculatorFeeMessage by remember { mutableStateOf("") }
         var otherCosts by remember { mutableStateOf("0") }
         var ebayUrl by remember { mutableStateOf("") }
         var amazonUrl by remember { mutableStateOf("") }
@@ -5922,7 +6089,7 @@ class MainActivity : ComponentActivity() {
           ebayPriceRange.endInclusive, useMinimumProfit, minimumScannerProfit,
           useMinimumMargin, minimumScannerMargin, requireBothFilters, includeQuantityMatches,
           scannerSort, scannerSortDescending, filterMinimumProfit, filterMinimumROI,
-          filterCategory, sortDescending, targetProfit, scannerFbaExtra, scannerFbmExtra, deliveryZip,
+          filterCategory, sortDescending, targetProfit, scannerFbaExtra, scannerFbmExtra, deliveryZip, usOriginOnly,
           showCurrentOpportunity, showHistoricalOpportunity, showNoOffer, historyPeriod,
           recordHistory, retainLifetime, useRankFilter, maxRank
         )
@@ -5961,7 +6128,8 @@ class MainActivity : ComponentActivity() {
               .putBoolean("savedSortDescending", sortDescending)
               .putString("targetProfit", targetProfit)
               .putString("deliveryZip", deliveryZip)
-              .putString("scannerFbaExtra", scannerFbaExtra)
+              .putString("scannerInboundPrep", scannerFbaExtra)
+              .putBoolean("usOriginOnly", usOriginOnly)
               .putString("scannerFbmExtra", scannerFbmExtra)
               .putBoolean("showCurrentOpportunity", showCurrentOpportunity)
               .putBoolean("showHistoricalOpportunity", showHistoricalOpportunity)
@@ -6033,11 +6201,19 @@ class MainActivity : ComponentActivity() {
         val currentEbay = nonnegative(ebayPrice)
         val currentAmazon = nonnegative(amazonPrice)
         val currentShipping = nonnegative(shipping)
-        val currentFee = validFee(feePercent)
-        val currentOther = nonnegative(otherCosts)
+        val enteredFee = validFee(feePercent)
+        val activeCalculatorFba = calculatorFbaQuote?.takeIf { q ->
+          currentAmazon != null && q.asin == selectedAmazonAsin && feeCents(q.price) == feeCents(currentAmazon)
+        }
+        val staleCalculatorFba = calculatorFbaQuote != null && activeCalculatorFba == null
+        val currentFee = activeCalculatorFba?.let { (it.total / (currentAmazon ?: it.price) * 100.0).coerceIn(0.0, 100.0) }
+          ?: enteredFee
+        val currentOther = nonnegative(otherCosts)?.let { amount ->
+          amount + (activeCalculatorFba?.let { (it.total - (currentAmazon ?: it.price) * (currentFee ?: 0.0) / 100.0).coerceAtLeast(0.0) } ?: 0.0)
+        }
         val currentTarget = finiteNumber(targetProfit)
         val calculatorValid = currentEbay != null && currentAmazon != null &&
-          currentShipping != null && currentFee != null && currentOther != null
+          currentShipping != null && currentFee != null && currentOther != null && !staleCalculatorFba
 
         val calculatorDeal = Deal(
           dealName, currentEbay ?: 0.0, currentAmazon ?: 0.0,
@@ -6234,18 +6410,13 @@ class MainActivity : ComponentActivity() {
                         }
                         Row(verticalAlignment = Alignment.CenterVertically) {
                           Text("Estimated Costs", style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
-                          HelpTip("Estimated Costs", "Automatic referral estimates use the public US category schedule, inferred from catalog category names. The fee category may differ. Tier thresholds, per-sale minimums and media closing fees are modeled where recognized. Unknown categories use the fallback rate. Fulfillment and other costs are manual estimates per Amazon pack.")
+                          HelpTip("Estimated Costs", "Amazon returns price-specific referral and FBA fulfillment estimates for each ASIN. Your FBA costs apply even when the competing offer is FBM. Enter additional inbound shipping, preparation and other costs per Amazon pack. International or unknown-origin listings without quoted import costs are excluded.")
                         }
-                        CompactCheck("Automatic referral fees", autoReferralFees, { autoReferralFees = it }, !scanning)
+                        CompactCheck("US item location only", usOriginOnly, { usOriginOnly = it }, !scanning)
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                          CompactMoney(if (autoReferralFees) "Fallback fee (%)" else "Manual fee (%)", scannerFee, !scanning, Modifier.weight(1f)) { scannerFee = it }
+                          CompactMoney("Inbound / prep (\$)", scannerFbaExtra, !scanning, Modifier.weight(1f)) { scannerFbaExtra = it }
                           CompactMoney("Other costs (\$)", scannerOtherCosts, !scanning, Modifier.weight(1f)) { scannerOtherCosts = it }
                         }
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                          CompactMoney("Extra FBA / sale", scannerFbaExtra, !scanning, Modifier.weight(1f)) { scannerFbaExtra = it }
-                          CompactMoney("Extra FBM / sale", scannerFbmExtra, !scanning, Modifier.weight(1f)) { scannerFbmExtra = it }
-                        }
-                        Text("Enter fulfillment and other costs in USD per Amazon pack. Zero means that cost is not included.", style = MaterialTheme.typography.labelSmall)
                         HorizontalDivider()
                         Row(verticalAlignment = Alignment.CenterVertically) {
                           CompactCheck("Quantity Matching", includeQuantityMatches, {
@@ -6321,10 +6492,10 @@ class MainActivity : ComponentActivity() {
                           else if (mode) automaticDiscovery(context, selectedCategories, limit, quantityMode,
                             completeCycle = continuousTarget, profitMode = adaptiveDiscovery)
                           else listOf(DiscoveryQuery(productSearch.trim(), "Other"))
-                        val feeRate = validFee(scannerFee)
+                        val feeRate = AMAZON_FEE_PERCENT
                         val extraCosts = nonnegative(scannerOtherCosts)
                         val fbaExtra = nonnegative(scannerFbaExtra)
-                        val fbmExtra = nonnegative(scannerFbmExtra)
+                        val fbmExtra = 0.0
                         if (queries.isEmpty() || queries.any { it.keyword.isBlank() }) {
                           ScanRuntime.searchMessage = "Select at least one category or enter a keyword."
                         } else if (queries.any { excludedResearchTitle(it.keyword) }) {
@@ -6335,12 +6506,12 @@ class MainActivity : ComponentActivity() {
                           ScanRuntime.searchMessage = "Select at least one opportunity type for target mode."
                         } else if (!deliveryZip.matches(Regex("[0-9]{5}"))) {
                           ScanRuntime.searchMessage = "Enter your five-digit delivery ZIP in Scan Filters."
-                        } else if (feeRate == null || extraCosts == null || fbaExtra == null || fbmExtra == null) {
-                          ScanRuntime.searchMessage = "Enter a fee from 0–100% and nonnegative other costs."
+                        } else if (extraCosts == null || fbaExtra == null) {
+                          ScanRuntime.searchMessage = "Enter nonnegative inbound, preparation and other costs."
                         } else {
                           if (ScanRuntime.start(context, ScanConfig(queries, limit, quantityMode, feeRate, extraCosts,
                               mode, recordHistory, if (retainLifetime) null else 365, fbaExtra, fbmExtra, autoReferralFees, adaptiveDiscovery,
-                              if (continuousTarget) targetDealCount else 0, currentCriteria, amazonFirst, deliveryZip))) {
+                              if (continuousTarget) targetDealCount else 0, currentCriteria, amazonFirst, deliveryZip, usOriginOnly))) {
                             if (Build.VERSION.SDK_INT >= 33 &&
                               context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED &&
                               !prefs.getBoolean("notificationPermissionAsked", false)) {
@@ -6448,12 +6619,14 @@ class MainActivity : ComponentActivity() {
                             val costShare = plan?.let { it.amazonUnits.toDouble() / it.ebayUnits } ?: 1.0
                             ebayPrice = (result.ebay.price * costShare).toString()
                             amazonPrice = (result.sellingPrice / result.sales).toString()
-                            shipping = ((result.ebay.shipping ?: 0.0) * costShare).toString()
+                            shipping = (((result.ebay.shipping ?: 0.0) + (result.ebay.importCost ?: 0.0)) * costShare).toString()
                             val transferableRate = result.feePercent.coerceIn(0.0, 100.0)
                             feePercent = transferableRate.toString()
                             val transferredReferral = (result.sellingPrice / result.sales) * transferableRate / 100.0
                             val fixedFeeRemainder = (result.estimatedFee / result.sales - transferredReferral).coerceAtLeast(0.0)
-                            otherCosts = (result.otherCosts / result.sales + fixedFeeRemainder).toString()
+                            calculatorFbaQuote = result.activeFeeQuote
+                            calculatorFeeMessage = "Amazon FBA fees at the scanned selling price."
+                            otherCosts = (result.otherCosts / result.sales + if (calculatorFbaQuote == null) fixedFeeRemainder else 0.0).toString()
                             ebayUrl = result.ebay.url
                             amazonUrl = result.amazon.url
                             selectedAmazonAsin = result.amazon.asin
@@ -6734,7 +6907,38 @@ class MainActivity : ComponentActivity() {
                   }
 
                   MoneyInput("Shipping cost (\$)", shipping) { shipping = it }
-                  MoneyInput("Estimated referral fee (%)", feePercent) { feePercent = it }
+                  MoneyInput("Amazon fee (%) · manual override", feePercent) {
+                    feePercent = it; calculatorFbaQuote = null; calculatorFeeMessage = "Manual fee estimate"
+                  }
+                  if (selectedAmazonAsin.isNotBlank()) {
+                    Button(enabled = !calculatorFeeLoading && currentAmazon != null && currentAmazon > 0.0 &&
+                      currentAmazon <= 1000000.0 && !scanning, onClick = {
+                      val asin = selectedAmazonAsin
+                      val price = currentAmazon ?: return@Button
+                      calculatorFeeLoading = true
+                      calculatorFeeMessage = "Requesting Amazon FBA fees…"
+                      scope.launch {
+                        try {
+                          val quote = getFbaFeeBatch(listOf(asin to price)).singleOrNull()
+                            ?: throw IllegalStateException("No usable FBA fee estimate")
+                          if (selectedAmazonAsin == asin && nonnegative(amazonPrice)?.let { feeCents(it) } == feeCents(price)) {
+                            calculatorFbaQuote = quote
+                            feePercent = (quote.total / quote.price * 100.0).coerceIn(0.0, 100.0).toString()
+                            calculatorFeeMessage = "Amazon FBA fees: ${money(quote.total)}"
+                          }
+                        } catch (e: CancellationException) { throw e }
+                        catch (e: Exception) { calculatorFeeMessage = "FBA lookup failed: ${e.message}" }
+                        finally { calculatorFeeLoading = false }
+                      }
+                    }, modifier = Modifier.fillMaxWidth()) { Text("Get Amazon FBA fees") }
+                  }
+                  if (staleCalculatorFba) Text("Selling price or ASIN changed. Refresh Amazon fees or enter a manual fee.", color = MaterialTheme.colorScheme.error)
+                  if (calculatorFeeMessage.isNotBlank()) Text(calculatorFeeMessage, style = MaterialTheme.typography.bodySmall)
+                  if (calculatorFbaQuote == null) Text("Manual fee percentage may omit FBA costs.", style = MaterialTheme.typography.labelSmall)
+                  activeCalculatorFba?.let { quote ->
+                    quote.referral?.let { DetailLine("Referral fee", money(it)) }
+                    quote.fulfillment?.let { DetailLine("FBA fulfillment fee", money(it)) }
+                  }
                   MoneyInput("Other costs (\$)", otherCosts) { otherCosts = it }
                   OutlinedTextField(ebayUrl, { ebayUrl = it },
                     label = { Text("eBay listing URL (optional)") }, modifier = Modifier.fillMaxWidth())
