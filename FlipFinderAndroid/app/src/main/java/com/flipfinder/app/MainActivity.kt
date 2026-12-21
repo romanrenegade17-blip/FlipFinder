@@ -1337,12 +1337,7 @@ private fun ebayShipping(item: JSONObject, currency: String, deliveryZip: String
 }
 
 private fun ebayPackQuantity(item: JSONObject, title: String): Int? =
-  listOfNotNull(
-    positiveInteger(firstAspect(item, "Number in Pack", "Pack Quantity",
-      "Package Quantity", "Number of Items", "Unit Quantity")),
-    item.optInt("lotSize", 0).takeIf { it > 0 },
-    packCount(title)
-  ).maxOrNull()
+  ebayQuantityEvidence(item, title).count
 
 private fun ebayQuantityEvidence(item: JSONObject, title: String): QuantityEvidence {
   val fields = listOf("Number in Pack", "Pack Quantity", "Package Quantity",
@@ -1351,10 +1346,8 @@ private fun ebayQuantityEvidence(item: JSONObject, title: String): QuantityEvide
     listOfNotNull(item.optInt("lotSize", 0).takeIf { it > 0 })
   val base = resolveQuantityEvidence(title, counts, firstAspect(item, "Size"))
   val shortDescription = item.optString("shortDescription", "")
-  val describedCounts = countPatterns.flatMap { pattern ->
-    pattern.findAll(shortDescription).mapNotNull { countToken(it.groupValues[1]) }.toList()
-  }
-  val described = if (ambiguousNestedCount(shortDescription)) QuantityEvidence(null, true)
+  val describedCounts = explicitCounts(shortDescription, includeLeading = false).toList()
+  val described = if (ambiguousQuantityText(shortDescription)) QuantityEvidence(null, true)
     else resolveQuantityEvidence("", describedCounts)
   return mergeQuantityEvidence(base, described)
 }
@@ -1514,8 +1507,11 @@ private suspend fun searchAmazonPath(
           "item_model_number"))
       .filter { modelValue(it).isNotBlank() }.distinctBy { modelValue(it) }
     val model = models.firstOrNull().orEmpty()
-    val quantity = (attributeValues(item, "item_package_quantity", "number_of_items")
-      .mapNotNull { positiveInteger(it) } + listOfNotNull(packCount(title))).maxOrNull()
+    val size = attributeValues(item, "size").firstOrNull().orEmpty()
+    val quantityEvidence = resolveQuantityEvidence(title,
+      attributeValues(item, "number_of_items", "item_package_quantity")
+        .mapNotNull { positiveInteger(it) }, size)
+    val quantity = quantityEvidence.count
     val pieces = attributeValues(item, "number_of_pieces", "piece_count")
       .mapNotNull { positiveInteger(it) }.firstOrNull()
       ?: pieceCountFromTitle(title)
@@ -1544,9 +1540,7 @@ private suspend fun searchAmazonPath(
       AmazonProduct(title, asin, brand, "https://www.amazon.com/dp/$asin",
         imageUrl, jsonIdentifiers(item), model, mainRanks, subRanks, models,
         quantity, pieces, attributeValues(item, "color").firstOrNull().orEmpty(),
-        attributeValues(item, "size").firstOrNull().orEmpty(), amazonParent(item),
-        resolveQuantityEvidence(title, attributeValues(item, "number_of_items", "item_package_quantity")
-          .mapNotNull { positiveInteger(it) }, attributeValues(item, "size").firstOrNull().orEmpty()))
+        size, amazonParent(item), quantityEvidence)
     )
   }
   return products.distinctBy { it.asin }
@@ -1607,16 +1601,16 @@ private fun packCount(title: String): Int? =
 // Only explicit count signals; never use stock available or arbitrary model numerals.
 private val countWords = mapOf("one" to 1, "two" to 2, "three" to 3, "four" to 4,
   "five" to 5, "six" to 6, "seven" to 7, "eight" to 8, "nine" to 9, "ten" to 10,
-  "twelve" to 12, "single" to 1, "twin" to 2, "double" to 2,
+  "eleven" to 11, "twelve" to 12, "single" to 1, "twin" to 2, "double" to 2,
   "duo" to 2, "triple" to 3, "quadruple" to 4)
-private const val QUANTITY_TOKEN = """[0-9]{1,3}|one|two|three|four|five|six|seven|eight|nine|ten|twelve"""
+private const val QUANTITY_TOKEN = """[0-9]{1,3}|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve"""
 private const val PACK_ALIAS = """single|twin|double|duo|triple|quadruple"""
 private val countPatterns = listOf(
   Regex("""\b($PACK_ALIAS)\s*[-‐‑– ]?\s*(?:packs?|pks?)\b""", RegexOption.IGNORE_CASE),
   Regex("""\b($QUANTITY_TOKEN)\s*[-‐‑– ]?\s*(?:packs?|counts?|ct|pks?)\b""", RegexOption.IGNORE_CASE),
-  Regex("""\b(?:pack|lot|set|bundle|case)\s+of\s+($QUANTITY_TOKEN)\b""", RegexOption.IGNORE_CASE),
+  Regex("""\b(?:pack|lot|set|bundle|case|box)\s+of\s+($QUANTITY_TOKEN)\b""", RegexOption.IGNORE_CASE),
   Regex("""\b($QUANTITY_TOKEN)\s*[x×]\s*(?=[a-z])""", RegexOption.IGNORE_CASE),
-  Regex("""\b($QUANTITY_TOKEN)\s+(?:units|tubs|tins|jars|bottles|containers|cans|rolls|bars)\b""", RegexOption.IGNORE_CASE)
+  Regex("""\b($QUANTITY_TOKEN|single)\s+(?:units?|tubs?|tins?|jars?|bottles?|containers?|cans?|rolls?|bars?|golf\s+balls?|ea(?:ch)?)\b""", RegexOption.IGNORE_CASE)
 )
 // Explicit nested packs can have two separate quantity levels. Do not mistake
 // "2 x twin pack" or "2 packs of 2" for just two individual items.
@@ -1673,20 +1667,51 @@ private fun leadingQuantity(title: String): MatchResult? {
   val m = leadingCount.find(title) ?: return null
   return m.takeIf { it.groupValues[2].lowercase(Locale.US) !in notQuantity }
 }
-private fun explicitCounts(title: String): Set<Int> {
-  val values = countPatterns.flatMap { pattern ->
-    pattern.findAll(title).mapNotNull { countToken(it.groupValues[1]) }.toList()
-  }.toMutableSet()
-  leadingQuantity(title)?.let { countToken(it.groupValues[1])?.let { count -> values.add(count) } }
+// "1 dozen" is one retail package containing 12 physical units, not one unit.
+// Parse the whole phrase before other count signals or leading numbers.
+private val dozenPattern = Regex(
+  """\b(?:(half(?:\s+a)?|1\s*/\s*2|a|$QUANTITY_TOKEN)[\s‐‑–-]+)?dozen(s)?\b""",
+  RegexOption.IGNORE_CASE)
+private val nestedDozenPattern = Regex(
+  """\b(?:$QUANTITY_TOKEN)\s*(?:[x×]\s*|(?:packs?|boxes|sets|cases)\s+of\s+)(?:(?:$QUANTITY_TOKEN|half(?:\s+a)?|a|1\s*/\s*2)[\s‐‑–-]+)?dozens?\b""",
+  RegexOption.IGNORE_CASE)
+private val ambiguousDozenPrefix = Regex(
+  """(?:\d[.,/]\d+|\b(?:several|many|few|some|multiple|couple(?:\s+of)?|\d{4,}))\s+dozens?\b""",
+  RegexOption.IGNORE_CASE)
+
+private fun physicalDozenCount(match: MatchResult): Int? {
+  val prefix = match.groupValues[1].lowercase(Locale.US).replace(Regex("""\s+"""), "")
+  return when {
+    prefix.startsWith("half") || prefix == "1/2" -> 6
+    prefix == "a" -> 12
+    prefix.isEmpty() -> if (match.groupValues[2].isEmpty()) 12 else null
+    else -> countToken(prefix)?.times(12)?.takeIf { it in 1..999 }
+  }
+}
+private val explicitHalfDozen = Regex("""\b1\s*/\s*2[\s‐‑–-]+dozen\b""", RegexOption.IGNORE_CASE)
+private fun ambiguousQuantityText(text: String): Boolean =
+  ambiguousNestedCount(text) || nestedDozenPattern.containsMatchIn(text) ||
+    ambiguousDozenPrefix.containsMatchIn(explicitHalfDozen.replace(text, " ")) ||
+    dozenPattern.findAll(text).any { physicalDozenCount(it) == null }
+
+private fun explicitCounts(title: String, includeLeading: Boolean = true): Set<Int> {
+  val values = dozenPattern.findAll(title).mapNotNull { physicalDozenCount(it) }.toMutableSet()
+  val withoutDozens = dozenPattern.replace(title, " ")
+  values.addAll(countPatterns.flatMap { pattern ->
+    pattern.findAll(withoutDozens).mapNotNull { countToken(it.groupValues[1]) }.toList()
+  })
+  // After removing complete dozen phrases, an independent leading quantity
+  // may still corroborate or contradict the physical count.
+  if (includeLeading) {
+    leadingQuantity(withoutDozens)?.let { countToken(it.groupValues[1])?.let { count -> values.add(count) } }
+  }
   return values
 }
 private fun resolveQuantityEvidence(title: String, structured: List<Int>,
   size: String = ""): QuantityEvidence {
-  if (ambiguousNestedCount(title) || ambiguousNestedCount(size))
+  if (ambiguousQuantityText(title) || ambiguousQuantityText(size))
     return QuantityEvidence(null, true)
-  val named = explicitCounts(title) + countPatterns.flatMap { pattern ->
-    pattern.findAll(size).mapNotNull { countToken(it.groupValues[1]) }.toList()
-  }
+  val named = explicitCounts(title) + explicitCounts(size, includeLeading = false)
   val fields = structured.filter { it in 1..999 }.toSet()
   val multi = (named + fields).filter { it > 1 }.toSet()
   // Structured 1 may refer to one outer package; conflicting multi-unit counts block conversion.
@@ -1701,15 +1726,29 @@ private fun mergeQuantityEvidence(a: QuantityEvidence, b: QuantityEvidence): Qua
     else QuantityEvidence(values.singleOrNull() ?: b.count ?: a.count)
 }
 private fun stripQuantity(title: String, removeLeading: Boolean = true): String {
-  var cleaned = title
-  for (pattern in countPatterns) cleaned = pattern.replace(cleaned, " ")
+  var cleaned = dozenPattern.replace(title, " ")
+  // Preserve product nouns (e.g. "golf balls" in "12 golf balls") as
+  // identity evidence even when removing their explicit numerical quantity.
+  for (pattern in countPatterns.dropLast(1)) cleaned = pattern.replace(cleaned, " ")
+  cleaned = countPatterns.last().replace(cleaned) { match ->
+    match.value.substring(match.groupValues[1].length).trim()
+      .takeUnless { it.lowercase(Locale.US) in setOf("ea", "each", "unit", "units") }.orEmpty()
+  }
   if (removeLeading) leadingQuantity(cleaned)?.let { cleaned = cleaned.removeRange(it.range) }
   return cleaned.replace(Regex("""\(\s*\)"""), " ")
     .replace(Regex("""\s+"""), " ").trim(' ', '-', ',', ':', '(', ')')
 }
 private fun AmazonProduct.quantityPlanTitleCount(): Int? =
-  countPatterns.first().findAll(title).mapNotNull { countToken(it.groupValues[1]) }
-    .distinct().toList().singleOrNull()
+  if (ambiguousQuantityText(title)) null else explicitCounts(title).singleOrNull()
+
+// A catalog "1" often means one retail box. Repacking lots needs a physical
+// count in the Amazon title or size, not just item_package_quantity=1.
+private fun AmazonProduct.explicitPhysicalPackCount(): Int? {
+  if (ambiguousQuantityText(title) || ambiguousQuantityText(size)) return null
+  val counts = explicitCounts(title) + explicitCounts(size, includeLeading = false)
+  return counts.filter { it > 1 }.toSet().singleOrNull()
+    ?: counts.singleOrNull()
+}
 
 private fun quantityWords(title: String): Set<String> =
   meaningfulTitle(stripQuantity(title)).filterNot {
@@ -1738,9 +1777,91 @@ private fun pieceCountFromTitle(title: String): Int? =
   Regex("\\b([0-9][0-9,]{0,6})\\s*[- ]?\\s*(?:pieces|pcs)\\b", RegexOption.IGNORE_CASE)
     .find(title)?.groupValues?.getOrNull(1)?.let { positiveInteger(it) }
 
+// Check the independent listing title, not just copied seller item specifics.
+// Accept brand spelling split across adjacent words (e.g. Taylor Made).
+private fun titleNamesBrand(title: String, brand: String): Boolean {
+  val expected = knownValue(brand)
+  if (expected.isBlank()) return false
+  val tokens = Regex("[a-z0-9]+").findAll(title.lowercase(Locale.US)).map { it.value }.toList()
+  return tokens.indices.any { start ->
+    (1..minOf(5, tokens.size - start)).any { length ->
+      tokens.subList(start, start + length).joinToString("") == expected
+    }
+  }
+}
+
+private fun titleCorroboratesIdentity(ebay: EbayListing, product: AmazonProduct): Boolean {
+  val a = quantityWords(ebay.title)
+  val b = quantityWords(product.title)
+  val shared = a.intersect(b).size
+  val coverage = shared.toDouble() / minOf(a.size, b.size).coerceAtLeast(1)
+  val similarity = 2.0 * shared / (a.size + b.size).coerceAtLeast(1)
+  val brandInBoth = titleNamesBrand(ebay.title, product.brand) &&
+    titleNamesBrand(product.title, product.brand)
+  val commonTitleModel = modelCodes(stripQuantity(ebay.title))
+    .intersect(modelCodes(stripQuantity(product.title))).isNotEmpty()
+  return (brandInBoth || commonTitleModel) &&
+    shared >= 2 && coverage >= 0.55 && similarity >= 0.45
+}
+
+private fun barcodeTitlePlausible(ebay: EbayListing, product: AmazonProduct): Boolean {
+  val a = quantityWords(ebay.title)
+  val b = quantityWords(product.title)
+  if (a.size < 3 || b.size < 3) return true
+  val shared = a.intersect(b).size
+  return shared >= 2 && shared.toDouble() / minOf(a.size, b.size) >= 0.30
+}
+
+// Explicit extras in either title must also be identified in the opposite
+// title. Missing evidence is not proof of a complete retail bundle.
+private val extraMarker = Regex(
+  """\s+\+\s*|\b(?:includes?|including|comes\s+with|complete\s+with|with\s+bonus)\b""",
+  RegexOption.IGNORE_CASE)
+private val accessoryMarker = Regex(
+  """\b(?:with|w\s*/)(?:\s+)(?:a\s+|an\s+|the\s+)?(?:bonus|accessories|accessory|charger|cable|adapter|remote|case|pouch|bag|stand|mount|pad|light|battery|batteries|tool|brush)\b""",
+  RegexOption.IGNORE_CASE)
+private val customVariant = Regex(
+  """\b(?:with\s+(?:a\s+)?logos?|logoed|logo\s+(?:balls?|print(?:ed)?|design)|personalized|personalised|custom[-\s]+(?:printed|print|logo|design)|customized|customised|monogrammed|imprinted)\b""",
+  RegexOption.IGNORE_CASE)
+private val negativeComponent = Regex(
+  """\b(?:without|no)\s+(?:a\s+|an\s+|the\s+)?(?:logo|charger|cable|adapter|remote|case|pouch|bag|stand|mount|pad|light|battery|batteries|accessor(?:y|ies))\b""",
+  RegexOption.IGNORE_CASE)
+private val editionYear = Regex("""\b(?:19|20)[0-9]{2}\b""")
+
+private fun componentWords(text: String): Set<String> =
+  meaningfulTitle(text).filterNot { it in setOf("includes", "include", "including",
+    "comes", "complete", "bonus", "plus", "extra") }.map {
+    when {
+      it == "batteries" -> "battery"
+      it.length > 3 && it.endsWith("s") && !it.endsWith("ss") -> it.dropLast(1)
+      else -> it
+    }
+  }.toSet()
+
+private fun namedExtras(title: String): Set<String> {
+  val explicit = extraMarker.find(title)?.let { componentWords(title.substring(it.range.last + 1)) }.orEmpty()
+  val accessory = accessoryMarker.find(title)?.let { componentWords(title.substring(it.range.first)) }.orEmpty()
+  return explicit + accessory
+}
+
+private fun bundleOrCustomConflict(a: String, b: String): Boolean {
+  if (customVariant.containsMatchIn(a) != customVariant.containsMatchIn(b)) return true
+  val negA = negativeComponent.findAll(a).map { normalized(it.value) }.toSet()
+  val negB = negativeComponent.findAll(b).map { normalized(it.value) }.toSet()
+  if (negA != negB && (negA.isNotEmpty() || negB.isNotEmpty())) return true
+  val extrasA = namedExtras(a)
+  val extrasB = namedExtras(b)
+  if (!componentWords(b).containsAll(extrasA) || !componentWords(a).containsAll(extrasB)) return true
+  val yearsA = editionYear.findAll(a).map { it.value }.toSet()
+  val yearsB = editionYear.findAll(b).map { it.value }.toSet()
+  return yearsA.isNotEmpty() && yearsB.isNotEmpty() && yearsA.intersect(yearsB).isEmpty()
+}
+
 private fun variantConflict(ebay: EbayListing, product: AmazonProduct,
   allowQuantityDifference: Boolean = false): Boolean {
   if (ebay.choiceListing || product.isParent || choiceListing(product.title) ||
+      ebay.quantityEvidence.conflict || product.quantityEvidence.conflict ||
+      bundleOrCustomConflict(ebay.title, product.title) ||
       unresolvedLotComponents(ebay, product)) return true
   val countA = ebay.quantityEvidence.count ?: ebay.packQuantity ?: packCount(ebay.title)
   val countB = product.quantityEvidence.count ?: product.packQuantity ?: packCount(product.title)
@@ -1804,6 +1925,12 @@ private fun findConfidentMatch(ebay: EbayListing, products: List<AmazonProduct>)
     if (ebayModels.isNotEmpty() && models.isNotEmpty() && !explicitModel)
       return@mapNotNull null
     if (variantConflict(ebay, product)) return@mapNotNull null
+    // Structured brand/model alone can match a generic substitute. A barcode
+    // still needs a plausible product title; otherwise require independent
+    // title evidence for brand/model and meaningful product-word overlap.
+    if (sameGtin) {
+      if (!barcodeTitlePlausible(ebay, product)) return@mapNotNull null
+    } else if (!titleCorroboratesIdentity(ebay, product)) return@mapNotNull null
 
     val productWords = meaningfulTitle(product.title)
     val shared = ebayWords.intersect(productWords).size
@@ -1832,7 +1959,7 @@ private fun findConfidentMatch(ebay: EbayListing, products: List<AmazonProduct>)
       sameGtin -> Match(product, "Exact UPC/EAN/GTIN; no known conflicts",
         MatchConfidence.HIGH, score)
       exactBrand && explicitModel && shared >= 2 && coverage >= 0.30 ->
-        Match(product, "Exact brand and catalog model; barcode not verified",
+        Match(product, "Brand, model and independent title evidence; barcode not verified",
           MatchConfidence.MEDIUM, score)
       exactBrand && titleModel && shared >= 3 && coverage >= 0.55 ->
         Match(product, "Brand and model in title; verify model and variant",
@@ -1885,6 +2012,8 @@ private fun findQuantityMatches(ebay: EbayListing, products: List<AmazonProduct>
     val exactBrand = brandA.isNotBlank() && brandA == brandB
     val titleBrand = brandA.isBlank() && brandB.isNotBlank() && containsPhrase(ebay.title, p.brand)
     if (p.quantityEvidence.conflict || pack >= units || pack < 1 ||
+        p.explicitPhysicalPackCount() != pack ||
+        !titleCorroboratesIdentity(ebay, p) ||
         (!exactBrand && !titleBrand) || alternativeListing(p.title, p.brand) ||
         mixedLot.containsMatchIn(p.title) ||
         variantConflict(ebay, p, allowQuantityDifference = true)) return@mapNotNull null
@@ -2322,138 +2451,7 @@ private fun Deal.toSavedJson(): JSONObject = JSONObject()
 
 private fun savedDealFromJson(item: JSONObject): Deal = Deal(
   item.optString("name", ""), item.optDouble("ebayPrice", 0.0), item.optDouble("amazonPrice", 0.0),
-  item.optDouble("shipping", 0.0), item.optDouble("feePercent", 15.0), item.optDouble("otherCosts", 0.0),
-  item.optString("category", "Other"), item.optString("ebayUrl", ""), item.optString("amazonUrl", ""),
-  item.optString("notes", ""), item.optString("status", "Watching"), item.optString("sourceKey", ""),
-  item.optBoolean("estimateAvailable", true))
-
-fun loadDeals(context: Context): MutableList<Deal> {
-  val prefs = context.getSharedPreferences("FlipFinderDeals", Context.MODE_PRIVATE)
-  val array = JSONArray(prefs.getString("deals", "[]") ?: "[]")
-  val deals = mutableListOf<Deal>()
-  for (i in 0 until array.length()) {
-    val item = array.optJSONObject(i) ?: continue
-    deals.add(savedDealFromJson(item))
-  }
-  return deals
-}
-
-fun saveDeals(context: Context, deals: List<Deal>) {
-  val array = JSONArray()
-  deals.forEach { array.put(it.toSavedJson()) }
-  context.getSharedPreferences("FlipFinderDeals", Context.MODE_PRIVATE)
-    .edit().putString("deals", array.toString()).apply()
-}
-
-fun csvCell(value: String): String =
-  "\"" + value.replace("\"", "\"\"") + "\""
-
-@Composable
-fun CategoryPicker(
-  selected: String,
-  onSelected: (String) -> Unit,
-  options: List<String> = productCategories
-) {
-  var expanded by remember { mutableStateOf(false) }
-  Box {
-    OutlinedButton(onClick = { expanded = true }) { Text(selected) }
-    DropdownMenu(expanded, { expanded = false }) {
-      options.forEach { option ->
-        DropdownMenuItem(text = { Text(option) }, onClick = {
-          onSelected(option)
-          expanded = false
-        })
-      }
-    }
-  }
-}
-
-@Composable
-fun StatusPicker(selected: String, onSelected: (String) -> Unit) =
-  CategoryPicker(selected, onSelected, inventoryStatuses)
-
-@Composable
-fun MoneyInput(label: String, value: String, enabled: Boolean = true,
-       onValueChange: (String) -> Unit) {
-  OutlinedTextField(
-    value = value,
-    onValueChange = onValueChange,
-    label = { Text(label) },
-    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-    modifier = Modifier.fillMaxWidth(),
-    singleLine = true,
-    enabled = enabled
-  )
-}
-
-@Composable
-private fun ProductLink(label: String, url: String) {
-  val uriHandler = LocalUriHandler.current
-  var error by remember(url) { mutableStateOf(false) }
-  if (url.startsWith("https://", true) || url.startsWith("http://", true)) {
-    TextButton(onClick = {
-      try {
-        uriHandler.openUri(url)
-        error = false
-      } catch (_: Exception) {
-        error = true
-      }
-    }) { Text(label) }
-    if (error) Text("Could not open link: $url")
-  }
-}
-
-@Composable
-private fun AmazonRankLines(product: AmazonProduct) {
-  if (product.mainCategoryRanks.isEmpty()) {
-    Text("Main category rank unavailable", style = MaterialTheme.typography.bodySmall)
-  } else {
-    product.mainCategoryRanks.forEach { rank ->
-      Text("Main category: #${String.format(Locale.US, "%,d", rank.rank)} in ${rank.category}",
-        style = MaterialTheme.typography.bodyMedium)
-    }
-  }
-  // A classification may duplicate a broad rank. Show each distinct classification,
-  // but avoid printing an identical category and number a second time.
-  val subRanks = product.subcategoryRanks.filterNot { sub ->
-    product.mainCategoryRanks.any { main ->
-      main.rank == sub.rank && main.category.equals(sub.category, true)
-    }
-  }
-  subRanks.forEach { rank ->
-    Text("Subcategory: #${String.format(Locale.US, "%,d", rank.rank)} in ${rank.category}",
-      style = MaterialTheme.typography.bodySmall)
-  }
-  if (product.subcategoryRanks.isEmpty()) {
-    Text("Subcategory ranks unavailable", style = MaterialTheme.typography.bodySmall)
-  }
-}
-
-@Composable
-private fun HelpTip(title: String, message: String) {
-  var open by remember { mutableStateOf(false) }
-  IconButton(onClick = { open = true }, modifier = Modifier.size(36.dp)) {
-    Icon(Icons.Filled.HelpOutline, contentDescription = "Help: $title", modifier = Modifier.size(19.dp),
-      tint = MaterialTheme.colorScheme.onSurfaceVariant)
-  }
-  if (open) AlertDialog(onDismissRequest = { open = false }, title = { Text(title) },
-    text = { Text(message) }, confirmButton = { TextButton(onClick = { open = false }) { Text("Close") } })
-}
-
-@Composable
-private fun CompactHeader(title: String, expanded: Boolean, onToggle: () -> Unit,
-  subtitle: String = "", modifier: Modifier = Modifier) {
-  Row(modifier.fillMaxWidth().heightIn(min = 40.dp).clickable(role = Role.Button, onClick = onToggle),
-    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-    Text(title, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
-    if (subtitle.isNotBlank()) Text(subtitle, style = MaterialTheme.typography.labelSmall,
-      color = MaterialTheme.colorScheme.onSurfaceVariant)
-    Icon(if (expanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
-      contentDescription = if (expanded) "Collapse $title" else "Expand $title")
-  }
-}
-
-@Composable
+  item.optDouble("shipping", 0.0), item.optDouble("feePercent", 15.0), item.optDouble("otherCosts@Composable
 private fun CompactCheck(label: String, checked: Boolean, onChecked: (Boolean) -> Unit,
   enabled: Boolean = true, modifier: Modifier = Modifier) {
   Row(modifier.fillMaxWidth().heightIn(min = 40.dp)
@@ -3992,9 +3990,14 @@ private fun reverseSummaryEconomics(listing: EbayListing, target: ReverseTarget,
   val available = listing.quantityEvidence.count
   val amazonCount = target.product.quantityEvidence.count
   val quantityKnown = !listing.quantityEvidence.conflict && !target.product.quantityEvidence.conflict &&
-    available != null && amazonCount != null
+    available != null && amazonCount != null &&
+    target.product.explicitPhysicalPackCount() == amazonCount
   val plan = if (quantityMode && quantityKnown && available != null && amazonCount != null &&
       available > amazonCount && amazonCount > 0) QuantityPlan(available, amazonCount) else null
+  // Known mismatched quantities with no valid conversion cannot produce a
+  // sellable pack. Keep unknown quantities in the normal exploration path.
+  if (quantityKnown && available != amazonCount && plan == null)
+    return ReverseSummaryEconomics(0, 0.0, 0.0, -listing.price, -listing.price, true)
   val sales = plan?.sellablePacks ?: 1
   val allocation = plan?.let { (it.sellablePacks * it.amazonUnits).toDouble() / it.ebayUnits } ?: 1.0
   val landed = listing.price + (listing.shipping ?: 0.0)
@@ -4026,7 +4029,7 @@ private fun reverseClearlyImpossible(listing: EbayListing, target: ReverseTarget
   val explicitCount = listing.quantityEvidence.count
   val titleConfirmsCount = explicitCount != null && explicitCount in explicitCounts(listing.title)
   val reliableForPruning = !quantityMode || (estimate.certainQuantity && titleConfirmsCount)
-  return reliableForPruning && listing.price > estimate.ceiling + 0.005
+  return reliableForPruning && (estimate.sales == 0 || listing.price > estimate.ceiling + 0.005)
 }
 private fun reverseSummaryScore(listing: EbayListing, target: ReverseTarget, quantityMode: Boolean,
   a: ReverseIdentity, b: ReverseIdentity): Double {
@@ -4036,7 +4039,8 @@ private fun reverseSummaryScore(listing: EbayListing, target: ReverseTarget, qua
   val brand = a.brand.isNotBlank() && a.brand == b.brand
   val model = a.models.intersect(b.models).isNotEmpty()
   val estimate = reverseSummaryEconomics(listing, target, quantityMode)
-  val surplus = minOf(estimate.net - target.economics.requiredProfitPerPack, estimate.cash / estimate.sales)
+  val surplus = minOf(estimate.net - target.economics.requiredProfitPerPack,
+    estimate.cash / estimate.sales.coerceAtLeast(1))
   // Economics is the primary ranking signal. Identity evidence and shipping
   // certainty prevent generic cheap items from dominating the verification queue.
   return evidence * 0.6 + (if (barcode) 28.0 else 0.0) + (if (brand) 10.0 else 0.0) +
@@ -4774,47 +4778,7 @@ private object ScanRuntime {
               }
               if (config.automatic) discoveredPages.add(DiscoveredPage(query, offset,
                 page.listings.map { listingKey(it) }.toSet(), page.hasMore))
-              val previouslyChecked = if (config.automatic) discoveryProgress(context, query, offset) else emptySet()
-              val accepted = page.listings.filter {
-                !config.automatic || (listingKey(it) !in recentListings && listingKey(it) !in previouslyChecked)
-              }.filter { listing ->
-                // One candidate per listing across all rounds, even when search
-                // terms overlap or a detail/pricing request previously failed.
-                !targetMode || (listingKey(listing) !in attemptedKeys && discoveredKeys.add(listingKey(listing)))
-              }
-              groups[index].addAll(accepted.map { ScanCandidate(it, query.category, discoveryKey(query)) })
-              offsets[index] += pageSize
-              active[index] = page.hasMore && offsets[index] < 10000
-              if (targetMode) {
-                uniqueCandidates = groups.sumOf { it.size }
-                candidateCount = discoveredKeys.size
-              } else {
-                uniqueCandidates = balancedCandidates(groups, limit).size
-                candidateCount = uniqueCandidates
-              }
-            } catch (e: ScanStoppedException) {
-              break
-            } catch (e: CancellationException) {
-              throw e
-            } catch (e: Exception) {
-              categoryErrors++
-              lastError = e.message.orEmpty().take(160)
-              active[index] = false
-              if (e is WorkerRequestException && e.throttled)
-                haltReason = "eBay request allowance reached; no further discovery requests sent."
-            }
-          }
-        }
-      }
-      fun pickCandidates(available: List<List<ScanCandidate>>, maximum: Int): List<ScanCandidate> =
-        if (config.automatic) researchCandidates(context, available, maximum, quantityMode, config.adaptiveDiscovery, config.targetCriteria)
-        else balancedCandidates(available, maximum)
-
-      if (!targetMode) discoverThrough(limit)
-      val fixedCandidates = if (!targetMode) pickCandidates(groups, limit) else emptyList()
-      if (!targetMode) candidateCount = fixedCandidates.size
-
-      // Price completed waves as the scan runs and reuse catalog/price
+                  // Price completed waves as the scan runs and reuse catalog/price
       // results within this scan rather than asking again for the same ASIN.
       val catalogCache = mutableMapOf<String, List<AmazonProduct>>()
       val priceCache = mutableMapOf<String, AmazonPriceResult>()
@@ -6896,156 +6860,4 @@ class MainActivity : ComponentActivity() {
           }
           AlertDialog(onDismissRequest = {
             confirmAction = ""
-            if (action == "prices") settingsOpen = true
-          }, title = { Text(title) },
-            text = { Text(message) }, confirmButton = {
-              TextButton(onClick = {
-                confirmAction = ""
-                if (!ScanRuntime.scanning) when (action) {
-                  "results" -> { ScanRuntime.clearResults(); expandedResults.clear(); resultDisplayLimit = RESULT_DISPLAY_STEP }
-                  "history" -> { ScanRuntime.clearHistory(context); historyEntryExpanded.clear() }
-                  "amazonSearch" -> {
-                    if (!amazonSearching && !amazonPriceLoading && !priceDataBusy) {
-                      amazonSearchQuery = ""
-                      amazonProducts = emptyList()
-                      amazonSearchMessage = ""
-                      manualOffers.clear()
-                      manualOfferMessages.clear()
-                      manualLoadingAsin = ""
-                    }
-                  }
-                  "discovery" -> { discoveryPrefs(context).edit().clear().apply() }
-                  "prices" -> {
-                    settingsOpen = true
-                    if (!amazonSearching && !amazonPriceLoading && !priceDataBusy) {
-                      priceDataMessage = ""
-                      priceDataBusy = true
-                      scope.launch {
-                        try {
-                          withContext(Dispatchers.IO) { PriceObservationStore(context).use { db -> db.clear() } }
-                          ScanRuntime.scannerResults = ScanRuntime.scannerResults.map { it.copy(historicalPrices = emptyList()) }
-                          MarketUi.revision++
-                          priceDataMessage = "Observed price history cleared."
-                        } catch (e: Exception) {
-                          priceDataMessage = "Could not clear price history: ${e.javaClass.simpleName}"
-                        } finally { priceDataBusy = false }
-                      }
-                    }
-                  }
-                  else -> Unit
-                }
-              }) { Text("Confirm") }
-            }, dismissButton = { TextButton(onClick = {
-              confirmAction = ""
-              if (action == "prices") settingsOpen = true
-            }) { Text("Cancel") } })
-        }
-
-        // -----------------------------------------------------
-        // EDIT DEAL DIALOG
-        // -----------------------------------------------------
-        if (editingDeal != null) {
-          AlertDialog(
-            onDismissRequest = { editingDeal = null },
-            title = { Text("Edit Deal") },
-            text = {
-              Column(Modifier.heightIn(max = 500.dp).verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(editName, { editName = it }, label = { Text("Product name") })
-                CategoryPicker(editCategory, { editCategory = it })
-                MoneyInput("eBay price", editEbay) { editEbay = it }
-                MoneyInput("Amazon price", editAmazon) { editAmazon = it }
-                MoneyInput("Shipping", editShipping) { editShipping = it }
-                MoneyInput("Fee percent", editFee) { editFee = it }
-                MoneyInput("Other costs", editOther) { editOther = it }
-                OutlinedTextField(editEbayUrl, { editEbayUrl = it }, label = { Text("eBay URL") })
-                OutlinedTextField(editAmazonUrl, { editAmazonUrl = it }, label = { Text("Amazon URL") })
-                OutlinedTextField(editNotes, { editNotes = it }, label = { Text("Notes") })
-                StatusPicker(editStatus, { editStatus = it })
-                if (editMessage.isNotBlank()) Text(editMessage)
-              }
-            },
-            confirmButton = {
-              TextButton(onClick = {
-                val old = editingDeal
-                val index = savedDeals.indexOf(old)
-                val buy = nonnegative(editEbay)
-                val sale = nonnegative(editAmazon)
-                val ship = nonnegative(editShipping)
-                val fee = validFee(editFee)
-                val extra = nonnegative(editOther)
-                if (old != null && index >= 0 && editName.isNotBlank() &&
-                  buy != null && sale != null && ship != null &&
-                  fee != null && extra != null) {
-                  val updated = savedDeals.toMutableList()
-                  updated[index] = Deal(editName, buy, sale, ship, fee, extra,
-                    editCategory, editEbayUrl, editAmazonUrl, editNotes, editStatus,
-                    sourceKey = if (editEbayUrl == old.ebayUrl && editAmazonUrl == old.amazonUrl) old.sourceKey else "", estimateAvailable = true)
-                  persist(updated)
-                  editingDeal = null
-                } else {
-                  editMessage = "Enter a product name and valid nonnegative prices and costs. Fee must be 0–100%."
-                }
-              }) { Text("Save Changes") }
-            },
-            dismissButton = { TextButton(onClick = { editingDeal = null }) { Text("Cancel") } }
-          )
-        }
-
-        // -----------------------------------------------------
-        // DELETE DEAL DIALOG
-        // -----------------------------------------------------
-        if (deleteDeal != null) {
-          AlertDialog(
-            onDismissRequest = { deleteDeal = null },
-            title = { Text("Delete Deal?") },
-            text = { Text("Are you sure you want to delete ${deleteDeal?.name}?") },
-            confirmButton = {
-              TextButton(onClick = {
-                val updated = savedDeals.toMutableList()
-                updated.remove(deleteDeal)
-                persist(updated)
-                deleteDeal = null
-              }) { Text("Confirm Delete") }
-            },
-            dismissButton = { TextButton(onClick = { deleteDeal = null }) { Text("Cancel") } }
-          )
-        }
-      }
-    }
-  }
-  private fun showCrashDiagnostic(report: String) {
-    val padding = (20 * resources.displayMetrics.density).toInt()
-    val container = LinearLayout(this).apply {
-      orientation = LinearLayout.VERTICAL
-      setBackgroundColor(android.graphics.Color.WHITE)
-      setPadding(padding, padding * 2, padding, padding * 2)
-    }
-    container.addView(TextView(this).apply {
-      text = "FlipFinder startup diagnostic"
-      textSize = 21f
-      setTextColor(android.graphics.Color.BLACK)
-    })
-    container.addView(TextView(this).apply {
-      text = "The previous session ended unexpectedly. Your saved deals and settings have not been cleared. Copy the report below if you need help."
-      textSize = 15f
-      setTextColor(android.graphics.Color.BLACK)
-      setPadding(0, padding / 2, 0, padding / 2)
-    })
-    container.addView(TextView(this).apply {
-      text = report
-      textSize = 12f
-      setTextColor(android.graphics.Color.BLACK)
-      setTextIsSelectable(true)
-    })
-    container.addView(AndroidButton(this).apply {
-      text = "Try opening FlipFinder again"
-      setOnClickListener { CrashDiagnostics.clear(this@MainActivity); recreate() }
-    })
-    val scroll = ScrollView(this).apply {
-      setBackgroundColor(android.graphics.Color.WHITE)
-      addView(container)
-    }
-    setContentView(scroll)
-  }
-}
+            if (action == "prices") settingsOpen = t
