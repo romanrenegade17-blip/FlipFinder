@@ -478,7 +478,10 @@ data class EbayListing(
   val importCost: Double? = null,
   val originCountry: String = "",
   val deliveryWindow: String = "",
-  val sellerFeedback: String = ""
+  val sellerFeedback: String = "",
+  val sellerName: String = "",
+  val deliveryZip: String = DEFAULT_DELIVERY_ZIP,
+  val availability: String = ""
 )
 
 data class AmazonCategoryRank(val categoryId: String, val category: String, val rank: Int)
@@ -911,6 +914,7 @@ private fun ScannerDeal.toSavedDeal(): Deal {
       EstimateBasis.UNPRICED -> "Unpriced watch only. Enter a current selling price and applicable fees before relying on an estimate."
     },
     "${matchConfidence.label} priority: $matchReason",
+    "eBay item ${ebayItemNumber(ebay.listingId)} · seller: ${ebay.sellerName.ifBlank { "Unavailable" }}.",
     plan?.let { "Quantity-adjusted per Amazon pack: one eBay lot of ${it.ebayUnits} units costs ${money(buyingTotal)} with shipping; ${it.sellablePacks} complete ${it.amazonUnits}-packs, ${it.leftovers} leftover units retain ${money(leftoverInventoryCost)} of the cost. " +
       (if (hasEstimate) "Estimated profit for complete packs: ${money(profit)}. Cash surplus after full lot cost: ${money(cashSurplus)}. " else "") + "Verify retail packaging." },
     if (fulfillmentCostMissing && hasEstimate) "Fulfillment cost not included; verify fees." else null,
@@ -1052,6 +1056,18 @@ private fun isFactoryNew(listing: EbayListing): Boolean =
     "new", "brand new", "new with tags", "new with box", "brand new with tags"
   )
 
+// The Browse API ID is authoritative. Preserve a selected variation instead
+// of stripping its routing information along with tracking parameters.
+private val ebayBrowseId = Regex("""v1\|([0-9]+)\|([0-9]+)""")
+private fun ebayItemNumber(id: String): String =
+  ebayBrowseId.matchEntire(id)?.groupValues?.get(1).orEmpty()
+
+private fun canonicalEbayUrl(id: String): String {
+  val match = ebayBrowseId.matchEntire(id) ?: return ""
+  val (item, variation) = match.destructured
+  return "https://www.ebay.com/itm/$item" + if (variation == "0") "" else "?var=$variation"
+}
+
 private fun listingKey(listing: EbayListing): String =
   listing.listingId.ifBlank {
     listing.url.substringBefore('?').ifBlank {
@@ -1063,8 +1079,14 @@ private fun listingKey(listing: EbayListing): String =
 private class WorkerRequestException(
   message: String,
   val throttled: Boolean,
-  val retryAfterSeconds: Long?
+  val retryAfterSeconds: Long?,
+  val upstreamStatus: Int
 ) : IllegalStateException(message)
+
+private class EbayUnavailableException(message: String) : IllegalStateException(message)
+private fun unavailableEbayListing(error: Exception): Boolean =
+  error is EbayUnavailableException ||
+    (error is WorkerRequestException && error.upstreamStatus in setOf(404, 410))
 
 private class ScanStoppedException : Exception("Scan stopped")
 
@@ -1135,7 +1157,7 @@ private fun workerError(path: String, code: Int, response: String): WorkerReques
   val info = listOf(detailCode, detailMessage).filter { it.isNotBlank() }.joinToString(": ")
   return WorkerRequestException(
     "$label (HTTP $code, upstream $actualStatus)" + if (info.isNotBlank()) " — $info" else "",
-    throttled, retry
+    throttled, retry, actualStatus
   )
 }
 
@@ -1272,20 +1294,23 @@ private suspend fun searchEbayPage(query: DiscoveryQuery, limit: Int, offset: In
     val shipping = shippingQuote.cost
     val models = ebayModels(item)
     val title = item.optString("title", "Untitled listing")
+    val listingId = item.optString("itemId", "")
+    val safeUrl = canonicalEbayUrl(listingId)
+    if (safeUrl.isBlank() || ebayAvailability(item) == "OUT_OF_STOCK") continue
     results.add(
       EbayListing(
         title = title,
         price = price,
         currency = currency,
         condition = item.optString("condition", "Not specified"),
-        url = item.optString("itemWebUrl", ""),
+        url = safeUrl,
         shipping = shipping,
         shippingText = shippingQuote.description,
         identifiers = ebayIdentifiers(item),
         brand = item.optString("brand", "").takeIf { knownValue(it).isNotBlank() }
           ?: ebayAspect(item, "Brand"),
         model = models.firstOrNull().orEmpty(),
-        listingId = item.optString("itemId", ""),
+        listingId = listingId,
         models = models,
         packQuantity = ebayPackQuantity(item, title),
         pieceCount = positiveInteger(firstAspect(item, "Number of Pieces", "Piece Count")),
@@ -1300,7 +1325,9 @@ private suspend fun searchEbayPage(query: DiscoveryQuery, limit: Int, offset: In
         ambiguousLot = mixedLot.containsMatchIn(title),
         deliveryUnavailable = shippingQuote.pickupOnly,
         importCost = shippingQuote.importCost, originCountry = ebayOrigin(item),
-        deliveryWindow = shippingQuote.deliveryWindow, sellerFeedback = ebayFeedback(item)
+        deliveryWindow = shippingQuote.deliveryWindow, sellerFeedback = ebayFeedback(item),
+        sellerName = ebaySellerName(item), deliveryZip = deliveryZip,
+        availability = ebayAvailability(item)
       )
     )
   }
@@ -1325,6 +1352,28 @@ private fun isPickupOption(option: JSONObject): Boolean {
 private fun ebayOrigin(item: JSONObject): String =
   item.optJSONObject("itemLocation")?.optString("country", "").orEmpty().trim().uppercase(Locale.US)
     .takeIf { it.matches(Regex("[A-Z]{2}")) }.orEmpty()
+
+private fun ebaySellerName(item: JSONObject): String =
+  item.optJSONObject("seller")?.optString("username", "").orEmpty().trim()
+    .takeUnless { it.equals("null", true) }.orEmpty()
+
+// An explicit end date or out-of-stock estimate is negative evidence.
+// Missing availability is not evidence of stock, nor proof of an ended listing.
+private fun ebayAvailability(item: JSONObject): String {
+  val endDate = item.optString("itemEndDate", "")
+  val end = runCatching { Instant.parse(endDate) }.getOrNull()
+  if (end != null && !end.isAfter(Instant.now())) return "OUT_OF_STOCK"
+  val rows = item.optJSONArray("estimatedAvailabilities") ?: return ""
+  val statuses = (0 until rows.length()).mapNotNull {
+    rows.optJSONObject(it)?.optString("estimatedAvailabilityStatus", "")
+      ?.takeIf { status -> status.isNotBlank() }
+  }
+  return when {
+    statuses.any { it == "IN_STOCK" || it == "LIMITED_STOCK" } -> "IN_STOCK"
+    statuses.isNotEmpty() && statuses.all { it == "OUT_OF_STOCK" } -> "OUT_OF_STOCK"
+    else -> ""
+  }
+}
 
 private fun ebayFeedback(item: JSONObject): String {
   val seller = item.optJSONObject("seller") ?: return ""
@@ -1395,8 +1444,8 @@ private fun ebayQuantityEvidence(item: JSONObject, title: String): QuantityEvide
 }
 
 private suspend fun fetchEbayDetails(listing: EbayListing,
-  deliveryZip: String = DEFAULT_DELIVERY_ZIP): EbayListing {
-  if (!listing.listingId.matches(Regex("v1\\|[0-9]+\\|[0-9]+")))
+  deliveryZip: String = DEFAULT_DELIVERY_ZIP, strictFresh: Boolean = false): EbayListing {
+  if (canonicalEbayUrl(listing.listingId).isBlank())
     throw IllegalStateException("Missing valid eBay listing ID")
   val encoded = URLEncoder.encode(listing.listingId, "UTF-8")
   require(deliveryZip.matches(Regex("[0-9]{5}")))
@@ -1407,22 +1456,31 @@ private suspend fun fetchEbayDetails(listing: EbayListing,
     throw IllegalStateException("Deploy the shipping-context Worker before scanning.")
   if (root.optString("itemId", "") != listing.listingId)
     throw IllegalStateException("eBay returned a different listing ID")
+  val availability = ebayAvailability(root)
+  if (availability == "OUT_OF_STOCK")
+    throw EbayUnavailableException("eBay reports the original listing ended or out of stock.")
   val priceObject = root.optJSONObject("price")
-  val currency = priceObject?.optString("currency", "")?.takeIf { it.isNotBlank() }
-    ?: listing.currency
-  val price = priceObject?.optString("value", "")?.let { nonnegative(it) }
-    ?: listing.price
-  val origin = ebayOrigin(root).ifBlank { listing.originCountry }
+  val freshCurrency = priceObject?.optString("currency", "")?.takeIf { it.isNotBlank() }
+  val freshPrice = priceObject?.optString("value", "")?.let { nonnegative(it) }
+  if (strictFresh && (freshCurrency == null || freshPrice == null))
+    throw IllegalStateException("eBay did not return a current item price.")
+  val currency = freshCurrency ?: listing.currency
+  val price = freshPrice ?: listing.price
+  val origin = ebayOrigin(root).ifBlank { if (strictFresh) "" else listing.originCountry }
   val detailQuote = ebayShipping(root, currency, deliveryZip, origin)
   val summaryFallback = listing.shipping.takeIf {
-    currency == listing.currency && origin == listing.originCountry && !detailQuote.pickupOnly && !detailQuote.locationMismatch &&
+    !strictFresh && currency == listing.currency && origin == listing.originCountry && !detailQuote.pickupOnly && !detailQuote.locationMismatch &&
       !listing.deliveryUnavailable
   }
   val shipping = detailQuote.cost ?: summaryFallback
   val quoteDescription = if (detailQuote.cost == null && summaryFallback != null)
     "$currency ${"%.2f".format(Locale.US, summaryFallback)} (eBay search quote to ZIP $deliveryZip)"
     else detailQuote.description
-  val title = root.optString("title", "").ifBlank { listing.title }
+  val freshTitle = root.optString("title", "").trim()
+  val freshCondition = root.optString("condition", "").trim()
+  if (strictFresh && (freshTitle.isBlank() || freshCondition.isBlank()))
+    throw IllegalStateException("eBay did not return current title and condition.")
+  val title = freshTitle.ifBlank { listing.title }
   val detailModels = ebayModels(root)
   val summaryModels = listing.models.map { modelValue(it) }.toSet()
   val detailModelValues = detailModels.map { modelValue(it) }.toSet()
@@ -1434,14 +1492,17 @@ private suspend fun fetchEbayDetails(listing: EbayListing,
   val ids = (ebayIdentifiers(root) + listing.identifiers).distinct()
   return listing.copy(
     title = title, price = price, currency = currency,
-    condition = root.optString("condition", "").ifBlank { listing.condition },
-    url = root.optString("itemWebUrl", "").ifBlank { listing.url },
+    condition = freshCondition.ifBlank { listing.condition },
+    url = canonicalEbayUrl(listing.listingId),
     shipping = shipping,
     shippingText = quoteDescription,
     originCountry = origin,
     importCost = if (detailQuote.cost != null) detailQuote.importCost else if (summaryFallback != null) listing.importCost else null,
     deliveryWindow = if (detailQuote.cost != null) detailQuote.deliveryWindow else if (summaryFallback != null) listing.deliveryWindow else "",
     sellerFeedback = ebayFeedback(root).ifBlank { listing.sellerFeedback },
+    sellerName = ebaySellerName(root).ifBlank { if (strictFresh) "" else listing.sellerName },
+    deliveryZip = deliveryZip,
+    availability = availability,
     deliveryUnavailable = detailQuote.pickupOnly || (shipping == null && listing.deliveryUnavailable),
     identifiers = ids, brand = brand, model = models.firstOrNull().orEmpty(),
     models = models,
@@ -1460,7 +1521,8 @@ private suspend fun fetchEbayDetails(listing: EbayListing,
       alternativeListing(root.optString("shortDescription", ""), brand),
     detailed = true,
     restricted = listing.restricted || root.optBoolean("adultOnly", false) || excludedResearchTitle(title),
-    quantityEvidence = mergeQuantityEvidence(listing.quantityEvidence, ebayQuantityEvidence(root, title)),
+    quantityEvidence = if (strictFresh) ebayQuantityEvidence(root, title)
+      else mergeQuantityEvidence(listing.quantityEvidence, ebayQuantityEvidence(root, title)),
     ambiguousLot = listing.ambiguousLot || mixedLot.containsMatchIn(title) ||
       mixedLot.containsMatchIn(root.optString("shortDescription", ""))
   )
@@ -2657,6 +2719,83 @@ private fun ProductLink(label: String, url: String) {
   }
 }
 
+private fun ebayRecheckProblem(original: EbayListing, fresh: EbayListing): String? {
+  if (fresh.availability != "IN_STOCK")
+    return "Stock was not confirmed. Use the item number to check the original listing manually."
+  if (fresh.currency != "USD" || fresh.shipping == null || fresh.importCost == null ||
+      fresh.deliveryUnavailable || fresh.originCountry.isBlank())
+    return "Current shipping, import charges or currency could not be verified. Rescan before relying on this estimate."
+  if (fresh.restricted || fresh.choiceListing || fresh.alternativeListing ||
+      fresh.ambiguousLot || fresh.quantityEvidence.conflict || fresh.identifiers.size > 1 || !isFactoryNew(fresh))
+    return "Product or condition changed or is ambiguous. Rescan this deal."
+  if (fresh.sellerName.isBlank())
+    return "Seller could not be verified. Use the item number to check the original listing manually."
+  if ((original.sellerName.isNotBlank() && !original.sellerName.equals(fresh.sellerName, true)) ||
+      original.originCountry != fresh.originCountry ||
+      normalized(original.title) != normalized(fresh.title) ||
+      original.quantityEvidence != fresh.quantityEvidence ||
+      !original.condition.equals(fresh.condition, true))
+    return "Listing details changed since the scan. Rescan before relying on this estimate."
+  if (original.shipping == null || original.importCost == null ||
+      feeCents(original.price) != feeCents(fresh.price) ||
+      feeCents(original.shipping) != feeCents(fresh.shipping) ||
+      feeCents(original.importCost) != feeCents(fresh.importCost)) {
+    return "Costs changed since the scan: item ${money(fresh.price)}, shipping ${money(fresh.shipping)}, " +
+      "import ${money(fresh.importCost)}. Rescan for updated profit."
+  }
+  return null
+}
+
+@Composable
+private fun VerifiedEbayLink(listing: EbayListing, amazonUrl: String, onWarning: (String) -> Unit) {
+  val scope = rememberCoroutineScope()
+  val uriHandler = LocalUriHandler.current
+  val url = canonicalEbayUrl(listing.listingId)
+  var busy by remember(listing) { mutableStateOf(false) }
+  var status by remember(listing) { mutableStateOf("") }
+  var warning by remember(listing) { mutableStateOf(false) }
+  var unavailable by remember(listing) { mutableStateOf(false) }
+  Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    Column(Modifier.weight(1f)) {
+    if (url.isNotBlank()) {
+    TextButton(enabled = !busy && !unavailable && !ScanRuntime.scanning, onClick = {
+      busy = true
+      warning = false
+      status = ""
+      scope.launch {
+        try {
+          val fresh = fetchEbayDetails(listing, listing.deliveryZip, strictFresh = true)
+          val problem = ebayRecheckProblem(listing, fresh)
+          if (problem == null) {
+            status = "eBay stock and costs rechecked for ZIP ${listing.deliveryZip}. Verify final checkout."
+            onWarning("")
+            uriHandler.openUri(url)
+          } else {
+            warning = true
+            status = problem
+            onWarning("eBay listing needs review · profit at scan only")
+          }
+        } catch (e: CancellationException) {
+          throw e
+        } catch (e: Exception) {
+          warning = true
+          unavailable = unavailableEbayListing(e)
+          onWarning(if (unavailable) "eBay listing unavailable · profit at scan only"
+            else "eBay recheck unsuccessful · profit at scan only")
+          status = if (unavailable) "Original eBay listing is unavailable. Do not buy a substitute using this estimate."
+            else "Could not verify/open the original listing. Try again. ${e.message.orEmpty().take(100)}"
+        } finally { busy = false }
+      }
+    }) { Text(if (busy) "Checking eBay…" else if (unavailable) "Listing unavailable" else "Open eBay listing") }
+    if (ScanRuntime.scanning) Text("Available after scan", style = MaterialTheme.typography.labelSmall)
+    } else Text("Exact eBay item ID unavailable", style = MaterialTheme.typography.bodySmall)
+    }
+    Column(Modifier.weight(1f)) { ProductLink("Open Amazon product", amazonUrl) }
+  }
+  if (status.isNotBlank()) Text(status, style = MaterialTheme.typography.bodySmall,
+    color = if (warning) Color(0xFFFBBF24) else MaterialTheme.colorScheme.onSurfaceVariant)
+}
+
 @Composable
 private fun AmazonRankLines(product: AmazonProduct) {
   if (product.mainCategoryRanks.isEmpty()) {
@@ -3621,24 +3760,24 @@ private fun DetailLine(label: String, value: String, prominent: Boolean = false,
 }
 
 @Composable
-private fun CopyAsinLine(asin: String) {
+private fun CopyIdentifierLine(label: String, value: String) {
   val context = LocalContext.current
   Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
     verticalAlignment = Alignment.CenterVertically) {
-    Text("Amazon ASIN", modifier = Modifier.weight(1f),
+    Text(label, modifier = Modifier.weight(1f),
       style = MaterialTheme.typography.bodySmall)
-    if (asin.isBlank()) {
+    if (value.isBlank()) {
       Text("—", style = MaterialTheme.typography.bodySmall)
     } else {
       DisableSelection {
         OutlinedButton(onClick = {
           val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-          clipboard.setPrimaryClip(ClipData.newPlainText("Amazon ASIN", asin))
+          clipboard.setPrimaryClip(ClipData.newPlainText(label, value))
           // Android 13+ provides its own clipboard confirmation.
           if (Build.VERSION.SDK_INT < 33)
-            Toast.makeText(context, "ASIN copied", Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, "$label copied", Toast.LENGTH_SHORT).show()
         }, contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)) {
-          Text(asin, style = MaterialTheme.typography.labelLarge)
+          Text(value, style = MaterialTheme.typography.labelLarge)
           Spacer(Modifier.width(8.dp))
           Text("Copy", style = MaterialTheme.typography.labelSmall)
         }
@@ -3656,6 +3795,7 @@ fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Un
   var identifiersExpanded by rememberSaveable { mutableStateOf(false) }
   var offerExpanded by rememberSaveable { mutableStateOf(false) }
   var ranksExpanded by rememberSaveable { mutableStateOf(false) }
+  var liveListingWarning by remember(result.ebay) { mutableStateOf("") }
   val plan = result.quantityPlan
   val lowest = result.pricing.lowestOffer
   val confidenceColor = when (result.matchConfidence) {
@@ -3663,7 +3803,8 @@ fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Un
     MatchConfidence.MEDIUM -> Color(0xFFFBBF24)
     MatchConfidence.LOW -> MaterialTheme.colorScheme.error
   }
-  val profitColor = if (result.profit >= 0) Color(0xFF4ADE80) else MaterialTheme.colorScheme.error
+  val profitColor = if (liveListingWarning.isNotBlank()) Color(0xFFFBBF24)
+    else if (result.profit >= 0) Color(0xFF4ADE80) else MaterialTheme.colorScheme.error
   val ebayUnits = (plan?.ebayUnits ?: result.ebay.quantityEvidence.count ?: result.ebay.packQuantity)?.toString() ?: "Unknown"
   val amazonUnits = (plan?.amazonUnits ?: result.amazon.quantityEvidence.count ?: result.amazon.packQuantity)?.toString() ?: "Unknown"
   val estimateLabel = when (result.basis) {
@@ -3715,6 +3856,8 @@ fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Un
         }
       }
 
+      if (liveListingWarning.isNotBlank()) Text(liveListingWarning,
+        style = MaterialTheme.typography.labelMedium, color = Color(0xFFFBBF24))
       if (result.hasEstimate) {
         DetailLine(if (plan != null) "Estimated profit / complete packs" else "Estimated net profit", money(result.profit), true, profitColor)
         if (plan != null) DetailLine("Profit / Amazon pack", money(result.profitPerSale), color = profitColor)
@@ -3769,13 +3912,16 @@ fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Un
         // Full titles get the full available width instead of being squeezed into table cells.
         Text("eBay listing", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelMedium)
         Text(result.ebay.title, style = MaterialTheme.typography.bodyMedium)
+        Text("Seller: ${result.ebay.sellerName.ifBlank { "Unavailable" }}",
+          style = MaterialTheme.typography.bodySmall)
+        CopyIdentifierLine("eBay item number", ebayItemNumber(result.ebay.listingId))
+        val variation = ebayBrowseId.matchEntire(result.ebay.listingId)?.groupValues?.get(2)
+        if (variation != null && variation != "0") CopyIdentifierLine("eBay variation", variation)
+        Text("Shipping quote ZIP: ${result.ebay.deliveryZip}", style = MaterialTheme.typography.labelSmall)
         Spacer(Modifier.height(2.dp))
         Text("Amazon match", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelMedium)
         Text(result.amazon.title, style = MaterialTheme.typography.bodyMedium)
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-          Column(Modifier.weight(1f)) { ProductLink("Open eBay listing", result.ebay.url) }
-          Column(Modifier.weight(1f)) { ProductLink("Open Amazon product", result.amazon.url) }
-        }
+        VerifiedEbayLink(result.ebay, result.amazon.url) { liveListingWarning = it }
         Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainerLowest,
           MaterialTheme.shapes.small).padding(8.dp), verticalArrangement = Arrangement.spacedBy(1.dp)) {
           ComparisonRow("", "eBay lot", "Amazon pack", heading = true)
@@ -3804,7 +3950,7 @@ fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Un
 
         CompactHeader("Identifiers & variants", identifiersExpanded, { identifiersExpanded = !identifiersExpanded })
         if (identifiersExpanded) {
-          CopyAsinLine(result.amazon.asin)
+          CopyIdentifierLine("Amazon ASIN", result.amazon.asin)
           ComparisonRow("", "eBay lot", "Amazon pack", heading = true)
           ComparisonRow("GTIN", result.ebay.identifiers.joinToString("\n"), result.amazon.identifiers.joinToString("\n"))
           ComparisonRow("Model / MPN", result.ebay.model, result.amazon.model)
@@ -4310,7 +4456,8 @@ private fun reverseSummaryScore(listing: EbayListing, target: ReverseTarget, qua
     (surplus / maxOf(1.0, target.economics.ceilingPerPack)).coerceIn(-2.0, 1.0) * 16.0 +
     (estimate.cash / 20.0).coerceIn(-4.0, 6.0) * 3.0 +
     (if (listing.shipping != null) 5.0 else -5.0) +
-    (if (quantityMode && estimate.sales > 1) 7.0 else 0.0)
+    (if (quantityMode && estimate.room > 0.0 && estimate.certainQuantity &&
+      (estimate.sales > 1 || estimate.allocation < 1.0)) 15.0 else 0.0)
 }
 private data class ReverseCheck(val listing: EbayListing, val target: ReverseTarget,
   val score: Double, val promising: Boolean)
@@ -4326,13 +4473,20 @@ private fun prioritizedReverseChecks(candidates: Collection<ReverseCheck>, limit
   val maxPerFamily = maxOf(2, (primaryBudget + byFamily.size.coerceAtLeast(1) - 1) /
     byFamily.size.coerceAtLeast(1) * 2)
   val familyCounts = mutableMapOf<String, Int>()
+  val asinCounts = mutableMapOf<String, Int>()
+  val distinctAsins = promising.map { it.target.product.asin }.distinct().size
+  val maxPerAsin = maxOf(2, (primaryBudget + distinctAsins.coerceAtLeast(1) - 1) /
+    distinctAsins.coerceAtLeast(1) * 2)
   for (row in promising) {
     if (selected.size >= primaryBudget) break
     val family = discoveryKey(row.target.candidate.source)
     val count = familyCounts[family] ?: 0
-    if (count >= maxPerFamily) continue
+    val asin = row.target.product.asin
+    val asinCount = asinCounts[asin] ?: 0
+    if (count >= maxPerFamily || asinCount >= maxPerAsin) continue
     selected[listingKey(row.listing)] = row
     familyCounts[family] = count + 1
+    asinCounts[asin] = asinCount + 1
   }
   // Keep a bounded exploration reserve, not a quota that forces unprofitable
   // detail lookups. Unknown counts, shipping or text may become clearer in detail.
@@ -4499,6 +4653,7 @@ private object ScanRuntime {
     var pricingErrors = 0
     var ebaySearchErrors = 0
     var ebayDetailErrors = 0
+    var staleListings = 0
     var amazonCatalogSearches = 0
     var priceBatches = 0
     var pricedAsins = 0
@@ -4712,95 +4867,134 @@ private object ScanRuntime {
           reverseCatalogPriority(it.product) + minOf(8.0, it.economics.ceilingPerPack / 5.0) -
             (if (it.product.asin in recentAsins) 8.0 else 0.0)
         }) else targets
-      for ((index, target) in orderedTargets.withIndex()) {
-        if (stopRequested || haltReason.isNotBlank() || ebayQueries >= searchBudget) break
-        val product = target.product
-        val source = target.candidate.source
-        val keyword = reverseKeyword(product)
-        val shortKeyword = reverseKeyword(product, shorter = true)
-        val barcode = reverseBarcode(product)
-        val directCeiling = minOf(target.economics.ceilingPerPack, userMax ?: 1000000.0, 1000000.0)
-        val label = "Amazon-first · eBay target ${index + 1}/${orderedTargets.size}: ${product.title.take(80)}"
-        searchMessage = label
-        suspend fun discover(term: String, code: String?, max: Double?, bulk: Boolean): Int {
-          if (stopRequested || haltReason.isNotBlank() || (code == null && term.isBlank()) ||
-              (max != null && max < 0.01) || excludedResearchTitle(term)) return 0
-          val query = DiscoveryQuery(term, source.category, if (code != null) null else source.categoryId)
-          val cacheKey = "${query.categoryId}|${code.orEmpty()}|${term.lowercase(Locale.US)}|${max?.let { kotlin.math.floor(it * 100) }}"
-          return try {
-            val cached = searchCache[cacheKey]
-            val page = if (cached != null) { reusedSearches++; cached } else {
-              if (ebayQueries >= searchBudget) return 0
-              ebayQueries++
-              if (code != null) exactSearches++
-              if (bulk) lotSearches++
-              ebayRequest(label) { searchEbayPage(query, DISCOVERY_PAGE_SIZE, 0,
-                reverse = true, gtin = code, maxPrice = max, deliveryZip = config.deliveryZip) }.also { searchCache[cacheKey] = it }
+      // Give each priced target a primary search as the budget permits before
+      // spending the remaining calls on secondary discovery.
+      val quantityHitsByAsin = mutableMapOf<String, Int>()
+      val directHitsByAsin = mutableMapOf<String, Int>()
+      val lotSearched = mutableSetOf<String>()
+      val exactSearched = mutableSetOf<String>()
+      for (pass in 0..2) {
+        for ((index, target) in orderedTargets.withIndex()) {
+          if (stopRequested || haltReason.isNotBlank() || ebayQueries >= searchBudget) break
+          val product = target.product
+          val source = target.candidate.source
+          val keyword = reverseKeyword(product)
+          val shortKeyword = reverseKeyword(product, shorter = true)
+          val barcode = reverseBarcode(product)
+          val directCeiling = minOf(target.economics.ceilingPerPack, userMax ?: 1000000.0, 1000000.0)
+          val label = "Amazon-first · eBay target ${index + 1}/${orderedTargets.size}: ${product.title.take(80)}"
+          searchMessage = label
+          suspend fun discover(term: String, code: String?, max: Double?, bulk: Boolean): Int {
+            if (stopRequested || haltReason.isNotBlank() || (code == null && term.isBlank()) ||
+                (max != null && max < 0.01) || excludedResearchTitle(term)) return 0
+            val query = DiscoveryQuery(term, source.category, if (code != null) null else source.categoryId)
+            val cacheKey = "${query.categoryId}|${code.orEmpty()}|${term.lowercase(Locale.US)}|${max?.let { kotlin.math.floor(it * 100) }}"
+            return try {
+              val cached = searchCache[cacheKey]
+              val page = if (cached != null) { reusedSearches++; cached } else {
+                if (ebayQueries >= searchBudget) return 0
+                ebayQueries++
+                if (code != null) exactSearches++
+                if (bulk) lotSearches++
+                ebayRequest(label) { searchEbayPage(query, DISCOVERY_PAGE_SIZE, 0,
+                  reverse = true, gtin = code, maxPrice = max, deliveryZip = config.deliveryZip) }.also { searchCache[cacheKey] = it }
+              }
+              processedAsins.add(product.asin)
+              var promising = 0
+              for (listing in page.listings) {
+                val key = listingKey(listing)
+                summaryKeys.add(key)
+                if (listingEvidence(listing, config.quantityMode) < 0 ||
+                    (userMin != null && listing.price < userMin) ||
+                    (userMax != null && listing.price > userMax)) {
+                  if (skippedKeys.add(key)) skippedSummary++
+                  continue
+                }
+                // A lot found for a 1-pack can be profitable on a 2-pack or another
+                // priced variant. Test related targets before pruning by cost.
+                val identity = reverseIdentity(listing)
+                val related = targets.filter { other ->
+                  val compared = identities.getValue(other.product.asin)
+                  val brandConflict = identity.brand.isNotBlank() && compared.brand.isNotBlank() &&
+                    identity.brand != compared.brand
+                  !brandConflict && (other.product.asin == product.asin || reverseRelatedSummary(identity, compared))
+                }
+                if (related.isEmpty()) {
+                  if (skippedKeys.add(key)) skippedSummary++
+                  continue
+                }
+                val plausible = related.filterNot { reverseClearlyImpossible(listing, it, config.quantityMode) }
+                if (plausible.isEmpty()) {
+                  if (key !in queued) economicSkippedKeys.add(key)
+                  continue
+                }
+                economicSkippedKeys.remove(key)
+                val viable = plausible.filter { other ->
+                  val estimate = reverseSummaryEconomics(listing, other, config.quantityMode)
+                  estimate.room > 0.0 && estimate.net + 0.000001 >= other.economics.requiredProfitPerPack &&
+                    reverseRelatedSummary(identity, identities.getValue(other.product.asin)) &&
+                    (!quantityOnly || estimate.sales > 1 || estimate.allocation < 1.0)
+                }
+                val isPromising = viable.isNotEmpty()
+                for (other in viable) {
+                  val estimate = reverseSummaryEconomics(listing, other, config.quantityMode)
+                  if (estimate.sales > 1 || estimate.allocation < 1.0)
+                    quantityHitsByAsin[other.product.asin] = (quantityHitsByAsin[other.product.asin] ?: 0) + 1
+                }
+                val bestTarget = viable.ifEmpty { plausible }.maxByOrNull {
+                  reverseSummaryScore(listing, it, config.quantityMode, identity, identities.getValue(it.product.asin))
+                } ?: continue
+                val score = reverseSummaryScore(listing, bestTarget, config.quantityMode, identity, identities.getValue(bestTarget.product.asin))
+                if (score <= -1000.0) continue
+                val old = queued[key]
+                if (old == null || (isPromising && !old.promising) ||
+                    (isPromising == old.promising && score > old.score))
+                  queued[key] = ReverseCheck(listing, bestTarget, score, isPromising)
+                if (isPromising) promising++
+              }
+              candidateCount = minOf(limit, queued.size)
+              promising
+            } catch (e: ScanStoppedException) { throw e }
+            catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+              ebaySearchErrors++
+              lastError = e.message.orEmpty().take(180)
+              if (e is WorkerRequestException && e.throttled) haltReason = "eBay search allowance reached."
+              0
             }
-            processedAsins.add(product.asin)
-            var promising = 0
-            for (listing in page.listings) {
-              val key = listingKey(listing)
-              summaryKeys.add(key)
-              if (listingEvidence(listing, config.quantityMode) < 0 ||
-                  (userMin != null && listing.price < userMin) ||
-                  (userMax != null && listing.price > userMax)) {
-                if (skippedKeys.add(key)) skippedSummary++
-                continue
-              }
-              // A lot found for a 1-pack can be profitable on a 2-pack or another
-              // priced variant. Test related targets before pruning by cost.
-              val identity = reverseIdentity(listing)
-              val related = targets.filter { other -> other.product.asin == product.asin ||
-                reverseRelatedSummary(identity, identities.getValue(other.product.asin)) }
-              val plausible = related.filterNot { reverseClearlyImpossible(listing, it, config.quantityMode) }
-              if (plausible.isEmpty()) {
-                if (key !in queued) economicSkippedKeys.add(key)
-                continue
-              }
-              economicSkippedKeys.remove(key)
-              val viable = plausible.filter { other ->
-                val estimate = reverseSummaryEconomics(listing, other, config.quantityMode)
-                estimate.room > 0.0 && estimate.net + 0.000001 >= other.economics.requiredProfitPerPack &&
-                  reverseRelatedSummary(identity, identities.getValue(other.product.asin)) &&
-                  (!quantityOnly || estimate.sales > 1 || estimate.allocation < 1.0)
-              }
-              val isPromising = viable.isNotEmpty()
-              val bestTarget = viable.ifEmpty { plausible }.maxByOrNull {
-                reverseSummaryScore(listing, it, config.quantityMode, identity, identities.getValue(it.product.asin))
-              } ?: continue
-              val score = reverseSummaryScore(listing, bestTarget, config.quantityMode, identity, identities.getValue(bestTarget.product.asin))
-              if (score <= -1000.0) continue
-              val old = queued[key]
-              if (old == null || (isPromising && !old.promising) ||
-                  (isPromising == old.promising && score > old.score))
-                queued[key] = ReverseCheck(listing, bestTarget, score, isPromising)
-              if (isPromising) promising++
-            }
-            candidateCount = minOf(limit, queued.size)
-            promising
-          } catch (e: ScanStoppedException) { throw e }
-          catch (e: CancellationException) { throw e }
-          catch (e: Exception) {
-            ebaySearchErrors++
-            lastError = e.message.orEmpty().take(180)
-            if (e is WorkerRequestException && e.throttled) haltReason = "eBay search allowance reached."
-            0
           }
-        }
-        // Bulk searches first when enabled, using a shorter product query.
-        // Keep a same-pack barcode/price-ceiling search unless quantity-only.
-        val bulkCount = if (config.quantityMode && shortKeyword.isNotBlank())
-          discover("$shortKeyword lot", null, userMax, true) else 0
-        val directCount = if (quantityOnly) 0 else if (barcode != null)
-          discover("", barcode, directCeiling, false)
-        else discover(shortKeyword.ifBlank { keyword }, null, directCeiling, false)
-        // Only use one additional fallback for weak search streams.
-        if (bulkCount == 0 && directCount == 0) {
-          if (config.quantityMode && shortKeyword.isNotBlank())
-            discover(shortKeyword, null, userMax, true)
-          else if (!quantityOnly && barcode != null)
-            discover(shortKeyword.ifBlank { keyword }, null, directCeiling, false)
+          // A product might be a "6 pack", "case", "bundle" or "lot".
+          // Do not require the word lot in the primary quantity search, nor
+          // apply a one-pack price ceiling to a multi-pack source.
+          val broad = shortKeyword.ifBlank { keyword }
+          if (pass == 0) {
+            if (config.quantityMode && broad.isNotBlank())
+              discover(broad, null, userMax, true)
+            else if (!quantityOnly) {
+              directHitsByAsin[product.asin] = if (barcode != null)
+                discover("", barcode, directCeiling, false)
+              else discover(broad, null, directCeiling, false)
+            }
+          } else if (config.quantityMode && broad.isNotBlank()) {
+            val foundQuantity = (quantityHitsByAsin[product.asin] ?: 0) > 0
+            val canExact = !quantityOnly && barcode != null && product.asin !in exactSearched
+            val canLot = product.asin !in lotSearched
+            // Alternate when both paths are useful, so exact-ID searches are
+            // retained even if the broad query found no profitable conversion.
+            val preferLot = quantityOnly || !canExact || (!foundQuantity && index % 2 == 0)
+            if (canLot && preferLot) {
+              lotSearched.add(product.asin)
+              discover("$broad lot", null, userMax, true)
+            } else if (canExact && barcode != null) {
+              exactSearched.add(product.asin)
+              discover("", barcode, directCeiling, false)
+            } else if (canLot) {
+              lotSearched.add(product.asin)
+              discover("$broad lot", null, userMax, true)
+            }
+          } else if (pass == 1 && !quantityOnly && barcode != null && (directHitsByAsin[product.asin] ?: 0) == 0) {
+            discover(broad, null, directCeiling, false)
+          }
         }
       }
       val rows = prioritizedReverseChecks(queued.values, limit, config.automatic)
@@ -4817,7 +5011,7 @@ private object ScanRuntime {
           catch (e: ScanStoppedException) { throw e }
           catch (e: CancellationException) { throw e }
           catch (e: Exception) {
-            ebayDetailErrors++
+            if (unavailableEbayListing(e)) staleListings++ else ebayDetailErrors++
             lastError = e.message.orEmpty().take(180)
             if (e is WorkerRequestException && e.throttled) haltReason = "eBay detail allowance reached."
             checked++
@@ -4913,7 +5107,7 @@ private object ScanRuntime {
       "Efficiency: $ebayAttempts eBay request attempts, ${(SystemClock.elapsedRealtime() - scanStartedAt) / 1000L}s elapsed, " +
       "${"%.1f".format(Locale.US, 100.0 * qualified.size / ebayAttempts.coerceAtLeast(1))} qualifying listings per 100 eBay attempts. " +
       (best?.let { "Best medium/high current net per Amazon pack: ${money(it.profitPerSale)}. " } ?: "") +
-      "$catalogErrors Amazon catalog errors, $pricingErrors Amazon pricing errors, $ebaySearchErrors eBay search errors, $ebayDetailErrors eBay detail errors." +
+      "$catalogErrors Amazon catalog errors, $pricingErrors Amazon pricing errors, $ebaySearchErrors eBay search errors, $ebayDetailErrors eBay detail errors, $staleListings ended/out-of-stock listings." +
       (if (connectionRetries > 0 || connectionPauses > 0) " $connectionRetries connection retries, $connectionPauses connection pauses." else "") +
       (if (rateRetries > 0 || ratePauses > 0) " $rateRetries eBay rate-limit retries, $ratePauses rate-limit pauses." else "") +
       (if (pricingNotice.isNotBlank()) " $pricingNotice" else "") +
@@ -5181,6 +5375,12 @@ private object ScanRuntime {
           } catch (e: CancellationException) {
             throw e
           } catch (e: Exception) {
+            if (unavailableEbayListing(e)) {
+              // An ended/missing listing cannot fall back to the old summary.
+              noMatch++
+              lastError = e.message.orEmpty().take(200)
+              continue
+            }
             detailErrors++
             waveRetry.add(candidateKey)
             lastError = e.message.orEmpty().take(200)
