@@ -343,31 +343,85 @@ private fun advanceDiscoveryRotation(context: Context, queries: List<DiscoveryQu
   edit.apply()
 }
 
-private fun reverseSeedPool(category: String, adaptive: Boolean): List<DiscoverySeed> =
-  if (adaptive) (profitDiscoverySeeds[category].orEmpty() + discoverySeeds.getValue(category) +
+private val reverseBulkSeeds = mapOf(
+  "Electronics" to listOf(
+    DiscoverySeed("Brother genuine toner", "58058"), DiscoverySeed("Canon genuine ink cartridge", "58058"),
+    DiscoverySeed("Energizer rechargeable batteries", "293"), DiscoverySeed("SanDisk USB flash drive", "293"),
+    DiscoverySeed("Anker USB cable", "293"), DiscoverySeed("Duracell AA batteries", "293")),
+  "Toys & Games" to listOf(
+    DiscoverySeed("Bicycle playing cards", "220"), DiscoverySeed("UNO card game", "220"),
+    DiscoverySeed("Hot Wheels sealed", "220"), DiscoverySeed("Melissa Doug reusable sticker book", "220"),
+    DiscoverySeed("Crayola washable markers", "220"), DiscoverySeed("Ravensburger puzzle", "220")),
+  "Tools & Home Improvement" to listOf(
+    DiscoverySeed("Command replacement strips", "159907"), DiscoverySeed("Bosch drill bits", "631"),
+    DiscoverySeed("3M sanding discs", "631"), DiscoverySeed("Scotch furniture pads", "159907"),
+    DiscoverySeed("Frost King weatherstrip", "159907"), DiscoverySeed("DeWalt sanding sheets", "631")),
+  "Home & Kitchen" to listOf(
+    DiscoverySeed("Brita replacement filters", "20625"), DiscoverySeed("Melitta coffee filters", "20625"),
+    DiscoverySeed("Swiffer refills", "11700"), DiscoverySeed("Bissell vacuum bags", "11700"),
+    DiscoverySeed("Scotch Brite sponges", "11700"), DiscoverySeed("Rubbermaid food containers", "20625")),
+  "Clothing & Shoes" to listOf(
+    DiscoverySeed("Gold Toe socks", "11450"), DiscoverySeed("Fruit of the Loom socks", "11450"),
+    DiscoverySeed("Dickies socks", "11450"), DiscoverySeed("Hanes socks", "11450"),
+    DiscoverySeed("Carhartt beanie", "11450"), DiscoverySeed("Dr Scholls insoles", "11450")),
+  "Sports & Outdoors" to listOf(
+    DiscoverySeed("Wilson tennis balls", "888"), DiscoverySeed("Franklin pickleball balls", "888"),
+    DiscoverySeed("Penn tennis balls", "888"), DiscoverySeed("Titleist golf balls", "888"),
+    DiscoverySeed("Tourna tennis overgrip", "888"), DiscoverySeed("Yonex shuttlecocks", "888")),
+  "Collectibles" to listOf(
+    DiscoverySeed("Hallmark keepsake ornaments", "1"), DiscoverySeed("Funko Pop boxed", "1"),
+    DiscoverySeed("Hallmark ornament boxed", "1"), DiscoverySeed("Department 56 ornament", "1"),
+    DiscoverySeed("Enesco figurine boxed", "1"), DiscoverySeed("Disney collectible figurine", "1")),
+  "Automotive" to listOf(
+    DiscoverySeed("Meguiars microfiber towel", "6028"), DiscoverySeed("3M automotive detailing pads", "6028"),
+    DiscoverySeed("FRAM cabin air filter", "6028"), DiscoverySeed("Bosch wiper blades", "6028"),
+    DiscoverySeed("Rain-X wiper blades", "6028"), DiscoverySeed("STP air filter", "6028")),
+  "Health & Beauty" to listOf(
+    DiscoverySeed("Dove bar soap", "26395"), DiscoverySeed("Colgate manual toothbrush", "26395"),
+    DiscoverySeed("Oral B replacement brush heads", "26395"), DiscoverySeed("Old Spice deodorant", "26395"),
+    DiscoverySeed("Burt Bees lip balm", "26395"), DiscoverySeed("Olay body wash", "26395")),
+  "Other" to listOf(
+    DiscoverySeed("Pilot G2 pens", "25298"), DiscoverySeed("Sharpie permanent markers", "25298"),
+    DiscoverySeed("Paper Mate ballpoint pens", "25298"), DiscoverySeed("Avery labels", "25298"),
+    DiscoverySeed("Pentel mechanical pencils", "25298"), DiscoverySeed("Post it notes", "25298"),
+    DiscoverySeed("Crayola colored pencils", "14339"), DiscoverySeed("Kong dog toy", "1281"))
+)
+private fun reverseSeedPool(category: String, adaptive: Boolean, quantityMode: Boolean): List<DiscoverySeed> =
+  if (adaptive && quantityMode) (reverseBulkSeeds[category].orEmpty() +
+    profitDiscoverySeeds[category].orEmpty() + discoverySeeds.getValue(category) +
+    extraDiscoverySeeds[category].orEmpty()).distinctBy { it.term.lowercase(Locale.US) }
+  else if (adaptive) (profitDiscoverySeeds[category].orEmpty() + discoverySeeds.getValue(category) +
     extraDiscoverySeeds[category].orEmpty()).distinctBy { it.term }
   else discoverySeeds.getValue(category) + extraDiscoverySeeds[category].orEmpty()
 
 // Amazon-first discovery starts from product-family keywords, never bulk-lot
 // marketing terms. Separate rotation and observations keep both modes independent.
 private fun reverseDiscoveryQueries(context: Context, categories: Set<String>, limit: Int,
-  adaptive: Boolean): List<DiscoveryQuery> {
+  adaptive: Boolean, quantityMode: Boolean): List<DiscoveryQuery> {
   val prefs = discoveryPrefs(context)
   val selected = productCategories.filter { it in categories && it in discoverySeeds }
   if (selected.isEmpty()) return emptyList()
-  val rotationCount = prefs.getInt("reverseRotation", 0) and Int.MAX_VALUE
+  val bulkFocused = adaptive && quantityMode
+  val rotationKey = if (bulkFocused) "reverseBulkRotation" else "reverseRotation"
+  val cursorPrefix = if (bulkFocused) "reverseBulkSeed" else "reverseSeed"
+  val rotationCount = prefs.getInt(rotationKey, 0) and Int.MAX_VALUE
   val rotation = rotationCount % selected.size
   val ordered = selected.drop(rotation) + selected.take(rotation)
-  val budget = minOf(20, maxOf(selected.size, (limit + 9) / 10))
+  // Spend more catalog searches across different families, not more pricing
+  // batches. Keep one family per chosen category before adding second families.
+  val extraFamilies = if (bulkFocused && limit >= 50) minOf(6, selected.size) else 0
+  val budget = minOf(20, maxOf(selected.size, (limit + 9) / 10 + extraFamilies))
   val groups = ordered.map { category ->
-    val seeds = reverseSeedPool(category, adaptive)
-    val cursor = (prefs.getInt("reverseSeed:$category", 0) and Int.MAX_VALUE) % seeds.size
+    val seeds = reverseSeedPool(category, adaptive, quantityMode)
+    val cursor = (prefs.getInt("$cursorPrefix:$category", 0) and Int.MAX_VALUE) % seeds.size
     val queries = (seeds.drop(cursor) + seeds.take(cursor)).map { DiscoveryQuery(it.term, category, it.categoryId) }
     if (!adaptive || rotationCount % 3 == 2) queries else {
       val learned = queries.filter { profitYield(context, "reverse|${discoveryKey(it)}").proven }
         .sortedByDescending { profitYield(context, "reverse|${discoveryKey(it)}").score }
-      // One proven stream followed by fresh rotation prevents permanent lock-in.
-      (learned.take(1) + queries).distinctBy { discoveryKey(it) }
+      // Quantity discovery always explores the rotating family first. A proven
+      // family can earn a second slot, never the only slot in a category.
+      if (bulkFocused) (queries.take(1) + learned.take(1) + queries).distinctBy { discoveryKey(it) }
+      else (learned.take(1) + queries).distinctBy { discoveryKey(it) }
     }
   }
   val result = mutableListOf<DiscoveryQuery>()
@@ -379,14 +433,25 @@ private fun reverseDiscoveryQueries(context: Context, categories: Set<String>, l
   }
   return result
 }
-private fun advanceReverseDiscovery(context: Context, queries: List<DiscoveryQuery>, adaptive: Boolean) {
+private fun advanceReverseDiscovery(context: Context, queries: List<DiscoveryQuery>, adaptive: Boolean,
+  quantityMode: Boolean) {
   val prefs = discoveryPrefs(context)
   val edit = prefs.edit()
-  edit.putInt("reverseRotation", ((prefs.getInt("reverseRotation", 0) and Int.MAX_VALUE) + 1) % 100_000)
+  val bulkFocused = adaptive && quantityMode
+  val rotationKey = if (bulkFocused) "reverseBulkRotation" else "reverseRotation"
+  val cursorPrefix = if (bulkFocused) "reverseBulkSeed" else "reverseSeed"
+  edit.putInt(rotationKey, ((prefs.getInt(rotationKey, 0) and Int.MAX_VALUE) + 1) % 100_000)
   for ((category, group) in queries.groupBy { it.category }) {
-    val cycle = reverseSeedPool(category, adaptive).size
-    val old = (prefs.getInt("reverseSeed:$category", 0) and Int.MAX_VALUE) % cycle
-    edit.putInt("reverseSeed:$category", (old + group.size) % cycle)
+    val seeds = reverseSeedPool(category, adaptive, quantityMode)
+    val cycle = seeds.size
+    val old = (prefs.getInt("$cursorPrefix:$category", 0) and Int.MAX_VALUE) % cycle
+    // Advance over the contiguous seeds actually visited. A learned family
+    // inserted from elsewhere must not skip an unsearched rotating seed.
+    val visited = group.map { it.keyword }.toSet()
+    val advance = if (bulkFocused) (0 until cycle)
+      .takeWhile { seeds[(old + it) % cycle].term in visited }.size.coerceAtLeast(1)
+      else group.size
+    edit.putInt("$cursorPrefix:$category", (old + advance) % cycle)
   }
   edit.apply()
 }
@@ -4664,8 +4729,35 @@ private fun reverseSummaryScore(listing: EbayListing, target: ReverseTarget, qua
     (if (quantityMode && estimate.room > 0.0 && estimate.certainQuantity &&
       (estimate.sales > 1 || estimate.allocation < 1.0)) 15.0 else 0.0)
 }
+private val reverseBulkHint = Regex("""\b(?:bulk|lots?|wholesale|cases?|cartons?|dozens?)\b""", RegexOption.IGNORE_CASE)
+
+// This is permission to spend a detail request, NOT a quantity estimate.
+// A count must still be confirmed by full listing data and final matching.
+private fun reverseNeedsBulkDetail(listing: EbayListing, target: ReverseTarget,
+  a: ReverseIdentity, b: ReverseIdentity): Boolean {
+  if (listing.quantityEvidence.count != null || listing.quantityEvidence.conflict ||
+      knownMixedOrUncertainLot(listing) || mixedLot.containsMatchIn(listing.title) ||
+      !reverseBulkHint.containsMatchIn(listing.title) || !reverseHasPhysicalPack(target.product) ||
+      reverseSummaryVariantMismatch(listing, target.product) ||
+      !reverseRelatedSummary(a, b) || !titleCorroboratesIdentity(listing, target.product)) return false
+  if (b.brand.isBlank() || (a.brand != b.brand &&
+      !(a.brand.isBlank() && titleNamesBrand(listing.title, target.product.brand)))) return false
+  // Bound speculative reviews to listings that could plausibly reach the
+  // configured minimum within 48 retail packs. Never assume those packs exist.
+  val ceiling = target.economics.ceilingPerPack
+  val beforePurchase = target.economics.beforePurchasePerPack
+  val knownCost = listing.price + (listing.shipping ?: 0.0) + (listing.importCost ?: 0.0)
+  if (ceiling <= 0.0 || beforePurchase <= 0.0 || !knownCost.isFinite()) return false
+  return maxOf(knownCost / ceiling,
+    (knownCost + target.economics.requiredLotProfit) / beforePurchase) <= 48.0
+}
+
+private fun reverseIsBulkPlan(estimate: ReverseSummaryEconomics): Boolean =
+  estimate.certainQuantity && estimate.sales > 0 && (estimate.sales > 1 || estimate.allocation < 1.0)
+
 private data class ReverseCheck(val listing: EbayListing, val target: ReverseTarget,
-  val score: Double, val promising: Boolean, val quantityCandidate: Boolean)
+  val score: Double, val promising: Boolean, val quantityCandidate: Boolean,
+  val needsBulkDetail: Boolean = false)
 
 private class ReverseDiagnostics {
   val summaryLargerLots = mutableSetOf<String>()
@@ -4712,6 +4804,8 @@ private fun prioritizedReverseChecks(candidates: Collection<ReverseCheck>, limit
   val explorationCounts = mutableMapOf<String, Int>()
   val promising = ranked.filter { it.promising }
   val exploration = ranked.filterNot { it.promising }
+  val bulkReview = if (automatic && quantityMode) ranked.filter { it.needsBulkDetail && !it.promising }
+    else emptyList()
 
   // An initial per-ASIN soft cap in an automatic scan prevents six near-identical
   // regular listings crowding out other ASINs. Quantity plans get a separate
@@ -4746,7 +4840,11 @@ private fun prioritizedReverseChecks(candidates: Collection<ReverseCheck>, limit
   // pack size, clearer title or a better shipping quote in full details.
   val explorationReserve = minOf(limit - selected.size, maxOf(1, limit / (if (automatic) 5 else 3)))
   addDiverse(promising, (limit - selected.size - explorationReserve).coerceAtLeast(0))
-  addDiverse(exploration, explorationReserve, exploratory = true)
+  // Give credible bulk ambiguity priority in half of the exploration
+  // reserve before generic weak summaries. No new network budget.
+  val beforeBulkReview = selected.size
+  addDiverse(bulkReview, minOf(explorationReserve, maxOf(1, explorationReserve / 2)), exploratory = true)
+  addDiverse(exploration, explorationReserve - (selected.size - beforeBulkReview), exploratory = true)
   addDiverse(promising, limit - selected.size)
   // After diverse coverage, use remaining capacity on promising rows rather
   // than ending early solely due to a per-ASIN soft cap. Keep strong bulk
@@ -4910,6 +5008,15 @@ private object ScanRuntime {
     var queuedSummaryCount = 0
     var promisingQuantitySummaries = 0
     var checkedQuantityCandidates = 0
+    var uncertainBulkQueued = 0
+    var uncertainBulkChecked = 0
+    var confirmedPackSampled = 0
+    var confirmedPackTargets = 0
+    var searchedTargetCount = 0
+    var bulkFocusedSearches = 0
+    var largerLotFunnel = ""
+    var pilotBenchmark = ""
+    val researchedTargets = mutableSetOf<String>()
     var rateRetries = 0
     var ratePauses = 0
     var unknownShipping = 0
@@ -5008,7 +5115,7 @@ private object ScanRuntime {
       if (capabilities.optInt("shippingContextVersion", 0) < 1)
         throw IllegalStateException("Deploy the shipping-context Worker before scanning.")
       if (capabilities.optInt("feeEstimationVersion", 0) < 1) throw IllegalStateException("Deploy the FBA fees Worker before scanning.")
-      if (config.automatic) advanceReverseDiscovery(context, config.queries, config.adaptiveDiscovery)
+      if (config.automatic) advanceReverseDiscovery(context, config.queries, config.adaptiveDiscovery, config.quantityMode)
       val groups = mutableListOf<List<ReverseCatalogCandidate>>()
       // Distinct product families are sampled first; do not assume a product's
       // search rank or high list price is evidence of demand or profit.
@@ -5033,7 +5140,9 @@ private object ScanRuntime {
             }
           }
           val eligible = products.filter { reverseCatalogEligible(it, criteria) }
-            .sortedWith(compareBy<AmazonProduct> { if (config.adaptiveDiscovery && it.asin in recentAsins) 1 else 0 }
+            .sortedWith(compareBy<AmazonProduct> {
+              if (config.automatic && config.adaptiveDiscovery && config.quantityMode && !reverseHasPhysicalPack(it)) 1 else 0
+            }.thenBy { if (config.adaptiveDiscovery && it.asin in recentAsins) 1 else 0 }
               .thenByDescending { (if (config.adaptiveDiscovery) reverseCatalogPriority(it) else reverseCatalogEvidence(it).toDouble()) +
                 (if (config.quantityMode && reverseHasPhysicalPack(it)) 3.0 else 0.0) })
           eligible.forEach { allCatalogAsins.add(it.asin) }
@@ -5060,6 +5169,7 @@ private object ScanRuntime {
         else previousAmazonCap
       val sample = balancedReverseCatalog(groups, amazonCap)
       sampled = sample.size
+      confirmedPackSampled = sample.count { reverseHasPhysicalPack(it.product) }
       val targets = mutableListOf<ReverseTarget>()
       // Price the bounded product sample in the existing batches of at most 20,
       // preserving the shared SP-API pacing and retry rules.
@@ -5104,6 +5214,14 @@ private object ScanRuntime {
       }
       pricingStage = false
       val targetByAsin = targets.associateBy { it.product.asin }
+      confirmedPackTargets = targets.count { reverseHasPhysicalPack(it.product) }
+      val benchmarkAsin = "B002FYCICW" // Pilot G2 regression benchmark; no special ranking or requests.
+      if (config.automatic) pilotBenchmark = when {
+        benchmarkAsin in targetByAsin -> "priced with buying room"
+        sample.any { it.product.asin == benchmarkAsin } -> "sampled, no usable price/buying room"
+        benchmarkAsin in allCatalogAsins -> "eligible, not sampled"
+        else -> "not in eligible catalog results"
+      }
       val products = groups.flatten().map { it.product }.distinctBy { it.asin }
       // Search first, then spend detail calls on the highest-potential unique
       // listings across families, not a fixed number of weak results per ASIN.
@@ -5134,7 +5252,7 @@ private object ScanRuntime {
       for (pass in 0..5) {
         // First round reaches diverse ASINs. Subsequent rounds prioritize
         // confirmed physical pack sizes with no promising quantity hit yet.
-        val passTargets = if (pass > 0 && config.quantityMode) orderedTargets.sortedWith(
+        val passTargets = if (config.quantityMode && (pass > 0 || (config.automatic && config.adaptiveDiscovery))) orderedTargets.sortedWith(
           compareByDescending<ReverseTarget> { reverseHasPhysicalPack(it.product) }
             .thenBy { (quantityHitsByAsin[it.product.asin] ?: 0) > 0 }) else orderedTargets
         for ((index, target) in passTargets.withIndex()) {
@@ -5160,9 +5278,13 @@ private object ScanRuntime {
                 ebayQueries++
                 if (code != null) exactSearches++
                 if (bulk) lotSearches++
-                ebayRequest(label) { searchEbayPage(query, DISCOVERY_PAGE_SIZE, 0,
+                // A larger first page for automatic bulk searches increases
+                // candidate coverage without adding eBay requests or detail calls.
+                val pageSize = if (config.automatic && config.adaptiveDiscovery && bulk) 30 else DISCOVERY_PAGE_SIZE
+                ebayRequest(label) { searchEbayPage(query, pageSize, 0,
                   reverse = true, gtin = code, maxPrice = max, deliveryZip = config.deliveryZip) }.also { searchCache[cacheKey] = it }
               }
+              researchedTargets.add(product.asin)
               processedAsins.add(product.asin)
               var promising = 0
               for (listing in page.listings) {
@@ -5227,18 +5349,30 @@ private object ScanRuntime {
                   if (estimate.sales > 1 || estimate.allocation < 1.0)
                     quantityHitsByAsin[other.product.asin] = (quantityHitsByAsin[other.product.asin] ?: 0) + 1
                 }
-                val bestTarget = viable.ifEmpty { plausible }.maxByOrNull {
+                val bulkViable = if (config.automatic && config.adaptiveDiscovery && config.quantityMode)
+                  viable.filter { reverseIsBulkPlan(reverseSummaryEconomics(listing, it, true)) } else emptyList()
+                val uncertainBulk = if (config.automatic && config.adaptiveDiscovery && config.quantityMode && !isPromising)
+                  plausible.filter { reverseNeedsBulkDetail(listing, it, identity, identities.getValue(it.product.asin)) }
+                  else emptyList()
+                val targetPool = bulkViable.ifEmpty { viable.ifEmpty { uncertainBulk.ifEmpty { plausible } } }
+                val bestTarget = targetPool.maxByOrNull {
                   reverseSummaryScore(listing, it, config.quantityMode, identity, identities.getValue(it.product.asin))
                 } ?: continue
-                val score = reverseSummaryScore(listing, bestTarget, config.quantityMode, identity, identities.getValue(bestTarget.product.asin))
-                if (score <= -1000.0) continue
                 val estimate = reverseSummaryEconomics(listing, bestTarget, config.quantityMode)
-                val quantityCandidate = config.quantityMode && estimate.certainQuantity &&
-                  (estimate.sales > 1 || estimate.allocation < 1.0) && estimate.sales > 0
+                val needsBulkDetail = !isPromising && bestTarget in uncertainBulk
+                val score = reverseSummaryScore(listing, bestTarget, config.quantityMode, identity, identities.getValue(bestTarget.product.asin)) +
+                  (if (needsBulkDetail) 12.0 else 0.0)
+                if (score <= -1000.0) continue
+                val quantityCandidate = config.quantityMode && reverseIsBulkPlan(estimate)
                 val old = queued[key]
+                val bulkPreferred = config.automatic && config.adaptiveDiscovery && config.quantityMode
                 if (old == null || (isPromising && !old.promising) ||
-                    (isPromising == old.promising && score > old.score))
-                  queued[key] = ReverseCheck(listing, bestTarget, score, isPromising, quantityCandidate)
+                    (isPromising == old.promising && (
+                      (bulkPreferred && isPromising && quantityCandidate && !old.quantityCandidate) ||
+                      (needsBulkDetail && !old.needsBulkDetail && !isPromising) ||
+                      (score > old.score && !(bulkPreferred && isPromising && old.quantityCandidate && !quantityCandidate) &&
+                       !(old.needsBulkDetail && !needsBulkDetail && !isPromising)))))
+                  queued[key] = ReverseCheck(listing, bestTarget, score, isPromising, quantityCandidate, needsBulkDetail)
                 if (isPromising) promising++
               }
               candidateCount = minOf(limit, queued.size)
@@ -5261,10 +5395,24 @@ private object ScanRuntime {
           val bulkEligible = config.quantityMode && knownPack && variant.isNotBlank()
           val asin = product.asin
           if (bulkEligible) {
+            // With a lot minimum that consumes most of the value of one pack,
+            // an ordinary exact-pack listing is unlikely to be worthwhile.
+            // Lead with a bulk term on automatic scans and use the usual
+            // variant keyword on the next pass. Manual mode remains unchanged.
+            // Keep an unqualified variant search first for roughly one third
+            // of eligible targets, so lots without the word "lot" still surface.
+            val leadWithLot = config.automatic && config.adaptiveDiscovery &&
+              target.economics.requiredLotProfit > 0.0 &&
+              target.economics.requiredLotProfit >= target.economics.beforePurchasePerPack / 2.0 &&
+              (asin.hashCode() and Int.MAX_VALUE) % 3 != 0
             when (pass) {
-              0 -> if (broadSearched.add(asin)) discover(variant, null, userMax, true)
-              1 -> if ((quantityHitsByAsin[asin] ?: 0) == 0 && broad.isNotBlank() && broad != variant &&
-                fallbackSearched.add(asin)) discover(broad, null, userMax, true)
+              0 -> if (leadWithLot && lotSearched.add(asin)) {
+                bulkFocusedSearches++
+                discover("$variant lot", null, userMax, true)
+              } else if (broadSearched.add(asin)) discover(variant, null, userMax, true)
+              1 -> if (leadWithLot && broadSearched.add(asin)) discover(variant, null, userMax, true)
+                else if ((quantityHitsByAsin[asin] ?: 0) == 0 && broad.isNotBlank() && broad != variant &&
+                  fallbackSearched.add(asin)) discover(broad, null, userMax, true)
                 else if (lotSearched.add(asin)) discover("$variant lot", null, userMax, true)
               2 -> if (!quantityOnly && barcode != null && directCeiling >= 0.01 && exactSearched.add(asin))
                 discover("", barcode, directCeiling, false)
@@ -5290,9 +5438,26 @@ private object ScanRuntime {
           }
         }
       }
+      searchedTargetCount = researchedTargets.size
+      if (config.automatic && benchmarkAsin in researchedTargets) pilotBenchmark = "sampled, priced and eBay searched"
       val rows = prioritizedReverseChecks(queued.values, limit, config.automatic, config.quantityMode)
       queuedSummaryCount = queued.size
       promisingQuantitySummaries = queued.values.count { it.promising && it.quantityCandidate }
+      uncertainBulkQueued = queued.values.count { it.needsBulkDetail }
+      // The larger-lot diagnostics are based on the originating target and
+      // can overlap across searches. Break down unique listings at the final
+      // queue stage without claiming a raw lot count proves profitability.
+      val larger = diagnostics.summaryLargerLots
+      val largerQueued = larger.count { it in queued }
+      val largerSelected = rows.count { listingKey(it.listing) in larger }
+      val largerPromising = larger.count { queued[it]?.let { row -> row.promising && row.quantityCandidate } == true }
+      val largerPriceSkipped = larger.count { it !in queued && it in economicSkippedKeys && it !in diagnostics.incompatiblePackSkipped }
+      val largerPackSkipped = larger.count { it !in queued && it in diagnostics.incompatiblePackSkipped }
+      val largerRoleSkipped = larger.count { it !in queued && it !in economicSkippedKeys && it in diagnostics.accessoryHostSkipped }
+      val largerOther = (larger.size - largerQueued - largerPriceSkipped - largerPackSkipped - largerRoleSkipped).coerceAtLeast(0)
+      largerLotFunnel = "Larger-lot funnel: ${larger.size} observed, $largerQueued queued ($largerPromising promising bulk), " +
+        "$largerSelected selected; $largerPriceSkipped price-pruned, $largerPackSkipped incompatible-pack, " +
+        "$largerRoleSkipped accessory conflict, $largerOther other exclusions. "
       candidateCount = rows.size
       for (row in rows) {
           if (stopRequested || haltReason.isNotBlank() || checked >= limit) break
@@ -5302,6 +5467,7 @@ private object ScanRuntime {
           if (!checkedKeys.add(key)) continue
           diagnostics.checkedTargetAsins.add(row.target.product.asin)
           if (row.quantityCandidate) checkedQuantityCandidates++
+          if (row.needsBulkDetail) uncertainBulkChecked++
           searchMessage = "Amazon-first · verifying ${checked + 1}/${rows.size}: ${summary.title}"
           val listing = try { ebayRequest("Verifying eBay listing ${checked + 1}") { fetchEbayDetails(summary, config.deliveryZip) } }
           catch (e: ScanStoppedException) { throw e }
@@ -5469,7 +5635,12 @@ private object ScanRuntime {
       (if (criteria?.useMinimumLotProfit == true) "Scan-start minimum full-lot profit: ${money(criteria.lotProfitThreshold())}. " else "") +
       "Current-price funnel: ${matchedKeys.size} matched unique listings; ${uniquePositive.size} positive after full-lot cost; " +
       "${qualified.size} listings meet scan-start profit criteria (${confident.size} medium/high), $qualifiedProducts unique Amazon products. " +
-      "Quantity discovery: $promisingQuantitySummaries promising bulk summaries queued, $checkedQuantityCandidates likely bulk comparisons checked. " +
+      "Discovery coverage: $confirmedPackSampled sampled ASINs with explicit pack counts, $confirmedPackTargets priced with buying room, " +
+      "$searchedTargetCount targets searched, $bulkFocusedSearches lot-first targets. " +
+      (if (pilotBenchmark.isNotBlank()) "Pilot benchmark B002FYCICW: $pilotBenchmark. " else "") +
+      "Quantity discovery: $promisingQuantitySummaries promising bulk summaries queued, $checkedQuantityCandidates likely bulk comparisons checked; " +
+      "$uncertainBulkQueued uncertain bulk summaries queued, $uncertainBulkChecked checked for missing counts. " +
+      largerLotFunnel +
       "Quantity comparisons: ${quantityMatched.size} matched, $quantityPositive positive after full-lot cost, " +
       "${quantityMatched.size - quantityPositive} without positive full-lot profit, ${scannerResults.count { it.quantityPlan != null }} meet scan-start profit criteria. " +
       "${visible.map { listingKey(it.ebay) }.distinct().size} unique eBay listings across $visibleProducts visible Amazon products at scan start. " +
@@ -5481,7 +5652,7 @@ private object ScanRuntime {
       (if (connectionRetries > 0 || connectionPauses > 0) " $connectionRetries connection retries, $connectionPauses connection pauses." else "") +
       (if (rateRetries > 0 || ratePauses > 0) " $rateRetries eBay rate-limit retries, $ratePauses rate-limit pauses." else "") +
       (if (pricingNotice.isNotBlank()) " $pricingNotice" else "") +
-      (if (searchedFamilies.isNotEmpty()) " Families: ${searchedFamilies.take(16).joinToString(" · ")}." else "") +
+      (if (searchedFamilies.isNotEmpty()) " Families: ${searchedFamilies.take(20).joinToString(" · ")}." else "") +
       (if (historyWarning.isNotBlank()) " $historyWarning." else "") +
       (if (lastError.isNotBlank()) " Last error: $lastError" else "")
   }
@@ -7019,7 +7190,7 @@ class MainActivity : ComponentActivity() {
                         if (includeQuantityMatches) CompactCheck("Quantity-adjusted results only", quantityOnly, { quantityOnly = it })
                         if (automaticMode) Row(verticalAlignment = Alignment.CenterVertically) {
                           CompactCheck("Profit-focused discovery", adaptiveDiscovery, { adaptiveDiscovery = it }, !scanning, Modifier.weight(1f))
-                          HelpTip("Profit-focused discovery", if (amazonFirst) "Prioritizes identifiable Amazon products, buying room and plausible bulk offers. Rotates product families and recently sampled ASINs, ranks promising eBay summaries before full detail requests and pauses on eBay rate limits. Results use the entered cost estimates, not guaranteed demand or sales." else "Search more specific product families and bulk lots, prioritize lower landed unit costs within a keyword, and learn from positive current net profit and full-lot cash surplus. At least one third of candidate slots remain available for exploration when past winners exist. Turn off to use standard category discovery. No profit or sale is guaranteed.")
+                          HelpTip("Profit-focused discovery", if (amazonFirst) "Prioritizes identifiable Amazon products, explicit pack sizes and buying room. Rotates a wider range of product families; uses a bounded bulk-focused search and review budget before spending full detail requests. Unknown counts never qualify until verified. Pauses on eBay rate limits. Results use the entered cost estimates, not guaranteed demand or sales." else "Search more specific product families and bulk lots, prioritize lower landed unit costs within a keyword, and learn from positive current net profit and full-lot cash surplus. At least one third of candidate slots remain available for exploration when past winners exist. Turn off to use standard category discovery. No profit or sale is guaranteed.")
                         }
                         HorizontalDivider()
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -7083,7 +7254,7 @@ class MainActivity : ComponentActivity() {
                         val continuousTarget = !amazonFirst && targetScanMode
                         val limit = if (continuousTarget) targetRoundSize else scanLimit
                         val quantityMode = includeQuantityMatches
-                        val queries = if (mode && amazonFirst) reverseDiscoveryQueries(context, selectedCategories, limit, adaptiveDiscovery)
+                        val queries = if (mode && amazonFirst) reverseDiscoveryQueries(context, selectedCategories, limit, adaptiveDiscovery, quantityMode)
                           else if (mode) automaticDiscovery(context, selectedCategories, limit, quantityMode,
                             completeCycle = continuousTarget, profitMode = adaptiveDiscovery)
                           else listOf(DiscoveryQuery(productSearch.trim(), "Other"))
