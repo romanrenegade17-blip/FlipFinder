@@ -1714,7 +1714,7 @@ private suspend fun searchAmazonPath(
       .filter { modelValue(it).isNotBlank() }.distinctBy { modelValue(it) }
     val model = models.firstOrNull().orEmpty()
     val size = attributeValues(item, "size").firstOrNull().orEmpty()
-    val quantityEvidence = resolveQuantityEvidence(title,
+    val quantityEvidence = resolveAmazonQuantityEvidence(title,
       attributeValues(item, "number_of_items", "item_package_quantity")
         .mapNotNull { positiveInteger(it) }, size)
     val quantity = quantityEvidence.count
@@ -1952,6 +1952,34 @@ private fun resolveQuantityEvidence(title: String, structured: List<Int>,
   return QuantityEvidence(count, textConfirmed = count != null && count in named)
 }
 
+// Amazon size variants commonly distinguish the pieces inside a retail
+// package from the number of packages, e.g. "4 Count (Pack of 1)".
+// Resolve only this explicit nested syntax where one factor is one. Never
+// apply it to eBay, or to unrelated contradictory single/multi-unit claims.
+private val amazonRetailCount = Regex(
+  """\b($QUANTITY_TOKEN)\s*[-‐‑– ]?\s*(?:counts?|ct|packs?|pks?)\s*\(\s*pack\s+of\s+($QUANTITY_TOKEN)\s*\)""",
+  RegexOption.IGNORE_CASE)
+private fun amazonRetailCountAmbiguous(text: String): Boolean =
+  amazonRetailCount.findAll(text).any {
+    val inside = countToken(it.groupValues[1])
+    val packages = countToken(it.groupValues[2])
+    inside == null || packages == null || (inside > 1 && packages > 1)
+  }
+private fun normalizedAmazonCountText(text: String): String =
+  amazonRetailCount.replace(text) {
+    val inside = countToken(it.groupValues[1])
+    val packages = countToken(it.groupValues[2])
+    if (inside != null && packages != null && (inside == 1 || packages == 1))
+      "${maxOf(inside, packages)} count" else it.value
+  }
+private fun resolveAmazonQuantityEvidence(title: String, structured: List<Int>,
+  size: String = ""): QuantityEvidence {
+  if (amazonRetailCountAmbiguous(title) || amazonRetailCountAmbiguous(size))
+    return QuantityEvidence(null, true)
+  return resolveQuantityEvidence(normalizedAmazonCountText(title), structured,
+    normalizedAmazonCountText(size))
+}
+
 private val soldQuantityPrefix = Regex(
   """\b(?:you\s+(?:will\s+)?receive|(?:this|the)\s+(?:listing|lot|sale)\s+(?:is\s+for|includes?|contains?)|(?:package|lot)\s+(?:includes?|contains?)|quantity\s+included)\s*[:=-]?\s*""",
   RegexOption.IGNORE_CASE)
@@ -2025,15 +2053,16 @@ private fun stripQuantity(title: String, removeLeading: Boolean = true): String 
     .replace(Regex("""\s+"""), " ").trim(' ', '-', ',', ':', '(', ')')
 }
 private fun AmazonProduct.quantityPlanTitleCount(): Int? =
-  if (ambiguousQuantityText(title)) null else explicitCounts(title).singleOrNull()
+  if (amazonRetailCountAmbiguous(title) || ambiguousQuantityText(title)) null
+  else explicitCounts(normalizedAmazonCountText(title)).singleOrNull()
 
 // A catalog "1" often means one retail box. Repacking lots needs a physical
 // count in the Amazon title or size, not just item_package_quantity=1.
-private fun AmazonProduct.explicitPhysicalPackCount(): Int? {
-  if (ambiguousQuantityText(title) || ambiguousQuantityText(size)) return null
-  val counts = explicitCounts(title) + explicitCounts(size, includeLeading = false)
-  return counts.singleOrNull()
-}
+// Use the same Amazon-only nesting rule as the initial catalog parser.
+private fun AmazonProduct.explicitPhysicalPackCount(): Int? =
+  resolveAmazonQuantityEvidence(title, emptyList(), size).let {
+    if (!it.conflict && it.textConfirmed) it.count else null
+  }
 
 private fun quantityWords(title: String): Set<String> =
   meaningfulTitle(stripQuantity(title)).filterNot {
@@ -4726,15 +4755,19 @@ private fun reverseSummaryVariantMismatch(listing: EbayListing, product: AmazonP
   return colorsA.isNotEmpty() && colorsB.isNotEmpty() && colorsA.intersect(colorsB).isEmpty()
 }
 
-private fun reverseCatalogEligible(product: AmazonProduct, criteria: ResultCriteria?): Boolean {
-  if (!product.asin.matches(Regex("[A-Z0-9]{10}")) || product.isParent ||
-      product.quantityEvidence.conflict || alternativeListing(product.title, product.brand) ||
-      choiceListing(product.title) || excludedResearchTitle(product.title)) return false
+private fun reverseCatalogRejection(product: AmazonProduct, criteria: ResultCriteria?): String? {
+  if (!product.asin.matches(Regex("[A-Z0-9]{10}"))) return "invalid ASIN"
+  if (product.isParent) return "parent variation"
+  if (product.quantityEvidence.conflict) return "conflicting Amazon physical count"
+  if (alternativeListing(product.title, product.brand)) return "alternative product"
+  if (choiceListing(product.title)) return "ambiguous variation"
+  if (excludedResearchTitle(product.title)) return "excluded product"
   val rank = product.rank
   if (criteria != null && criteria.useRankFilter && (rank == null || rank >
-      (positiveInteger(criteria.maxRank) ?: 100000))) return false
-  return reverseBarcode(product) != null || (knownValue(product.brand).isNotBlank() &&
-    (modelValue(product.model).isNotBlank() || meaningfulTitle(product.title).size >= 3))
+      (positiveInteger(criteria.maxRank) ?: 100000))) return "rank filter"
+  if (reverseBarcode(product) != null || (knownValue(product.brand).isNotBlank() &&
+      (modelValue(product.model).isNotBlank() || meaningfulTitle(product.title).size >= 3))) return null
+  return "insufficient catalog identity"
 }
 private fun reverseCatalogEvidence(product: AmazonProduct): Int =
   (if (reverseBarcode(product) != null) 8 else 0) +
@@ -5168,6 +5201,11 @@ private object ScanRuntime {
     var checked = 0
     var sampled = 0
     var eligibleCatalog = 0
+    var usablePricedTargets = 0
+    val decodedCatalogAsins = mutableSetOf<String>()
+    val rejectedCatalog = linkedMapOf<String, MutableSet<String>>()
+    val catalogRejectionExamples = linkedMapOf<String, String>()
+    val searchBlockedTargets = linkedMapOf<String, String>()
     var lastError = ""
     var haltReason = ""
     var pricingNotice = ""
@@ -5278,8 +5316,19 @@ private object ScanRuntime {
               searchMessage = "$label — $it"
             }
           }
-          val eligible = products.filter { reverseCatalogEligible(it, criteria) }
-            .sortedWith(compareBy<AmazonProduct> {
+          decodedCatalogAsins.addAll(products.map { it.asin })
+          val eligible = products.filter { product ->
+            val reason = reverseCatalogRejection(product, criteria)
+            if (reason != null) {
+              rejectedCatalog.getOrPut(reason) { mutableSetOf() }.add(product.asin)
+              if (!config.automatic && catalogRejectionExamples.size < 5) {
+                val sizeDetail = if (reason == "conflicting Amazon physical count" && product.size.isNotBlank())
+                  " (size: ${product.size.take(70)})" else ""
+                catalogRejectionExamples[product.asin] = "${product.asin}: $reason$sizeDetail"
+              }
+            }
+            reason == null
+          }.sortedWith(compareBy<AmazonProduct> {
               if (config.automatic && config.adaptiveDiscovery && config.quantityMode && !reverseHasPhysicalPack(it)) 1 else 0
             }.thenBy { if (config.adaptiveDiscovery && it.asin in recentAsins) 1 else 0 }
               .thenByDescending { (if (config.adaptiveDiscovery) reverseCatalogPriority(it) else reverseCatalogEvidence(it).toDouble()) +
@@ -5353,6 +5402,7 @@ private object ScanRuntime {
       }
       pricingStage = false
       val targetByAsin = targets.associateBy { it.product.asin }
+      usablePricedTargets = targets.size
       confirmedPackTargets = targets.count { reverseHasPhysicalPack(it.product) }
       val benchmarkAsin = "B002FYCICW" // Pilot G2 regression benchmark; no special ranking or requests.
       if (config.automatic) pilotBenchmark = when {
@@ -5550,6 +5600,17 @@ private object ScanRuntime {
           val knownPack = reverseHasPhysicalPack(product)
           val bulkEligible = config.quantityMode && knownPack && variant.isNotBlank()
           val asin = product.asin
+          if (pass == 0 && !bulkEligible) {
+            val reason = when {
+              quantityOnly -> "quantity-only mode requires a confirmed Amazon pack"
+              directCeiling < 0.01 -> if (config.quantityMode && !knownPack)
+                "Amazon physical pack unknown; single-pack buying ceiling below \$0.01"
+              else "single-pack buying ceiling below \$0.01; no bulk search available under current settings"
+              barcode == null && variant.isBlank() -> "no usable eBay search identity"
+              else -> null
+            }
+            if (reason != null) searchBlockedTargets[asin] = reason
+          }
           if (bulkEligible) {
             // With a lot minimum that consumes most of the value of one pack,
             // an ordinary exact-pack listing is unlikely to be worthwhile.
@@ -5785,6 +5846,14 @@ private object ScanRuntime {
     searchMessage = (if (stopRequested) "Scan stopped." else if (haltReason.isNotBlank()) "Scan ended early: $haltReason" else "Scan finished.") +
       " Amazon-first · $amazonCatalogSearches catalog searches, $eligibleCatalog eligible unique ASINs, $sampled sampled ($priceBatches pricing batches), " +
       "$pricedAsins live offers, $withoutOffer without a current offer, $noBuyingRoom without buying room. " +
+      "Catalog screening: ${decodedCatalogAsins.size} decoded ASINs, $usablePricedTargets usable priced targets. " +
+      (if (rejectedCatalog.isNotEmpty()) "Catalog exclusions: " +
+        rejectedCatalog.entries.joinToString(" · ") { "${it.key}: ${it.value.size}" } + ". " else "") +
+      (if (catalogRejectionExamples.isNotEmpty() && ebayQueries == 0)
+        "Catalog examples: ${catalogRejectionExamples.values.joinToString(" | ")}. " else "") +
+      (if (searchBlockedTargets.isNotEmpty()) "Pre-search exclusions: " +
+        searchBlockedTargets.values.groupingBy { it }.eachCount().entries.joinToString(" · ") { "${it.key}: ${it.value}" } +
+        (if (!config.automatic && ebayQueries == 0) " [${searchBlockedTargets.keys.take(5).joinToString(", ")}]" else "") + ". " else "") +
       "$ebayQueries eBay searches ($exactSearches exact barcode, $lotSearches bulk/quantity), ${summaryKeys.size} unique eBay summaries, " +
       "$checked of $candidateCount queued listings checked (cap $limit), $skippedSummary unsuitable summaries skipped, ${diagnostics.accessoryHostSkipped.count { it !in checkedKeys }} accessory/host conflict summaries skipped, ${economicSkippedKeys.count { it !in checkedKeys && it !in diagnostics.incompatiblePackSkipped }} impossible-price summaries skipped, ${diagnostics.incompatiblePackSkipped.count { it !in checkedKeys }} incompatible-pack summaries skipped, ${maxOf(0, queuedSummaryCount - candidateCount)} summaries not selected by score/diversity limits, $reusedSearches searches reused. " +
       "$identityRejected identity/condition or unpriced-match rejections. Shipping to ZIP ${config.deliveryZip}: " +
