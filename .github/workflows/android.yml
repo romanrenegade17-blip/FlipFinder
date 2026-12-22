@@ -7,6 +7,9 @@ on:
       - 'FlipFinderAndroid/**'
       - '.github/workflows/android.yml'
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -29,8 +32,65 @@ jobs:
       - name: Build APK
         run: gradle -p FlipFinderAndroid :app:assembleDebug --stacktrace --info
 
+      - name: Sign APK with permanent FlipFinder key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.FLIPFINDER_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.FLIPFINDER_KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$KEYSTORE_PASSWORD" ]; then
+            echo "Permanent signing secrets are missing."
+            exit 1
+          fi
+
+          keystore="$RUNNER_TEMP/flipfinder-signing.p12"
+          trap 'rm -f "$keystore"' EXIT
+
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$keystore"
+
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          apksigner=$(find "$sdk/build-tools" -name apksigner -type f | sort -V | tail -n 1)
+
+          if [ ! -x "$apksigner" ]; then
+            echo "Android APK signing tool not found."
+            exit 1
+          fi
+
+          mkdir -p "$RUNNER_TEMP/flipfinder-signed"
+
+          "$apksigner" sign \
+            --ks "$keystore" \
+            --ks-type PKCS12 \
+            --ks-key-alias flipfinder \
+            --ks-pass env:KEYSTORE_PASSWORD \
+            --key-pass env:KEYSTORE_PASSWORD \
+            --out "$RUNNER_TEMP/flipfinder-signed/FlipFinder.apk" \
+            FlipFinderAndroid/app/build/outputs/apk/debug/app-debug.apk
+
+          expected=$(keytool -exportcert \
+            -keystore "$keystore" \
+            -storetype PKCS12 \
+            -alias flipfinder \
+            -storepass:env KEYSTORE_PASSWORD | sha256sum | awk '{print $1}')
+
+          verification=$("$apksigner" verify --verbose --print-certs "$RUNNER_TEMP/flipfinder-signed/FlipFinder.apk")
+
+          echo "$verification"
+
+          actual=$(echo "$verification" | awk -F': ' '/Signer #1 certificate SHA-256 digest:/ {print tolower($2)}')
+
+          if [ "$expected" != "$actual" ]; then
+            echo "Signing certificate verification failed."
+            exit 1
+          fi
+
+          echo "Permanent FlipFinder signing certificate verified."
+
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: FlipFinder-Android-APK
-          path: FlipFinderAndroid/app/build/outputs/apk/debug/app-debug.apk
+          path: ${{ runner.temp }}/flipfinder-signed/FlipFinder.apk
+          if-no-files-found: error
