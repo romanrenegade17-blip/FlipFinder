@@ -562,7 +562,12 @@ data class EbayListing(
   val availability: String = "",
   val material: String = "",
   val reportedPackHints: List<Int> = emptyList()
-)
+) {
+  internal val identityFacts by lazy { IdentityFacts(title, brand, model, models, identifiers, size) }
+  internal val titleCounts by lazy { explicitCounts(title) }
+  internal val saleCountConflict by lazy { explicitSaleCountConflictUncached(this, quantityEvidence.count) }
+  internal val catalogPackReference by lazy { verifiedCatalogPack(title, brand, models + model, identifiers) }
+}
 
 data class AmazonCategoryRank(val categoryId: String, val category: String, val rank: Int)
 
@@ -587,6 +592,13 @@ data class AmazonProduct(
 ) {
   // Rank sorting uses the primary broad category rank, never a niche subcategory.
   val rank: Int? get() = mainCategoryRanks.firstOrNull()?.rank
+  internal val identityFacts by lazy { IdentityFacts(title, brand, model, models, identifiers, size) }
+  internal val physicalPackCount by lazy {
+    resolveAmazonQuantityEvidence(title, emptyList(), size).let {
+      if (!it.conflict && it.textConfirmed) it.count else null
+    }
+  }
+  internal val catalogPackReference by lazy { verifiedCatalogPack(title, brand, models + model, identifiers) }
 }
 
 data class AmazonOffer(
@@ -1033,8 +1045,9 @@ private fun finiteNumber(value: String): Double? =
 private fun validFee(value: String): Double? =
   nonnegative(value)?.takeIf { it <= 100.0 }
 
+private val normalizationPattern = Regex("[^a-z0-9]")
 private fun normalized(value: String): String =
-  value.lowercase(Locale.US).replace(Regex("[^a-z0-9]"), "")
+  value.lowercase(Locale.US).replace(normalizationPattern, "")
 
 // Normalize valid GTIN lengths to the same representation, retaining leading zeros.
 // Check digits help reject placeholders or invalid numbers.
@@ -1634,8 +1647,8 @@ private suspend fun fetchEbayDetails(listing: EbayListing,
       choiceListing(root.optString("shortDescription", "")) || modelConflict ||
       (root.optString("itemGroupType", "").equals("SELLER_DEFINED_VARIATIONS", true) &&
         listing.listingId.endsWith("|0")) ||
-      (knownValue(brand).isNotBlank() && knownValue(listing.brand).isNotBlank() &&
-        knownValue(brand) != knownValue(listing.brand)),
+      (knownValue(brand).isNotBlank() && listing.identityFacts.brandKey.isNotBlank() &&
+        knownValue(brand) != listing.identityFacts.brandKey),
     alternativeListing = listing.alternativeListing || alternativeListing(title, brand) ||
       alternativeListing(root.optString("shortDescription", ""), brand, evaluateReference = false),
     detailed = true,
@@ -1783,8 +1796,9 @@ private val titleNoise = setOf(
   "fast", "nib", "bnib", "unused", "condition"
 )
 
+private val titleWordSeparator = Regex("[^a-z0-9]+")
 private fun titleWords(value: String): Set<String> =
-  value.lowercase(Locale.US).split(Regex("[^a-z0-9]+"))
+  value.lowercase(Locale.US).split(titleWordSeparator)
     .filter { it.isNotBlank() }.toSet()
 
 private fun meaningfulTitle(value: String): Set<String> =
@@ -1808,8 +1822,8 @@ private fun modelValue(value: String): String {
 }
 
 private fun primaryModelConflict(ebay: EbayListing, product: AmazonProduct): Boolean {
-  val a = modelValue(ebay.model)
-  val b = modelValue(product.model)
+  val a = ebay.identityFacts.normalizedModel
+  val b = product.identityFacts.normalizedModel
   return a.isNotBlank() && b.isNotBlank() && a != b
 }
 
@@ -1819,7 +1833,7 @@ private fun primaryModelConflict(ebay: EbayListing, product: AmazonProduct): Boo
 // narrow; extend only with documented maker evidence for the same physical unit.
 // https://www.deryadagitim.com/wp-content/uploads/Pilot-katalog.pdf#page=22
 // UPCs corroborated by the manufacturer-number listings for these exact packs.
-private data class CatalogPackReference(val unitKey: String, val units: Int,
+internal data class CatalogPackReference(val unitKey: String, val units: Int,
   val models: Set<String>, val gtin: String)
 private val verifiedCatalogPacks = listOf(
   CatalogPackReference("pilot-g2-black-bold-1mm", 4,
@@ -1903,8 +1917,8 @@ private fun verifiedPackUnitIdentity(listing: EbayListing, product: AmazonProduc
   if (units <= pack || pack <= 0 || listing.quantityEvidence.conflict ||
       product.quantityEvidence.conflict || !listing.quantityEvidence.textConfirmed ||
       product.explicitPhysicalPackCount() != pack) return false
-  val a = verifiedCatalogPack(listing.title, listing.brand, listing.models + listing.model, listing.identifiers) ?: return false
-  val b = verifiedCatalogPack(product.title, product.brand, product.models + product.model, product.identifiers) ?: return false
+  val a = listing.catalogPackReference ?: return false
+  val b = product.catalogPackReference ?: return false
   return a.unitKey == b.unitKey && a.units != b.units && units % a.units == 0 && pack == b.units
 }
 
@@ -1912,11 +1926,13 @@ private fun otherModelReferences(primary: String, models: List<String>): List<St
   models.filter { modelValue(it).isNotBlank() && modelValue(it) != modelValue(primary) }
     .distinctBy { modelValue(it) }
 
+private val modelYearPattern = Regex("(19|20)[0-9]{2}")
+private val modelMeasurePattern = Regex("[0-9]+(gb|tb|mb|hz|khz|mhz|ghz|mm|cm|ml|oz|w|v|mah|in|p|k)")
 private fun modelCodes(title: String): Set<String> =
   titleWords(title).filter { token ->
     token.length >= 4 && token.count { it.isDigit() } >= 2 &&
-      !token.matches(Regex("(19|20)[0-9]{2}")) &&
-      !token.matches(Regex("[0-9]+(gb|tb|mb|hz|khz|mhz|ghz|mm|cm|ml|oz|w|v|mah|in|p|k)"))
+      !token.matches(modelYearPattern) &&
+      !token.matches(modelMeasurePattern)
   }.toSet()
 
 // Intra-package pieces are not sellable retail units. Until both levels of
@@ -2032,9 +2048,7 @@ private fun explicitVariantMeasures(text: String): Map<String, Set<Double>> {
 private fun equivalentVariantMeasure(a: Double, b: Double): Boolean =
   kotlin.math.abs(a - b) <= maxOf(a, b) * 0.01 + 0.000001
 
-private fun measurementConflictReason(a: String, b: String): String? {
-  val first = explicitVariantMeasures(a)
-  val second = explicitVariantMeasures(b)
+private fun measurementConflictReason(first: Map<String, Set<Double>>, second: Map<String, Set<Double>>): String? {
   for (kind in first.keys.intersect(second.keys)) {
     val left = first.getValue(kind)
     val right = second.getValue(kind)
@@ -2091,29 +2105,85 @@ private fun materialConflict(a: String, b: String, materialA: String, materialB:
   return first.size == 1 && second.size == 1 && first != second
 }
 
-private fun explicitProductVariantReason(a: String, b: String, sizeA: String = "", sizeB: String = "",
-  materialA: String = "", materialB: String = ""): String? {
-  measurementConflictReason(a, b)?.let { return it }
-  measurementConflictReason(sizeA, sizeB)?.let { return it }
-  // One marketplace may place the relevant size in a structured Size field.
-  measurementConflictReason(a + " " + sizeA, b + " " + sizeB)?.let { return it }
-  if (materialConflict(a, b, materialA, materialB)) return "material conflict"
-  val rolesA = productRoles(a)
-  val rolesB = productRoles(b)
-  if (rolesA.isNotEmpty() && rolesB.isNotEmpty() && rolesA.intersect(rolesB).isEmpty())
+// Scope clothing checks to actual apparel titles. Ordinary pack counts, model
+// numbers, thread counts and dimensions are never interpreted as clothing size.
+private val apparelPattern = Regex("""\b(?:socks?|hosiery|shirts?|t-shirts?|pants|shorts|underwear|briefs|boxers|leggings|hoodies|sweaters|jackets)\b""", RegexOption.IGNORE_CASE)
+private val sockPattern = Regex("""\b(?:socks?|hosiery)\b""", RegexOption.IGNORE_CASE)
+private val sockLines = listOf(
+  "bigman" to """\b(?:big\s*man|big\s*men|big\s*(?:&|and)\s*tall)\b""",
+  "workgear" to """\bwork\s*gear\b""",
+  "dual defense" to """\bdual\s+defen[cs]e\b"""
+).map { (key, pattern) -> key to Regex(pattern, RegexOption.IGNORE_CASE) }
+private val sockLengths = listOf(
+  "crew" to """\bcrew\b""", "ankle" to """\bankle\b""",
+  "no show" to """\bno[ -]?show\b""", "over calf" to """\bover[ -]the[ -]calf\b"""
+).map { (key, pattern) -> key to Regex(pattern, RegexOption.IGNORE_CASE) }
+private val extendedApparelSize = Regex("""\b(?:[2-9]XBT?|[2-9]XLT|XLT|[2-9]XL|XXXL|XXL)\b""", RegexOption.IGNORE_CASE)
+private val standardApparelSize = Regex("""\bsize\s*[:=]?\s*(XS|S|M|L|XL|XXL|XXXL|[2-9]XL)\b""", RegexOption.IGNORE_CASE)
+private val standaloneApparelSize = Regex("""^\s*(XS|S|M|L|XL|XXL|XXXL|[2-9]XL)\s*$""", RegexOption.IGNORE_CASE)
+internal data class ApparelEvidence(val apparel: Boolean, val socks: Boolean,
+  val lines: Set<String>, val lengths: Set<String>, val sizes: Set<String>, val extended: Set<String>)
+private fun apparelEvidence(title: String, size: String): ApparelEvidence {
+  val explicitApparel = apparelPattern.containsMatchIn(title)
+  val namedLines = sockLines.filter { it.second.containsMatchIn(title) }.map { it.first }.toSet()
+  val namedLengths = sockLengths.filter { it.second.containsMatchIn(title) }.map { it.first }.toSet()
+  // Some catalog sock titles omit "socks": e.g. Fruit of the Loom
+  // BigMan White Crew. Scope this inference to this named family and
+  // style, and never infer socks from an explicitly different garment.
+  val socks = sockPattern.containsMatchIn(title) ||
+    (!explicitApparel && titleWords(title).containsAll(setOf("fruit", "loom")) &&
+      namedLines.isNotEmpty() && namedLengths.isNotEmpty())
+  val apparel = explicitApparel || socks
+  if (!apparel) return ApparelEvidence(false, false, emptySet(), emptySet(), emptySet(), emptySet())
+  fun canonicalSize(value: String) = when (val upper = value.uppercase(Locale.US)) {
+    "XXL" -> "2XL"
+    "XXXL" -> "3XL"
+    else -> upper
+  }
+  val combined = "$title $size"
+  val extended = extendedApparelSize.findAll(combined).map { canonicalSize(it.value) }.toSet()
+  val sizes = standardApparelSize.findAll(combined).map { canonicalSize(it.groupValues[1]) }.toSet() +
+    listOfNotNull(standaloneApparelSize.matchEntire(size)?.let { canonicalSize(it.groupValues[1]) }) + extended
+  return ApparelEvidence(true, socks,
+    if (socks) namedLines else emptySet(),
+    if (socks) namedLengths else emptySet(),
+    sizes, extended)
+}
+private fun apparelVariantReason(a: ApparelEvidence, b: ApparelEvidence): String? {
+  if (!a.apparel || !b.apparel) return null
+  if (a.socks && b.socks) {
+    if (a.lines.isNotEmpty() && b.lines.isNotEmpty() && a.lines.intersect(b.lines).isEmpty())
+      return "apparel product-line conflict"
+    if (a.lengths.isNotEmpty() && b.lengths.isNotEmpty() && a.lengths.intersect(b.lengths).isEmpty())
+      return "sock style conflict"
+  }
+  if (a.sizes.isNotEmpty() && b.sizes.isNotEmpty() && a.sizes.intersect(b.sizes).isEmpty())
+    return "apparel size conflict"
+  // Explicit extended sizing requires corroboration; do not equate a
+  // generic crew sock with a 3XB specialty product.
+  if ((a.extended.isNotEmpty() || b.extended.isNotEmpty()) &&
+      a.extended.intersect(b.extended).isEmpty()) return "extended apparel size unverified"
+  return null
+}
+
+private fun explicitProductVariantReason(ebay: EbayListing, product: AmazonProduct): String? {
+  val a = ebay.identityFacts
+  val b = product.identityFacts
+  apparelVariantReason(a.apparel, b.apparel)?.let { return it }
+  measurementConflictReason(a.titleMeasures, b.titleMeasures)?.let { return it }
+  measurementConflictReason(a.sizeMeasures, b.sizeMeasures)?.let { return it }
+  measurementConflictReason(a.combinedMeasures, b.combinedMeasures)?.let { return it }
+  if (materialConflict(ebay.title, product.title, ebay.material, product.material)) return "material conflict"
+  if (a.roles.isNotEmpty() && b.roles.isNotEmpty() && a.roles.intersect(b.roles).isEmpty())
     return "product type conflict"
-  val kind = componentKind(a)
-  if (kind != null && kind == componentKind(b)) {
-    val countA = componentContentCounts(a)
-    val countB = componentContentCounts(b)
+  if (a.kind != null && a.kind == b.kind) {
+    val countA = a.contents
+    val countB = b.contents
     if (countA.isNotEmpty() && countB.isNotEmpty() && countA != countB)
       return "retail package contents conflict"
   }
   return null
 }
-private fun explicitProductVariantReason(ebay: EbayListing, product: AmazonProduct): String? =
-  explicitProductVariantReason(ebay.title, product.title, ebay.size, product.size,
-    ebay.material, product.material)
 
 private fun packCount(title: String): Int? =
   resolveQuantityEvidence(title, emptyList()).count
@@ -2164,9 +2234,9 @@ private fun unresolvedLotComponents(ebay: EbayListing, product: AmazonProduct): 
   val count = ebay.quantityEvidence.count ?: ebay.packQuantity ?: 1
   if (count < 2) return false
   if (knownMixedOrUncertainLot(ebay)) return true
-  val productWords = titleWords(stripQuantity(product.title))
+  val productWords = product.identityFacts.neutralWords
   val nonIdentity = titleNoise + setOf("box", "boxed", "packaging", "ship", "shipped", "packs", "pack", "w", "wo", "without")
-  return joinedComponent.findAll(stripQuantity(ebay.title)).any { joined ->
+  return joinedComponent.findAll(ebay.identityFacts.neutral).any { joined ->
     val left = joined.groupValues[1].lowercase(Locale.US)
     val right = joined.groupValues[2].lowercase(Locale.US)
     // Ignore coordination of marketing terms, but require evidence for both named
@@ -2409,15 +2479,11 @@ private fun AmazonProduct.quantityPlanTitleCount(): Int? =
 // A catalog "1" often means one retail box. Repacking lots needs a physical
 // count in the Amazon title or size, not just item_package_quantity=1.
 // Use the same Amazon-only nesting rule as the initial catalog parser.
-private fun AmazonProduct.explicitPhysicalPackCount(): Int? =
-  resolveAmazonQuantityEvidence(title, emptyList(), size).let {
-    if (!it.conflict && it.textConfirmed) it.count else null
-  }
+private fun AmazonProduct.explicitPhysicalPackCount(): Int? = physicalPackCount
 
+private val quantityNoise = setOf("pack", "packs", "lot", "lots", "count", "ct", "pk", "set", "sets", "bulk", "bundle")
 private fun quantityWords(title: String): Set<String> =
-  meaningfulTitle(stripQuantity(title)).filterNot {
-    it in setOf("pack", "packs", "lot", "lots", "count", "ct", "pk", "set", "sets", "bulk", "bundle")
-  }.toSet()
+  meaningfulTitle(stripQuantity(title)).filterNot { it in quantityNoise }.toSet()
 private fun measurementTokens(title: String): Set<String> =
   Regex("""\b([0-9]+(?:\.[0-9]+)?)\s*(oz|ounces?|ml|g|grams?|kg|mg|lb|lbs|mm|cm|inches?|gb|tb)\b""",
     RegexOption.IGNORE_CASE).findAll(title).map {
@@ -2467,7 +2533,12 @@ private val offeredAccessoryPatterns = listOf(
   "brush-head" to """\b(?:replacement\s+brush\s+heads?|brush\s+heads?)\b"""
 ).map { (role, pattern) -> role to Regex(pattern, RegexOption.IGNORE_CASE) }
 
-private data class OfferedIdentity(val roles: Set<String>, val offered: String, val reference: String)
+internal data class OfferedIdentity(val roles: Set<String>, val offered: String, val reference: String) {
+  val offeredBrands by lazy { titleBrandPhrases(offered) }
+  val referenceBrands by lazy { titleBrandPhrases(reference) }
+  val offeredCodes by lazy { modelCodes(offered) }
+  val referenceCodes by lazy { modelCodes(reference) }
+}
 private fun offeredIdentity(title: String): OfferedIdentity {
   val text = stripQuantity(cleanCatalogTitle(title))
   val compatibility = compatibilityClause.findAll(text).firstOrNull { marker ->
@@ -2503,34 +2574,34 @@ private fun offeredIdentity(title: String): OfferedIdentity {
   return OfferedIdentity(roles, offered, reference)
 }
 
-private fun hostOnlyReference(source: OfferedIdentity, hostTitle: String, hostBrand: String): Boolean {
+private fun hostOnlyReference(source: OfferedIdentity, host: IdentityFacts): Boolean {
   if (source.reference.isBlank()) return false
-  val hostCodes = modelCodes(stripQuantity(hostTitle))
-  val refMentionsBrand = titleNamesBrand(source.reference, hostBrand)
-  val offeredMentionsBrand = titleNamesBrand(source.offered, hostBrand)
-  val refMentionsModel = modelCodes(source.reference).intersect(hostCodes).isNotEmpty()
-  val offeredMentionsModel = modelCodes(source.offered).intersect(hostCodes).isNotEmpty()
+  val hostCodes = host.neutralCodes
+  val refMentionsBrand = host.brandKey.isNotBlank() && host.brandKey in source.referenceBrands
+  val offeredMentionsBrand = host.brandKey.isNotBlank() && host.brandKey in source.offeredBrands
+  val refMentionsModel = source.referenceCodes.intersect(hostCodes).isNotEmpty()
+  val offeredMentionsModel = source.offeredCodes.intersect(hostCodes).isNotEmpty()
   // Ordinary audience/usage phrases ("for men", "for school") do not name
   // the opposing product's brand or model, and must not be blanket-rejected.
   return (refMentionsBrand || refMentionsModel) && !offeredMentionsBrand && !offeredMentionsModel
 }
 
 private fun accessoryHostConflict(ebay: EbayListing, product: AmazonProduct): Boolean {
-  val a = offeredIdentity(ebay.title)
-  val b = offeredIdentity(product.title)
+  val a = ebay.identityFacts.offered
+  val b = product.identityFacts.offered
   if (a.roles.isNotEmpty() || b.roles.isNotEmpty())
     return a.roles.intersect(b.roles).isEmpty()
-  return hostOnlyReference(a, product.title, product.brand) ||
-    hostOnlyReference(b, ebay.title, ebay.brand)
+  return hostOnlyReference(a, product.identityFacts) ||
+    hostOnlyReference(b, ebay.identityFacts)
 }
 
 private fun manufacturerIdentityConflict(ebay: EbayListing, product: AmazonProduct): Boolean {
   if (explicitAftermarketWording.containsMatchIn(ebay.title) ||
       explicitAftermarketWording.containsMatchIn(product.title)) return true
-  if (knownValue(product.brand).isBlank()) return false
-  val offered = offeredIdentity(ebay.title)
-  val refsBrand = offered.reference.isNotBlank() && titleNamesBrand(offered.reference, product.brand)
-  val offeredBrand = titleNamesBrand(offered.offered, product.brand)
+  if (product.identityFacts.brandKey.isBlank()) return false
+  val offered = ebay.identityFacts.offered
+  val refsBrand = offered.reference.isNotBlank() && product.identityFacts.brandKey in offered.referenceBrands
+  val offeredBrand = product.identityFacts.brandKey in offered.offeredBrands
   // A model number appearing before "for Brother" is not evidence of brand.
   // This is particularly important for cartridges, filters and other refills.
   if (refsBrand && !offeredBrand) return true
@@ -2538,16 +2609,19 @@ private fun manufacturerIdentityConflict(ebay: EbayListing, product: AmazonProdu
     // Require independent evidence for OEM catalog items. A single exact GTIN
     // plus the declared manufacturer can corroborate a brief seller title,
     // but an explicitly referenced host brand above is always a rejection.
-    val sameBrand = knownValue(ebay.brand) == knownValue(product.brand)
-    val sharedBarcode = ebay.identifiers.intersect(product.identifiers.toSet()).isNotEmpty()
+    val sameBrand = ebay.identityFacts.brandKey == product.identityFacts.brandKey
+    val sharedBarcode = ebay.identifiers.intersect(product.identityFacts.idKeys).isNotEmpty()
     if (!sameBrand || !sharedBarcode) return true
   }
   return false
 }
 
-private fun explicitSaleCountConflict(listing: EbayListing, expected: Int? = listing.quantityEvidence.count): Boolean {
+private fun explicitSaleCountConflict(listing: EbayListing, expected: Int? = listing.quantityEvidence.count): Boolean =
+  if (expected == listing.quantityEvidence.count) listing.saleCountConflict
+  else explicitSaleCountConflictUncached(listing, expected)
+private fun explicitSaleCountConflictUncached(listing: EbayListing, expected: Int?): Boolean {
   if (listing.quantityEvidence.conflict || ambiguousQuantityText(listing.title)) return true
-  if (componentPackageRisk(listing.title)) return componentRetailLotAmbiguous(listing.title)
+  if ((listing.identityFacts.kind != null)) return componentRetailLotAmbiguous(listing.title)
   val counts = explicitCounts(listing.title, includeLeading = false)
   return counts.size > 1 || (expected != null && counts.any { it != expected })
 }
@@ -2564,34 +2638,69 @@ private fun pieceCountFromTitle(title: String): Int? =
 
 // Check the independent listing title, not just copied seller item specifics.
 // Accept brand spelling split across adjacent words (e.g. Taylor Made).
-private fun titleNamesBrand(title: String, brand: String): Boolean {
-  val expected = knownValue(brand)
-  if (expected.isBlank()) return false
-  val tokens = Regex("[a-z0-9]+").findAll(title.lowercase(Locale.US)).map { it.value }.toList()
-  return tokens.indices.any { start ->
-    (1..minOf(5, tokens.size - start)).any { length ->
-      tokens.subList(start, start + length).joinToString("") == expected
+private val brandTokenPattern = Regex("[a-z0-9]+")
+private fun titleBrandPhrases(title: String): Set<String> {
+  val tokens = brandTokenPattern.findAll(title.lowercase(Locale.US)).map { it.value }.toList()
+  val phrases = mutableSetOf<String>()
+  for (start in tokens.indices) {
+    val phrase = StringBuilder()
+    for (end in start until minOf(start + 5, tokens.size)) {
+      phrase.append(tokens[end])
+      phrases.add(phrase.toString())
     }
   }
+  return phrases
+}
+private fun titleNamesBrand(title: String, brand: String): Boolean =
+  knownValue(brand).let { it.isNotBlank() && it in titleBrandPhrases(title) }
+
+// Immutable evidence; lazies are synchronized because supply/price lanes can
+// share catalog objects. No price, shipping, or live availability is cached.
+// Full eBay details create a new listing object and therefore fresh evidence.
+internal class IdentityFacts(val title: String, val brand: String, val model: String,
+  models: List<String>, identifiers: List<String>, val size: String) {
+  val brandKey by lazy { knownValue(brand) }
+  val brandWords by lazy { titleWords(brand) }
+  val normalizedModel by lazy { modelValue(model) }
+  val modelKeys by lazy { (models + model).map { modelValue(it) }.filter { it.isNotBlank() }.toSet() }
+  val idKeys by lazy { identifiers.toSet() }
+  val words by lazy { titleWords(title) }
+  val meaningful by lazy { meaningfulTitle(title) }
+  val neutral by lazy { stripQuantity(title) }
+  val neutralWords by lazy { titleWords(neutral) }
+  val quantityWords by lazy { meaningfulTitle(neutral).filterNot { it in quantityNoise }.toSet() }
+  val codes by lazy { modelCodes(title) }
+  val neutralCodes by lazy { modelCodes(neutral) }
+  val normalizedCodes by lazy { codes.map { modelValue(it) }.toSet() }
+  val brandPhrases by lazy { titleBrandPhrases(title) }
+  val offered by lazy { offeredIdentity(title) }
+  val measurements by lazy { measurementTokens(title) }
+  val titleMeasures by lazy { explicitVariantMeasures(title) }
+  val sizeMeasures by lazy { explicitVariantMeasures(size) }
+  val combinedMeasures by lazy { explicitVariantMeasures(title + " " + size) }
+  val apparel by lazy { apparelEvidence(title, size) }
+  val roles by lazy { productRoles(title) }
+  val kind by lazy { componentKind(title) }
+  val contents by lazy { componentContentCounts(title) }
 }
 
 private fun titleCorroboratesIdentity(ebay: EbayListing, product: AmazonProduct): Boolean {
-  val a = quantityWords(ebay.title)
-  val b = quantityWords(product.title)
+  val a = ebay.identityFacts.quantityWords
+  val b = product.identityFacts.quantityWords
   val shared = a.intersect(b).size
   val coverage = shared.toDouble() / minOf(a.size, b.size).coerceAtLeast(1)
   val similarity = 2.0 * shared / (a.size + b.size).coerceAtLeast(1)
-  val brandInBoth = titleNamesBrand(ebay.title, product.brand) &&
-    titleNamesBrand(product.title, product.brand)
-  val commonTitleModel = modelCodes(stripQuantity(ebay.title))
-    .intersect(modelCodes(stripQuantity(product.title))).isNotEmpty()
+  val brandInBoth = (product.identityFacts.brandKey.isNotBlank() && product.identityFacts.brandKey in ebay.identityFacts.brandPhrases) &&
+    (product.identityFacts.brandKey.isNotBlank() && product.identityFacts.brandKey in product.identityFacts.brandPhrases)
+  val commonTitleModel = ebay.identityFacts.neutralCodes
+    .intersect(product.identityFacts.neutralCodes).isNotEmpty()
   return (brandInBoth || commonTitleModel) &&
     shared >= 2 && coverage >= 0.55 && similarity >= 0.45
 }
 
 private fun barcodeTitlePlausible(ebay: EbayListing, product: AmazonProduct): Boolean {
-  val a = quantityWords(ebay.title)
-  val b = quantityWords(product.title)
+  val a = ebay.identityFacts.quantityWords
+  val b = product.identityFacts.quantityWords
   if (a.size < 3 || b.size < 3) return true
   val shared = a.intersect(b).size
   return shared >= 2 && shared.toDouble() / minOf(a.size, b.size) >= 0.30
@@ -2644,7 +2753,7 @@ private fun bundleOrCustomConflict(a: String, b: String): Boolean {
 
 private fun variantConflict(ebay: EbayListing, product: AmazonProduct,
   allowQuantityDifference: Boolean = false): Boolean {
-  if ((allowQuantityDifference && (componentPackageRisk(ebay.title) || componentPackageRisk(product.title))) ||
+  if ((allowQuantityDifference && ((ebay.identityFacts.kind != null) || (product.identityFacts.kind != null))) ||
       ebay.choiceListing || product.isParent || choiceListing(product.title) ||
       ebay.quantityEvidence.conflict || product.quantityEvidence.conflict ||
       bundleOrCustomConflict(ebay.title, product.title) ||
@@ -2668,15 +2777,15 @@ private fun variantConflict(ebay: EbayListing, product: AmazonProduct,
   val sizeA = if (allowQuantityDifference) stripQuantity(ebay.size, removeLeading = false) else ebay.size
   val sizeB = if (allowQuantityDifference) stripQuantity(product.size, removeLeading = false) else product.size
   if (conflict(ebay.color, product.color) || conflict(sizeA, sizeB)) return true
-  val a = if (allowQuantityDifference) stripQuantity(ebay.title) else ebay.title
-  val b = if (allowQuantityDifference) stripQuantity(product.title) else product.title
+  val a = if (allowQuantityDifference) ebay.identityFacts.neutral else ebay.title
+  val b = if (allowQuantityDifference) product.identityFacts.neutral else product.title
   val ignoredPackaging = if (allowQuantityDifference) setOf("lot") else emptySet()
   if (accessoryOrBundle(a) - ignoredPackaging != accessoryOrBundle(b) - ignoredPackaging) return true
 
   val colorWords = setOf("black", "white", "red", "blue", "green", "pink",
     "purple", "yellow", "orange", "gray", "grey", "brown", "silver", "gold")
-  val colorsA = titleWords(ebay.title).intersect(colorWords)
-  val colorsB = titleWords(product.title).intersect(colorWords)
+  val colorsA = ebay.identityFacts.words.intersect(colorWords)
+  val colorsB = product.identityFacts.words.intersect(colorWords)
   return colorsA.isNotEmpty() && colorsB.isNotEmpty() &&
     colorsA.intersect(colorsB).isEmpty()
 }
@@ -2694,8 +2803,8 @@ private fun possiblePackSizeSku(listing: EbayListing, product: AmazonProduct): B
   if (units <= pack || pack < 1 || units % pack != 0 ||
       !listing.quantityEvidence.textConfirmed || listing.quantityEvidence.conflict ||
       product.quantityEvidence.conflict || product.explicitPhysicalPackCount() != pack ||
-      explicitSaleCountConflict(listing) || componentPackageRisk(listing.title) ||
-      componentPackageRisk(product.title) || knownMixedOrUncertainLot(listing)) return false
+      explicitSaleCountConflict(listing) || (listing.identityFacts.kind != null) ||
+      (product.identityFacts.kind != null) || knownMixedOrUncertainLot(listing)) return false
   val stem = a.groupValues[1].lowercase(Locale.US)
   if (stem != b.groupValues[1].lowercase(Locale.US) || stem.none { it.isLetter() } ||
       stem.none { it.isDigit() } || a.groupValues[2].toIntOrNull() != units ||
@@ -2703,19 +2812,46 @@ private fun possiblePackSizeSku(listing: EbayListing, product: AmazonProduct): B
   if ((listing.models + listing.model).map { modelValue(it) }.filter { it.isNotBlank() }.distinct().size != 1 ||
       (product.models + product.model).map { modelValue(it) }.filter { it.isNotBlank() }.distinct().size != 1)
     return false
-  val brand = knownValue(product.brand)
-  if (brand.isBlank() || knownValue(listing.brand) != brand ||
-      !titleNamesBrand(listing.title, product.brand) || !titleNamesBrand(product.title, product.brand)) return false
+  val brand = product.identityFacts.brandKey
+  if (brand.isBlank() || listing.identityFacts.brandKey != brand ||
+      !(product.identityFacts.brandKey.isNotBlank() && product.identityFacts.brandKey in listing.identityFacts.brandPhrases) || !(product.identityFacts.brandKey.isNotBlank() && product.identityFacts.brandKey in product.identityFacts.brandPhrases)) return false
   if (manufacturerIdentityConflict(listing, product) || accessoryHostConflict(listing, product) ||
       explicitProductVariantReason(listing, product) != null ||
       variantConflict(listing, product, allowQuantityDifference = true)) return false
-  val measurements = explicitVariantMeasures(listing.title)
-  if (measurements.isEmpty() || measurements != explicitVariantMeasures(product.title)) return false
-  val wordsA = quantityWords(listing.title)
-  val wordsB = quantityWords(product.title)
+  val measurements = listing.identityFacts.titleMeasures
+  if (measurements.isEmpty() || measurements != product.identityFacts.titleMeasures) return false
+  val wordsA = listing.identityFacts.quantityWords
+  val wordsB = product.identityFacts.quantityWords
   val shared = wordsA.intersect(wordsB).size
   return shared >= 4 && shared.toDouble() / minOf(wordsA.size, wordsB.size).coerceAtLeast(1) >= 0.80 &&
     2.0 * shared / (wordsA.size + wordsB.size).coerceAtLeast(1) >= 0.70
+}
+
+private class CatalogMatchIndex(products: List<AmazonProduct>) {
+  private val rows = products.distinctBy { it.asin }
+  private val byAsin = rows.mapIndexed { i, p -> p.asin to i }.toMap()
+  private val byWord = rows.flatMapIndexed { i, p -> p.identityFacts.quantityWords.map { it to i } }
+    .groupBy({ it.first }, { it.second })
+  private val byBarcode = rows.flatMapIndexed { i, p -> p.identityFacts.idKeys.map { it to i } }
+    .groupBy({ it.first }, { it.second })
+  val size: Int get() = rows.size
+
+  // Preserve catalog first-occurrence order, ties, and all ambiguous peers.
+  // An assigned target is always retained so its rejection reason survives.
+  fun candidates(listing: EbayListing, assignedAsin: String? = null): List<AmazonProduct> {
+    val counts = mutableMapOf<Int, Int>()
+    val selected = mutableSetOf<Int>()
+    for (word in listing.identityFacts.quantityWords) {
+      for (i in byWord[word].orEmpty()) {
+        val count = (counts[i] ?: 0) + 1
+        counts[i] = count
+        if (count == 2) selected.add(i)
+      }
+    }
+    for (id in listing.identityFacts.idKeys) selected.addAll(byBarcode[id].orEmpty())
+    assignedAsin?.let { byAsin[it]?.let { index -> selected.add(index) } }
+    return selected.sorted().map { rows[it] }
+  }
 }
 
 private fun findConfidentMatch(ebay: EbayListing, products: List<AmazonProduct>,
@@ -2726,13 +2862,12 @@ private fun findConfidentMatch(ebay: EbayListing, products: List<AmazonProduct>,
   }
   if (ebay.restricted || ebay.choiceListing || ebay.alternativeListing ||
     alternativeListing(ebay.title, ebay.brand)) return null
-  val ebayIds = ebay.identifiers.toSet()
+  val ebayIds = ebay.identityFacts.idKeys
   // Multiple genuinely different barcodes can indicate a mixed/choice listing.
   if (ebayIds.size > 1) return null
-  val ebayBrand = knownValue(ebay.brand)
-  val ebayModels = (ebay.models + ebay.model).map { modelValue(it) }
-    .filter { it.isNotBlank() }.toSet()
-  val ebayWords = meaningfulTitle(ebay.title)
+  val ebayBrand = ebay.identityFacts.brandKey
+  val ebayModels = ebay.identityFacts.modelKeys
+  val ebayWords = ebay.identityFacts.meaningful
   if (ebayWords.isEmpty() && ebayIds.isEmpty()) return null
 
   val scored = products.distinctBy { it.asin }.mapNotNull { product ->
@@ -2740,10 +2875,9 @@ private fun findConfidentMatch(ebay: EbayListing, products: List<AmazonProduct>,
     if (manufacturerIdentityConflict(ebay, product)) return@mapNotNull reject(product, "manufacturer/aftermarket conflict")
     if (accessoryHostConflict(ebay, product)) return@mapNotNull reject(product, "accessory/host identity conflict")
     if (explicitSaleCountConflict(ebay)) return@mapNotNull reject(product, "conflicting sale quantity")
-    val brand = knownValue(product.brand)
-    val models = (product.models + product.model).map { modelValue(it) }
-      .filter { it.isNotBlank() }.toSet()
-    val productIds = product.identifiers.toSet()
+    val brand = product.identityFacts.brandKey
+    val models = product.identityFacts.modelKeys
+    val productIds = product.identityFacts.idKeys
     val sameGtin = ebayIds.intersect(productIds).isNotEmpty()
     val exactBrand = ebayBrand.isNotBlank() && brand.isNotBlank() && ebayBrand == brand
     val explicitModel = ebayModels.intersect(models).isNotEmpty()
@@ -2766,18 +2900,18 @@ private fun findConfidentMatch(ebay: EbayListing, products: List<AmazonProduct>,
       if (!barcodeTitlePlausible(ebay, product)) return@mapNotNull reject(product, "barcode title conflict")
     } else if (!titleCorroboratesIdentity(ebay, product)) return@mapNotNull reject(product, "insufficient title identity")
 
-    val productWords = meaningfulTitle(product.title)
+    val productWords = product.identityFacts.meaningful
     val shared = ebayWords.intersect(productWords).size
     val totalWords = ebayWords.size + productWords.size
     val similarity = if (totalWords > 0) 2.0 * shared / totalWords else 0.0
     val shorter = minOf(ebayWords.size, productWords.size)
     val coverage = if (shorter > 0) shared.toDouble() / shorter else 0.0
     val titleModel = ebayModels.any { model ->
-      modelCodes(product.title).any { modelValue(it) == model }
+      model in product.identityFacts.normalizedCodes
     } || models.any { model ->
-      modelCodes(ebay.title).any { modelValue(it) == model }
+      model in ebay.identityFacts.normalizedCodes
     }
-    val titleCodes = modelCodes(ebay.title).intersect(modelCodes(product.title))
+    val titleCodes = ebay.identityFacts.codes.intersect(product.identityFacts.codes)
     val score = similarity * 0.7 + coverage * 0.3 +
       (if (exactBrand) 0.25 else 0.0) +
       (if (explicitModel) 0.60 else if (titleModel) 0.30 else 0.0) +
@@ -2794,7 +2928,7 @@ private fun findConfidentMatch(ebay: EbayListing, products: List<AmazonProduct>,
           MatchConfidence.LOW, score)
       exactBrand && ebay.detailed && ebayWords == productWords && shared >= 4 &&
           ebay.quantityEvidence.count != null && ebay.quantityEvidence.count == product.quantityEvidence.count &&
-          measurementTokens(ebay.title) == measurementTokens(product.title) ->
+          ebay.identityFacts.measurements == product.identityFacts.measurements ->
         Match(product, "Brand and matching product title; verify model and retail package",
           MatchConfidence.MEDIUM, score)
       exactBrand && normalized(ebay.title) == normalized(product.title) && shared >= 3 ->
@@ -2830,24 +2964,24 @@ private fun findQuantityMatches(ebay: EbayListing, products: List<AmazonProduct>
     onReject?.invoke(product, reason)
     return null
   }
-  if (componentPackageRisk(ebay.title)) return emptyList()
+  if ((ebay.identityFacts.kind != null)) return emptyList()
   val units = ebay.quantityEvidence.count ?: return emptyList()
   if (units < 2 || !ebay.quantityEvidence.textConfirmed || explicitSaleCountConflict(ebay) || !ebay.detailed ||
       ebay.restricted || ebay.choiceListing || ebay.alternativeListing ||
       alternativeListing(ebay.title, ebay.brand) ||
       ebay.identifiers.size > 1 || ebay.ambiguousLot || mixedLot.containsMatchIn(ebay.title)) return emptyList()
-  val brandA = knownValue(ebay.brand)
-  val wordsA = quantityWords(ebay.title)
-  val modelsA = (ebay.models + ebay.model).map { modelValue(it) }.filter { it.isNotBlank() }.toSet()
-  val sizesA = measurementTokens(ebay.title)
+  val brandA = ebay.identityFacts.brandKey
+  val wordsA = ebay.identityFacts.quantityWords
+  val modelsA = ebay.identityFacts.modelKeys
+  val sizesA = ebay.identityFacts.measurements
   val candidates = products.distinctBy { it.asin }.mapNotNull { p ->
     if (manufacturerIdentityConflict(ebay, p)) return@mapNotNull reject(p, "manufacturer/aftermarket conflict")
     if (accessoryHostConflict(ebay, p)) return@mapNotNull reject(p, "accessory/host identity conflict")
-    if (componentPackageRisk(p.title)) return@mapNotNull reject(p, "retail contents are not sellable pack units")
+    if ((p.identityFacts.kind != null)) return@mapNotNull reject(p, "retail contents are not sellable pack units")
     val pack = p.quantityEvidence.count ?: return@mapNotNull reject(p, "Amazon count unknown")
-    val brandB = knownValue(p.brand)
+    val brandB = p.identityFacts.brandKey
     val exactBrand = brandA.isNotBlank() && brandA == brandB
-    val titleBrand = brandA.isBlank() && brandB.isNotBlank() && containsPhrase(ebay.title, p.brand)
+    val titleBrand = brandA.isBlank() && brandB.isNotBlank() && p.identityFacts.brandWords.isNotEmpty() && ebay.identityFacts.words.containsAll(p.identityFacts.brandWords)
     if (p.quantityEvidence.conflict || pack < 1 || p.explicitPhysicalPackCount() != pack)
       return@mapNotNull reject(p, "Amazon physical pack not confirmed")
     if (pack >= units) return@mapNotNull reject(p, "eBay lot not larger than Amazon pack")
@@ -2857,20 +2991,20 @@ private fun findQuantityMatches(ebay: EbayListing, products: List<AmazonProduct>
     if (alternativeListing(p.title, p.brand) || mixedLot.containsMatchIn(p.title) ||
         variantConflict(ebay, p, allowQuantityDifference = true))
       return@mapNotNull reject(p, "variant, packaging or mixed lot conflict")
-    val sizesB = measurementTokens(p.title)
-    val modelsB = (p.models + p.model).map { modelValue(it) }.filter { it.isNotBlank() }.toSet()
+    val sizesB = p.identityFacts.measurements
+    val modelsB = p.identityFacts.modelKeys
     val sameModel = modelsA.intersect(modelsB).isNotEmpty()
     val catalogUnit = verifiedPackUnitIdentity(ebay, p)
     val suffixReview = !catalogUnit && possiblePackSizeSku(ebay, p)
     if (modelsA.isNotEmpty() && modelsB.isNotEmpty() && !sameModel && !catalogUnit && !suffixReview) return@mapNotNull reject(p, "model conflict")
-    val sameBarcode = ebay.identifiers.intersect(p.identifiers.toSet()).isNotEmpty()
-    val wordsB = quantityWords(p.title)
+    val sameBarcode = ebay.identifiers.intersect(p.identityFacts.idKeys).isNotEmpty()
+    val wordsB = p.identityFacts.quantityWords
     val shared = wordsA.intersect(wordsB).size
     val shorter = minOf(wordsA.size, wordsB.size)
     val coverage = if (shorter > 0) shared.toDouble() / shorter else 0.0
     val similarity = if (wordsA.size + wordsB.size > 0) 2.0 * shared / (wordsA.size + wordsB.size) else 0.0
-    val codesA = modelCodes(stripQuantity(ebay.title))
-    val codesB = modelCodes(stripQuantity(p.title))
+    val codesA = ebay.identityFacts.neutralCodes
+    val codesB = p.identityFacts.neutralCodes
     if (!sameModel && !sameBarcode && !catalogUnit && !suffixReview && codesA.isNotEmpty() && codesB.isNotEmpty() &&
         codesA.intersect(codesB).isEmpty()) return@mapNotNull reject(p, "title model conflict")
     val strongIdentity = exactBrand && (sameModel || sameBarcode) && shared >= 2 && coverage >= 0.50
@@ -3038,8 +3172,8 @@ private fun listingEvidence(listing: EbayListing, preferQuantity: Boolean): Int 
       !isFactoryNew(listing) || listing.currency != "USD") return -100
   var score = 0
   if (listing.identifiers.size == 1) score += 7
-  if (knownValue(listing.brand).isNotBlank()) score += 2
-  if (modelValue(listing.model).isNotBlank()) score += 3
+  if (listing.identityFacts.brandKey.isNotBlank()) score += 2
+  if (listing.identityFacts.normalizedModel.isNotBlank()) score += 3
   if (listing.shipping != null) score += 3
   if (preferQuantity && !listing.quantityEvidence.conflict && (listing.quantityEvidence.count ?: 0) > 1) score += 4
   return score
@@ -5128,7 +5262,7 @@ private fun reverseKeyword(product: AmazonProduct, shorter: Boolean = false): St
     .replace(Regex("""\b(?:lots?|bulk|wholesale|multipack|pack|count)\b""", RegexOption.IGNORE_CASE), " ")
   val words = Regex("""[A-Za-z0-9]+(?:[.\-][A-Za-z0-9]+)*""").findAll(cleaned)
     .map { it.value }.filter { it.lowercase(Locale.US) !in titleNoise }.toList()
-  val brand = if (knownValue(product.brand).isNotBlank() && !containsPhrase(cleaned, product.brand))
+  val brand = if (product.identityFacts.brandKey.isNotBlank() && !containsPhrase(cleaned, product.brand))
     listOf(product.brand) else emptyList()
   return (brand + words).distinctBy { it.lowercase(Locale.US) }
     .take(if (shorter) 6 else 9).joinToString(" ")
@@ -5162,7 +5296,7 @@ private fun reverseBulkKeyword(product: AmazonProduct): String {
       lower !in titleNoise && lower !in reverseQueryFiller && lower !in redundantPenWords &&
         lower !in setOf("lots", "lot", "bulk", "wholesale", "multipack", "pack", "packs", "count")
     }.toList()
-  val brand = if (knownValue(product.brand).isNotBlank() && !containsPhrase(cleaned, product.brand))
+  val brand = if (product.identityFacts.brandKey.isNotBlank() && !containsPhrase(cleaned, product.brand))
     listOf(product.brand) else emptyList()
   val explicitVariants = words.filter { word ->
     val lower = word.lowercase(Locale.US)
@@ -5187,8 +5321,8 @@ private fun reverseBulkKeyword(product: AmazonProduct): String {
 // other priced ASINs may be compatible. Never relax final identity matching.
 private fun reverseSummaryVariantMismatch(listing: EbayListing, product: AmazonProduct): Boolean {
   if (explicitProductVariantReason(listing, product) != null) return true
-  val colorsA = titleWords(listing.title).intersect(reverseColorWords)
-  val colorsB = titleWords(product.title).intersect(reverseColorWords)
+  val colorsA = listing.identityFacts.words.intersect(reverseColorWords)
+  val colorsB = product.identityFacts.words.intersect(reverseColorWords)
   return colorsA.isNotEmpty() && colorsB.isNotEmpty() && colorsA.intersect(colorsB).isEmpty()
 }
 
@@ -5226,14 +5360,14 @@ private fun reverseCatalogRejection(product: AmazonProduct, criteria: ResultCrit
   val rank = product.rank
   if (criteria != null && criteria.useRankFilter && (rank == null || rank >
       (positiveInteger(criteria.maxRank) ?: 100000))) return "rank filter"
-  if (reverseBarcode(product) != null || (knownValue(product.brand).isNotBlank() &&
-      (modelValue(product.model).isNotBlank() || meaningfulTitle(product.title).size >= 3))) return null
+  if (reverseBarcode(product) != null || (product.identityFacts.brandKey.isNotBlank() &&
+      (product.identityFacts.normalizedModel.isNotBlank() || product.identityFacts.meaningful.size >= 3))) return null
   return "insufficient catalog identity"
 }
 private fun reverseCatalogEvidence(product: AmazonProduct): Int =
   (if (reverseBarcode(product) != null) 8 else 0) +
-    (if (knownValue(product.brand).isNotBlank()) 3 else 0) +
-    (if (modelValue(product.model).isNotBlank()) 2 else 0) +
+    (if (product.identityFacts.brandKey.isNotBlank()) 3 else 0) +
+    (if (product.identityFacts.normalizedModel.isNotBlank()) 2 else 0) +
     (if (product.quantityEvidence.count != null) 2 else 0) +
     (if (product.rank != null) 1 else 0)
 
@@ -5338,11 +5472,11 @@ private fun reverseSummaryEconomics(listing: EbayListing, target: ReverseTarget,
 private data class ReverseIdentity(val brand: String, val words: Set<String>,
   val identifiers: Set<String>, val models: Set<String>)
 private fun reverseIdentity(listing: EbayListing): ReverseIdentity =
-  ReverseIdentity(knownValue(listing.brand), quantityWords(listing.title), listing.identifiers.toSet(),
-    (listing.models + listing.model).map { modelValue(it) }.filter { it.isNotBlank() }.toSet())
+  ReverseIdentity(listing.identityFacts.brandKey, listing.identityFacts.quantityWords, listing.identityFacts.idKeys,
+    listing.identityFacts.modelKeys)
 private fun reverseIdentity(product: AmazonProduct): ReverseIdentity =
-  ReverseIdentity(knownValue(product.brand), quantityWords(product.title), product.identifiers.toSet(),
-    (product.models + product.model).map { modelValue(it) }.filter { it.isNotBlank() }.toSet())
+  ReverseIdentity(product.identityFacts.brandKey, product.identityFacts.quantityWords, product.identityFacts.idKeys,
+    product.identityFacts.modelKeys)
 private fun reverseSummaryOverlap(a: ReverseIdentity, b: ReverseIdentity): Double =
   a.words.intersect(b.words).size.toDouble() / minOf(a.words.size, b.words.size).coerceAtLeast(1)
 private fun reverseRelatedSummary(a: ReverseIdentity, b: ReverseIdentity): Boolean {
@@ -5350,24 +5484,23 @@ private fun reverseRelatedSummary(a: ReverseIdentity, b: ReverseIdentity): Boole
   return a.identifiers.intersect(b.identifiers).isNotEmpty() || reverseSummaryOverlap(a, b) >= 0.50
 }
 private fun reverseClearlyImpossible(listing: EbayListing, target: ReverseTarget,
-  quantityMode: Boolean): Boolean {
-  val estimate = reverseSummaryEconomics(listing, target, quantityMode)
+  quantityMode: Boolean, estimate: ReverseSummaryEconomics = reverseSummaryEconomics(listing, target, quantityMode)): Boolean {
   // Do not eliminate an unknown-quantity lot just because it costs more than
   // one Amazon pack. Summary shipping can change, so prune using item price alone.
   // Require the known pack count to be explicit in the title for early exclusion.
   val explicitCount = listing.quantityEvidence.count
-  val titleConfirmsCount = explicitCount != null && explicitCount in explicitCounts(listing.title)
+  val titleConfirmsCount = explicitCount != null && explicitCount in listing.titleCounts
   val reliableForPruning = !quantityMode || (estimate.certainQuantity && titleConfirmsCount)
   return reliableForPruning && (estimate.sales == 0 || listing.price > estimate.ceiling + 0.005)
 }
 private fun reverseSummaryScore(listing: EbayListing, target: ReverseTarget, quantityMode: Boolean,
-  a: ReverseIdentity, b: ReverseIdentity): Double {
+  a: ReverseIdentity, b: ReverseIdentity,
+  estimate: ReverseSummaryEconomics = reverseSummaryEconomics(listing, target, quantityMode)): Double {
   val evidence = listingEvidence(listing, quantityMode)
   if (evidence < 0) return -1000.0
   val barcode = a.identifiers.intersect(b.identifiers).isNotEmpty()
   val brand = a.brand.isNotBlank() && a.brand == b.brand
   val model = a.models.intersect(b.models).isNotEmpty()
-  val estimate = reverseSummaryEconomics(listing, target, quantityMode)
   val surplus = minOf(estimate.net - target.economics.requiredProfitPerPack,
     (estimate.cash - target.economics.requiredLotProfit) / estimate.sales.coerceAtLeast(1))
   // Economics is the primary ranking signal. Identity evidence and shipping
@@ -5399,7 +5532,7 @@ private fun reverseUnconfirmedCount(listing: EbayListing): Boolean =
     (listing.quantityEvidence.count == 1 && !listing.quantityEvidence.textConfirmed)
 
 private fun reversePossibleBulkHint(listing: EbayListing): Boolean =
-  !componentPackageRisk(listing.title) && !listing.quantityEvidence.conflict &&
+  !(listing.identityFacts.kind != null) && !listing.quantityEvidence.conflict &&
     (listing.reportedPackHints.any { it > 1 } || reverseBulkHint.containsMatchIn(listing.title) ||
       reverseQtyHint.containsMatchIn(listing.title) || reverseLeadingNumberHint.containsMatchIn(listing.title))
 
@@ -5407,17 +5540,17 @@ private fun reversePossibleBulkHint(listing: EbayListing): Boolean =
 // brand alone nor an attractive price justifies an exploratory request.
 private fun reverseCredibleIdentity(listing: EbayListing, product: AmazonProduct,
   a: ReverseIdentity, b: ReverseIdentity): Boolean {
-  if (manufacturerIdentityConflict(listing, product) || accessoryHostConflict(listing, product) ||
-      (primaryModelConflict(listing, product) && !verifiedPackUnitIdentity(listing, product)) ||
-      reverseSummaryVariantMismatch(listing, product)) return false
   if (a.brand.isNotBlank() && b.brand.isNotBlank() && a.brand != b.brand) return false
   val barcode = a.identifiers.intersect(b.identifiers).isNotEmpty()
   val sameModel = a.models.intersect(b.models).isNotEmpty()
   val brandVerified = b.brand.isNotBlank() &&
-    (a.brand == b.brand || (a.brand.isBlank() && titleNamesBrand(listing.title, product.brand)))
-  if (barcode && barcodeTitlePlausible(listing, product)) return true
-  if (!brandVerified || !titleCorroboratesIdentity(listing, product)) return false
-  if (verifiedPackUnitIdentity(listing, product)) return true
+    (a.brand == b.brand || (a.brand.isBlank() && (product.identityFacts.brandKey.isNotBlank() && product.identityFacts.brandKey in listing.identityFacts.brandPhrases)))
+  val barcodePlausible = barcode && barcodeTitlePlausible(listing, product)
+  if (!barcodePlausible && (!brandVerified || !titleCorroboratesIdentity(listing, product))) return false
+  if (manufacturerIdentityConflict(listing, product) || accessoryHostConflict(listing, product) ||
+      (primaryModelConflict(listing, product) && !verifiedPackUnitIdentity(listing, product)) ||
+      reverseSummaryVariantMismatch(listing, product)) return false
+  if (barcodePlausible || verifiedPackUnitIdentity(listing, product)) return true
   val shared = a.words.intersect(b.words).size
   val similarity = 2.0 * shared / (a.words.size + b.words.size).coerceAtLeast(1)
   return (sameModel && shared >= 2) ||
@@ -5439,8 +5572,8 @@ private fun reversePromisingIdentity(listing: EbayListing, target: ReverseTarget
   if (knownPackIdentity || sharedBarcode || sharedModel) return true
   // Bare brand/category overlap is not a reason to spend an automatic detail
   // request. Match the same identity threshold used by the final quantity path.
-  val titleA = modelCodes(stripQuantity(listing.title))
-  val titleB = modelCodes(stripQuantity(product.title))
+  val titleA = listing.identityFacts.neutralCodes
+  val titleB = product.identityFacts.neutralCodes
   if (titleA.isNotEmpty() && titleB.isNotEmpty() && titleA.intersect(titleB).isEmpty()) return false
   val shared = a.words.intersect(b.words).size
   val similarity = 2.0 * shared / (a.words.size + b.words.size).coerceAtLeast(1)
@@ -5454,7 +5587,7 @@ private fun reverseNeedsBulkDetail(listing: EbayListing, target: ReverseTarget,
       !reversePossibleBulkHint(listing) || !reverseHasPhysicalPack(target.product) ||
       !reverseCredibleIdentity(listing, target.product, a, b)) return false
   if (b.brand.isBlank() || (a.brand != b.brand &&
-      !(a.brand.isBlank() && titleNamesBrand(listing.title, target.product.brand)))) return false
+      !(a.brand.isBlank() && (target.product.identityFacts.brandKey.isNotBlank() && target.product.identityFacts.brandKey in listing.identityFacts.brandPhrases)))) return false
   // Bound speculative reviews to listings that could plausibly reach the
   // configured minimum within 48 retail packs. Never assume those packs exist.
   val ceiling = target.economics.ceilingPerPack
@@ -5472,10 +5605,10 @@ private fun reverseIsBulkPlan(estimate: ReverseSummaryEconomics): Boolean =
 // and a fresh shipping/quantity quote or a small shortfall must plausibly
 // change the outcome. No negative estimate is turned into a profitable deal.
 private fun reverseRecoverableDetail(listing: EbayListing, target: ReverseTarget,
-  quantityMode: Boolean, quantityOnly: Boolean, a: ReverseIdentity, b: ReverseIdentity): Boolean {
+  quantityMode: Boolean, quantityOnly: Boolean, a: ReverseIdentity, b: ReverseIdentity,
+  estimate: ReverseSummaryEconomics = reverseSummaryEconomics(listing, target, quantityMode)): Boolean {
   val suffixReview = quantityMode && possiblePackSizeSku(listing, target.product)
   if (!suffixReview && !reverseCredibleIdentity(listing, target.product, a, b)) return false
-  val estimate = reverseSummaryEconomics(listing, target, quantityMode)
   if (!suffixReview && !reversePromisingIdentity(listing, target, quantityMode, estimate, a, b)) return false
   if (suffixReview && !reverseIsBulkPlan(estimate)) return false
   if (estimate.sales <= 0 || listing.price > estimate.ceiling + 0.005) return false
@@ -5494,7 +5627,7 @@ private fun reverseUnpricedBulkAlternative(listing: EbayListing, candidates: Lis
   a: ReverseIdentity): AmazonProduct? {
   val units = listing.quantityEvidence.count ?: return null
   if (units < 2 || !listing.quantityEvidence.textConfirmed || listing.quantityEvidence.conflict ||
-      componentPackageRisk(listing.title) || knownMixedOrUncertainLot(listing)) return null
+      (listing.identityFacts.kind != null) || knownMixedOrUncertainLot(listing)) return null
   return candidates.asSequence().filter { product ->
     val pack = product.quantityEvidence.count
     if (pack == null || pack < 1 || pack >= units || !reverseHasPhysicalPack(product)) return@filter false
@@ -5950,6 +6083,20 @@ private object ScanRuntime {
     private val priceStore = PriceObservationStore(context)
     private data class ApiTiming(var calls: Int = 0, var ms: Long = 0L)
     private val apiTimings = linkedMapOf<String, ApiTiming>()
+    private val localTimings = linkedMapOf<String, Long>()
+    private var indexedFullRows = 0L
+    private var indexedCandidateRows = 0L
+    private var indexedListings = 0
+    private suspend fun <T> localWork(kind: String, block: () -> T): T {
+      val start = SystemClock.elapsedRealtime()
+      try { return withContext(Dispatchers.Default) { block() } }
+      finally { localTimings[kind] = (localTimings[kind] ?: 0L) + SystemClock.elapsedRealtime() - start }
+    }
+    private fun recordIndexSearch(index: CatalogMatchIndex, candidates: Int) {
+      indexedListings++
+      indexedFullRows += index.size.toLong()
+      indexedCandidateRows += candidates.toLong()
+    }
     private fun recordApiTime(kind: String, elapsed: Long) {
       val timing = apiTimings.getOrPut(kind) { ApiTiming() }
       timing.calls++
@@ -6290,7 +6437,9 @@ private object ScanRuntime {
       val catalog = collectCatalog()
       val catalogCollectionMs = SystemClock.elapsedRealtime() - catalogStarted
       val groups = supplyDeferred.await()
-      val rows = rankSupply(catalog, groups)
+      val rankStarted = SystemClock.elapsedRealtime()
+      val rows = localWork("supply ranking") { rankSupply(catalog, groups) }
+      val rankingMs = SystemClock.elapsedRealtime() - rankStarted
       supplySelected = rows.size
       candidateCount = rows.size
       val pricesDeferred = async {
@@ -6301,7 +6450,7 @@ private object ScanRuntime {
       }
       val detailStarted = SystemClock.elapsedRealtime()
       val verified = verifySupply(catalog.products, rows)
-      supplyStageMs = supplySearchMs + SystemClock.elapsedRealtime() - detailStarted
+      supplyStageMs = supplySearchMs + rankingMs + SystemClock.elapsedRealtime() - detailStarted
       val prepared = pricesDeferred.await()
       evaluateSupply(prepared, verified)
       prepared
@@ -6318,7 +6467,7 @@ private object ScanRuntime {
       listingEvidence(listing, true) >= 0 &&
         listing.quantityEvidence.textConfirmed && !listing.quantityEvidence.conflict &&
         (listing.quantityEvidence.count ?: 0) in 2..999 &&
-        !componentPackageRisk(listing.title) && !knownMixedOrUncertainLot(listing) &&
+        !(listing.identityFacts.kind != null) && !knownMixedOrUncertainLot(listing) &&
         !explicitAftermarketWording.containsMatchIn(listing.title) &&
         !alternativeListing(listing.title, listing.brand)
 
@@ -6413,7 +6562,7 @@ private object ScanRuntime {
       val units = listing.quantityEvidence.count ?: return null
       val familyProducts = index.bySource[discoveryKey(row.source)].orEmpty()
       val inferredBrands = if (identity.brand.isBlank() && familyProducts.isEmpty())
-        index.byBrand.keys.filter { titleNamesBrand(listing.title, it) }.take(2) else emptyList()
+        index.byBrand.keys.filter { it in listing.identityFacts.brandPhrases }.take(2) else emptyList()
       val pool = (familyProducts + index.byBrand[identity.brand].orEmpty() +
         inferredBrands.flatMap { index.byBrand[it].orEmpty() } +
         listing.identifiers.flatMap { index.byBarcode[it].orEmpty() }).distinctBy { it.asin }
@@ -6432,15 +6581,15 @@ private object ScanRuntime {
           (if (verifiedPackUnitIdentity(listing, product)) 6 else 0)
       }.thenByDescending { reverseSummaryOverlap(identity, index.identities.getValue(it.asin)) }
         .thenBy { it.quantityEvidence.count ?: Int.MAX_VALUE }).take(3)
-      val titleModel = modelCodes(stripQuantity(listing.title)).isNotEmpty()
-      val titleBrand = pool.any { titleNamesBrand(listing.title, it.brand) }
+      val titleModel = listing.identityFacts.neutralCodes.isNotEmpty()
+      val titleBrand = pool.any { it.identityFacts.brandKey.isNotBlank() && it.identityFacts.brandKey in listing.identityFacts.brandPhrases }
       val curatedFamily = reverseBulkSeeds[row.source.category].orEmpty().any { it.term == row.source.keyword }
       val familyWords = meaningfulTitle(row.source.keyword)
       val focusedTitle = curatedFamily && familyWords.size >= 2 &&
-        titleWords(listing.title).containsAll(familyWords)
+        listing.identityFacts.words.containsAll(familyWords)
       val identified = listing.identifiers.size == 1 ||
         ((identity.brand.isNotBlank() || titleBrand || focusedTitle) &&
-          (identity.models.isNotEmpty() || titleModel || measurementTokens(listing.title).isNotEmpty()))
+          (identity.models.isNotEmpty() || titleModel || listing.identityFacts.measurements.isNotEmpty()))
       // Protect a small independent-discovery lane, but don't spend detail
       // requests on a brand/category-only or generic cheap lot.
       if (related.isEmpty() && !identified) return null
@@ -6452,7 +6601,7 @@ private object ScanRuntime {
     private fun rankSupply(catalog: CatalogDiscovery, groups: List<List<SupplyCandidate>>): List<SupplyCandidate> {
       val index = supplyIndex(catalog)
       val ranked = groups.map { group ->
-        group.mapNotNull { rankSupplyCandidate(it, index) }
+        group.mapNotNull { if (stopRequested) null else rankSupplyCandidate(it, index) }
           .sortedWith(compareByDescending<SupplyCandidate> { it.evidenceScore }
             .thenBy { discoveryUnitCost(it.listing, true) ?: Double.MAX_VALUE }
             .thenByDescending { it.listing.quantityEvidence.count ?: 0 })
@@ -6537,12 +6686,22 @@ private object ScanRuntime {
       }
     }
 
-    private fun supplyMatches(listing: EbayListing, products: List<AmazonProduct>): List<Match> =
-      (listOfNotNull(findConfidentMatch(listing, products)) + findQuantityMatches(listing, products))
-        .distinctBy { it.product.asin }
+    private suspend fun supplyMatches(listing: EbayListing, index: CatalogMatchIndex): List<Match> {
+      var compared = 0
+      val matches = localWork("supply matching") {
+        val candidates = index.candidates(listing)
+        compared = candidates.size
+        (listOfNotNull(findConfidentMatch(listing, candidates)) + findQuantityMatches(listing, candidates))
+          .distinctBy { it.product.asin }
+      }
+      recordIndexSearch(index, compared)
+      return matches
+    }
 
     private suspend fun verifySupply(products: List<AmazonProduct>, rows: List<SupplyCandidate>): List<VerifiedSupply> {
       val result = mutableListOf<VerifiedSupply>()
+      var known = products.distinctBy { it.asin }
+      var index = localWork("index build") { CatalogMatchIndex(known) }
       for (row in rows) {
         if (stopRequested || haltReason.isNotBlank() || checked >= limit) break
         val key = listingKey(row.listing)
@@ -6562,15 +6721,17 @@ private object ScanRuntime {
         val listing = verified
         learned.add(ScanCandidate(listing, row.source.category, sourceKey))
         // Search the shared initial catalog and all already-read lookup results.
-        val known = (products + supplyCatalogCache.values.flatten()).distinctBy { it.asin }
-        var matches = supplyMatches(listing, known)
+        var matches = supplyMatches(listing, index)
         // A strong unpriced match is useful: reserve follow-up pricing instead
         // of spending another catalog query to find the same product again.
         if (matches.any { it.confidence != MatchConfidence.LOW }) supplyCatalogReuse++
         else {
           val additional = supplyCatalog(listing)
-          if (additional.isNotEmpty())
-            matches = supplyMatches(listing, (known + additional).distinctBy { it.asin })
+          if (additional.isNotEmpty()) {
+            known = (known + additional).distinctBy { it.asin }
+            index = localWork("index build") { CatalogMatchIndex(known) }
+            matches = supplyMatches(listing, index)
+          }
         }
         val strong = matches.any { it.confidence != MatchConfidence.LOW }
         supplyIdentityObservations.add(row.source to strong)
@@ -6864,145 +7025,154 @@ private object ScanRuntime {
         }
         researchedTargets.add(product.asin)
         processedAsins.add(product.asin)
-        var promising = 0
-        for (listing in page.listings) {
-          val key = listingKey(listing)
-          summaryKeys.add(key)
-          if (key in checkedKeys) continue // already verified by supply-led discovery
-          if (config.quantityMode) {
-            val units = listing.quantityEvidence.count
-            val pack = product.quantityEvidence.count
-            if (listing.quantityEvidence.conflict) diagnostics.summaryCountConflicts.add(key)
-            else if (reverseUnconfirmedCount(listing)) {
-              diagnostics.summaryUnknownCounts.add(key)
-              if (reversePossibleBulkHint(listing)) diagnostics.summaryCountHints.add(key)
-            }
-            else if (pack != null && units != null && units > pack && product.explicitPhysicalPackCount() == pack)
-              diagnostics.summaryLargerLots.add(key)
-          }
-          if (explicitSaleCountConflict(listing)) {
-            diagnostics.quantityConflictSkipped.add(key)
-            if (skippedKeys.add(key)) skippedSummary++
-            continue
-          }
-          if (explicitAftermarketWording.containsMatchIn(listing.title)) {
-            diagnostics.manufacturerSkipped.add(key)
-            if (skippedKeys.add(key)) skippedSummary++
-            continue
-          }
-          if (listingEvidence(listing, config.quantityMode) < 0 ||
-              (userMin != null && listing.price < userMin) ||
-              (userMax != null && listing.price > userMax)) {
-            if (skippedKeys.add(key)) skippedSummary++
-            continue
-          }
-          // A lot found for a 1-pack can be profitable on a 2-pack or another
-          // priced variant. Test related targets before pruning by cost.
-          val identity = reverseIdentity(listing)
-          val related = targets.filter { other ->
-            val compared = identities.getValue(other.product.asin)
-            val brandConflict = identity.brand.isNotBlank() && compared.brand.isNotBlank() &&
-              identity.brand != compared.brand
-            !brandConflict && (other.product.asin == product.asin || reverseRelatedSummary(identity, compared))
-          }
-          if (related.isEmpty()) {
-            if (skippedKeys.add(key)) skippedSummary++
-            continue
-          }
-          val compatibleManufacturers = related.filterNot { manufacturerIdentityConflict(listing, it.product) }
-          if (compatibleManufacturers.isEmpty()) {
-            diagnostics.manufacturerSkipped.add(key)
-            if (skippedKeys.add(key)) skippedSummary++
-            continue
-          }
-          diagnostics.manufacturerSkipped.remove(key)
-          val compatibleRoles = compatibleManufacturers.filterNot { accessoryHostConflict(listing, it.product) }
-          if (compatibleRoles.isEmpty()) {
-            if (key !in queued && key !in economicSkippedKeys) diagnostics.accessoryHostSkipped.add(key)
-            continue
-          }
-          diagnostics.accessoryHostSkipped.remove(key)
-          val plausible = compatibleRoles.filterNot { reverseClearlyImpossible(listing, it, config.quantityMode) }
-          if (plausible.isEmpty()) {
-            if (key !in queued) {
-              val brand = identity.brand.ifBlank {
-                knownValue(product.brand).takeIf { titleNamesBrand(listing.title, product.brand) }.orEmpty()
+        val promising = localWork("reverse screening") {
+          var pagePromising = 0
+          for (listing in page.listings) {
+            if (stopRequested) break
+            val key = listingKey(listing)
+            summaryKeys.add(key)
+            if (key in checkedKeys) continue // already verified by supply-led discovery
+            if (config.quantityMode) {
+              val units = listing.quantityEvidence.count
+              val pack = product.quantityEvidence.count
+              if (listing.quantityEvidence.conflict) diagnostics.summaryCountConflicts.add(key)
+              else if (reverseUnconfirmedCount(listing)) {
+                diagnostics.summaryUnknownCounts.add(key)
+                if (reversePossibleBulkHint(listing)) diagnostics.summaryCountHints.add(key)
               }
-              val alternative = unsampledPacksByBrand[brand]?.let {
-                reverseUnpricedBulkAlternative(listing, it, identity)
-              }
-              if (alternative != null) {
-                val score = 10.0 + listingEvidence(listing, true) +
-                  20.0 * reverseSummaryOverlap(identity, reverseIdentity(alternative))
-                queued[key] = ReverseCheck(listing, target, score, false, false,
-                  unpricedAlternative = alternative)
-                economicSkippedKeys.remove(key)
-                diagnostics.incompatiblePackSkipped.remove(key)
+              else if (pack != null && units != null && units > pack && product.explicitPhysicalPackCount() == pack)
                 diagnostics.summaryLargerLots.add(key)
-              } else {
-                economicSkippedKeys.add(key)
-                if (compatibleRoles.all { reverseSummaryEconomics(listing, it, config.quantityMode).sales == 0 })
-                  diagnostics.incompatiblePackSkipped.add(key)
-                else diagnostics.incompatiblePackSkipped.remove(key)
-              }
             }
-            continue
+            if (explicitSaleCountConflict(listing)) {
+              diagnostics.quantityConflictSkipped.add(key)
+              if (skippedKeys.add(key)) skippedSummary++
+              continue
+            }
+            if (explicitAftermarketWording.containsMatchIn(listing.title)) {
+              diagnostics.manufacturerSkipped.add(key)
+              if (skippedKeys.add(key)) skippedSummary++
+              continue
+            }
+            if (listingEvidence(listing, config.quantityMode) < 0 ||
+                (userMin != null && listing.price < userMin) ||
+                (userMax != null && listing.price > userMax)) {
+              if (skippedKeys.add(key)) skippedSummary++
+              continue
+            }
+            // A lot found for a 1-pack can be profitable on a 2-pack or another
+            // priced variant. Test related targets before pruning by cost.
+            val identity = reverseIdentity(listing)
+            val related = targets.filter { other ->
+              val compared = identities.getValue(other.product.asin)
+              val brandConflict = identity.brand.isNotBlank() && compared.brand.isNotBlank() &&
+                identity.brand != compared.brand
+              !brandConflict && (other.product.asin == product.asin || reverseRelatedSummary(identity, compared))
+            }
+            if (related.isEmpty()) {
+              if (skippedKeys.add(key)) skippedSummary++
+              continue
+            }
+            val compatibleManufacturers = related.filterNot { manufacturerIdentityConflict(listing, it.product) }
+            if (compatibleManufacturers.isEmpty()) {
+              diagnostics.manufacturerSkipped.add(key)
+              if (skippedKeys.add(key)) skippedSummary++
+              continue
+            }
+            diagnostics.manufacturerSkipped.remove(key)
+            val compatibleRoles = compatibleManufacturers.filterNot { accessoryHostConflict(listing, it.product) }
+            if (compatibleRoles.isEmpty()) {
+              if (key !in queued && key !in economicSkippedKeys) diagnostics.accessoryHostSkipped.add(key)
+              continue
+            }
+            diagnostics.accessoryHostSkipped.remove(key)
+            val estimates = compatibleRoles.associate { it.product.asin to reverseSummaryEconomics(listing, it, config.quantityMode) }
+            fun estimateFor(other: ReverseTarget) = estimates.getValue(other.product.asin)
+            val plausible = compatibleRoles.filterNot { reverseClearlyImpossible(listing, it, config.quantityMode, estimateFor(it)) }
+            if (plausible.isEmpty()) {
+              if (key !in queued) {
+                val brand = identity.brand.ifBlank {
+                  product.identityFacts.brandKey.takeIf { (product.identityFacts.brandKey.isNotBlank() && product.identityFacts.brandKey in listing.identityFacts.brandPhrases) }.orEmpty()
+                }
+                val alternative = unsampledPacksByBrand[brand]?.let {
+                  reverseUnpricedBulkAlternative(listing, it, identity)
+                }
+                if (alternative != null) {
+                  val score = 10.0 + listingEvidence(listing, true) +
+                    20.0 * reverseSummaryOverlap(identity, reverseIdentity(alternative))
+                  queued[key] = ReverseCheck(listing, target, score, false, false,
+                    unpricedAlternative = alternative)
+                  economicSkippedKeys.remove(key)
+                  diagnostics.incompatiblePackSkipped.remove(key)
+                  diagnostics.summaryLargerLots.add(key)
+                } else {
+                  economicSkippedKeys.add(key)
+                  if (compatibleRoles.all { estimateFor(it).sales == 0 })
+                    diagnostics.incompatiblePackSkipped.add(key)
+                  else diagnostics.incompatiblePackSkipped.remove(key)
+                }
+              }
+              continue
+            }
+            economicSkippedKeys.remove(key)
+            diagnostics.incompatiblePackSkipped.remove(key)
+            val economicCandidates = plausible.filter { other ->
+              val estimate = estimateFor(other)
+              estimate.room > 0.0 && estimate.net + 0.000001 >= other.economics.requiredProfitPerPack &&
+                estimate.cash + 0.000001 >= other.economics.requiredLotProfit &&
+                !reverseSummaryVariantMismatch(listing, other.product) &&
+                (!primaryModelConflict(listing, other.product) ||
+                  (config.quantityMode && verifiedPackUnitIdentity(listing, other.product))) &&
+                reverseRelatedSummary(identity, identities.getValue(other.product.asin)) &&
+                (!quantityOnly || estimate.sales > 1 || estimate.allocation < 1.0)
+            }
+            val viable = if (config.automatic && config.adaptiveDiscovery) economicCandidates.filter { other ->
+              reversePromisingIdentity(listing, other, config.quantityMode,
+                estimateFor(other), identity,
+                identities.getValue(other.product.asin))
+            } else economicCandidates
+            if (economicCandidates.isNotEmpty() && viable.isEmpty() && queued[key]?.promising != true)
+              diagnostics.weakPromisingIdentity.add(key)
+            else if (viable.isNotEmpty()) diagnostics.weakPromisingIdentity.remove(key)
+            val isPromising = viable.isNotEmpty()
+            for (other in viable) {
+              val estimate = estimateFor(other)
+              if ((estimate.sales > 1 || estimate.allocation < 1.0) &&
+                  pool.quantityHitKeys.add("${other.product.asin}|$key"))
+                quantityHitsByAsin[other.product.asin] = (quantityHitsByAsin[other.product.asin] ?: 0) + 1
+            }
+            val bulkViable = if (config.automatic && config.adaptiveDiscovery && config.quantityMode)
+              viable.filter { reverseIsBulkPlan(estimateFor(it)) } else emptyList()
+            val uncertainBulk = if (config.automatic && config.adaptiveDiscovery && config.quantityMode)
+              plausible.filter { reverseNeedsBulkDetail(listing, it, identity, identities.getValue(it.product.asin)) }
+              else emptyList()
+            val recoveryTargets = if (config.automatic && config.adaptiveDiscovery && !isPromising)
+              plausible.filter { reverseRecoverableDetail(listing, it, config.quantityMode, quantityOnly,
+                identity, identities.getValue(it.product.asin), estimateFor(it)) } else emptyList()
+            val targetPool = bulkViable.ifEmpty { viable.ifEmpty {
+              uncertainBulk.ifEmpty { recoveryTargets.ifEmpty { plausible } }
+            } }
+            val scoredTargets = targetPool.map { other ->
+              other to reverseSummaryScore(listing, other, config.quantityMode, identity,
+                identities.getValue(other.product.asin), estimateFor(other))
+            }
+            val best = scoredTargets.maxByOrNull { it.second } ?: continue
+            val bestTarget = best.first
+            val estimate = estimateFor(bestTarget)
+            val needsBulkDetail = bestTarget in uncertainBulk
+            val recoveryEligible = bestTarget in recoveryTargets
+            val score = best.second +
+              (if (needsBulkDetail) 12.0 else 0.0)
+            if (score <= -1000.0) continue
+            val quantityCandidate = config.quantityMode && reverseIsBulkPlan(estimate)
+            val old = queued[key]
+            val row = ReverseCheck(listing, bestTarget, score, isPromising, quantityCandidate,
+              needsBulkDetail, recoveryEligible)
+            if (old == null || row.selectionPriority > old.selectionPriority ||
+                (row.selectionPriority == old.selectionPriority && row.score > old.score))
+              queued[key] = row
+            if (isPromising) pagePromising++
           }
-          economicSkippedKeys.remove(key)
-          diagnostics.incompatiblePackSkipped.remove(key)
-          val economicCandidates = plausible.filter { other ->
-            val estimate = reverseSummaryEconomics(listing, other, config.quantityMode)
-            estimate.room > 0.0 && estimate.net + 0.000001 >= other.economics.requiredProfitPerPack &&
-              estimate.cash + 0.000001 >= other.economics.requiredLotProfit &&
-              !reverseSummaryVariantMismatch(listing, other.product) &&
-              (!primaryModelConflict(listing, other.product) ||
-                (config.quantityMode && verifiedPackUnitIdentity(listing, other.product))) &&
-              reverseRelatedSummary(identity, identities.getValue(other.product.asin)) &&
-              (!quantityOnly || estimate.sales > 1 || estimate.allocation < 1.0)
-          }
-          val viable = if (config.automatic && config.adaptiveDiscovery) economicCandidates.filter { other ->
-            reversePromisingIdentity(listing, other, config.quantityMode,
-              reverseSummaryEconomics(listing, other, config.quantityMode), identity,
-              identities.getValue(other.product.asin))
-          } else economicCandidates
-          if (economicCandidates.isNotEmpty() && viable.isEmpty() && queued[key]?.promising != true)
-            diagnostics.weakPromisingIdentity.add(key)
-          else if (viable.isNotEmpty()) diagnostics.weakPromisingIdentity.remove(key)
-          val isPromising = viable.isNotEmpty()
-          for (other in viable) {
-            val estimate = reverseSummaryEconomics(listing, other, config.quantityMode)
-            if ((estimate.sales > 1 || estimate.allocation < 1.0) &&
-                pool.quantityHitKeys.add("${other.product.asin}|$key"))
-              quantityHitsByAsin[other.product.asin] = (quantityHitsByAsin[other.product.asin] ?: 0) + 1
-          }
-          val bulkViable = if (config.automatic && config.adaptiveDiscovery && config.quantityMode)
-            viable.filter { reverseIsBulkPlan(reverseSummaryEconomics(listing, it, true)) } else emptyList()
-          val uncertainBulk = if (config.automatic && config.adaptiveDiscovery && config.quantityMode)
-            plausible.filter { reverseNeedsBulkDetail(listing, it, identity, identities.getValue(it.product.asin)) }
-            else emptyList()
-          val recoveryTargets = if (config.automatic && config.adaptiveDiscovery && !isPromising)
-            plausible.filter { reverseRecoverableDetail(listing, it, config.quantityMode, quantityOnly,
-              identity, identities.getValue(it.product.asin)) } else emptyList()
-          val targetPool = bulkViable.ifEmpty { viable.ifEmpty {
-            uncertainBulk.ifEmpty { recoveryTargets.ifEmpty { plausible } }
-          } }
-          val bestTarget = targetPool.maxByOrNull {
-            reverseSummaryScore(listing, it, config.quantityMode, identity, identities.getValue(it.product.asin))
-          } ?: continue
-          val estimate = reverseSummaryEconomics(listing, bestTarget, config.quantityMode)
-          val needsBulkDetail = bestTarget in uncertainBulk
-          val recoveryEligible = bestTarget in recoveryTargets
-          val score = reverseSummaryScore(listing, bestTarget, config.quantityMode, identity, identities.getValue(bestTarget.product.asin)) +
-            (if (needsBulkDetail) 12.0 else 0.0)
-          if (score <= -1000.0) continue
-          val quantityCandidate = config.quantityMode && reverseIsBulkPlan(estimate)
-          val old = queued[key]
-          val row = ReverseCheck(listing, bestTarget, score, isPromising, quantityCandidate,
-            needsBulkDetail, recoveryEligible)
-          if (old == null || row.selectionPriority > old.selectionPriority ||
-              (row.selectionPriority == old.selectionPriority && row.score > old.score))
-            queued[key] = row
-          if (isPromising) promising++
+          pagePromising
         }
         candidateCount = minOf(limit, checked + queued.size)
         promising
@@ -7073,7 +7243,7 @@ private object ScanRuntime {
     }
 
     private suspend fun verifyListings(prepared: PreparedReverseScan, rows: List<ReverseCheck>) {
-      val products = prepared.products
+      val index = localWork("index build") { CatalogMatchIndex(prepared.products) }
       val targetByAsin = prepared.targets.associateBy { it.product.asin }
       val sampledAsins = prepared.sampledAsins
       for (row in rows) {
@@ -7092,17 +7262,24 @@ private object ScanRuntime {
           val targetProduct = row.comparisonTarget
           var regularReason = ""
           var quantityReason = ""
-          val regular = listOfNotNull(findConfidentMatch(listing, products) { product, reason ->
-            if (product.asin == targetProduct.asin) regularReason = reason
-          })
-          val quantities = if (config.quantityMode) findQuantityMatches(listing, products) { product, reason ->
-            if (product.asin == targetProduct.asin) quantityReason = reason
-          } else emptyList()
+          var compared = 0
+          val (regular, quantities) = localWork("reverse matching") {
+            val candidates = index.candidates(listing, targetProduct.asin)
+            compared = candidates.size
+            val direct = listOfNotNull(findConfidentMatch(listing, candidates) { product, reason ->
+              if (product.asin == targetProduct.asin) regularReason = reason
+            })
+            val bulk = if (config.quantityMode) findQuantityMatches(listing, candidates) { product, reason ->
+              if (product.asin == targetProduct.asin) quantityReason = reason
+            } else emptyList()
+            direct to bulk
+          }
+          recordIndexSearch(index, compared)
           if (config.quantityMode) {
             val units = listing.quantityEvidence.count
             val pack = targetProduct.quantityEvidence.count
             val quantityOutcome = when {
-              componentPackageRisk(listing.title) || componentPackageRisk(targetProduct.title) ->
+              (listing.identityFacts.kind != null) || componentPackageRisk(targetProduct.title) ->
                 "retail package contents not sellable pack units"
               units == null -> "eBay count unknown"
               units < 2 -> "no multi-unit lot"
@@ -7296,6 +7473,9 @@ private object ScanRuntime {
           (if (hybridEnabled) ", optional fees ${optionalFeeMs / 1000}" else "") + ". " else "") +
         "API timing (operations / cumulative seconds, includes pacing): " +
         apiTimings.entries.joinToString(" · ") { "${it.key} ${it.value.calls}/${it.value.ms / 1000}" } + ". " +
+        "Local matching (elapsed seconds): " +
+        localTimings.entries.joinToString(" · ") { "${it.key} ${String.format(Locale.US, "%.1f", it.value / 1000.0)}" } +
+        "; indexed $indexedCandidateRows/$indexedFullRows catalog rows across $indexedListings comparisons. " +
         (if (hybridEnabled) "Catalog cache hits: initial $initialCacheHits, supply $supplyCacheHits; offer/fee quotes refreshed each scan. " else "") +
         "Catalog screening: ${decodedCatalogAsins.size} decoded ASINs, $usablePricedTargets usable priced targets. " +
         (if (rejectedCatalog.isNotEmpty()) "Catalog exclusions: " +
