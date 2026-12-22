@@ -79,7 +79,7 @@ jobs:
 
           echo "$verification"
 
-          actual=$(echo "$verification" | awk -F': ' '/Signer #1 certificate SHA-256 digest:/ {print tolower($2)}')
+          actual=$(printf '%s\n' "$verification" | awk -F': ' '/certificate SHA-256 digest:/ {print tolower($NF)}' | sort -u)
 
           if [ "$expected" != "$actual" ]; then
             echo "Signing certificate verification failed."
