@@ -1811,7 +1811,7 @@ private val countWords = mapOf("one" to 1, "two" to 2, "three" to 3, "four" to 4
   "duo" to 2, "triple" to 3, "quadruple" to 4)
 private const val QUANTITY_TOKEN = """[0-9]{1,3}|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve"""
 private const val PACK_ALIAS = """single|twin|double|duo|triple|quadruple"""
-private const val PHYSICAL_UNIT_NOUN = """units?|tubs?|tins?|jars?|bottles?|containers?|cans?|rolls?|bars?|(?:replacement\s+)?(?:water\s+)?filters?|(?:(?:ink|toner)\s+)?cartridges?|pens?|pencils?|markers?|toothbrush(?:es)?|brush\s+heads?|batter(?:y|ies)|golf\s+balls?|tennis\s+balls?|ea(?:ch)?"""
+private const val PHYSICAL_UNIT_NOUN = """units?|tubs?|tins?|jars?|bottles?|containers?|cans?|rolls?|bars?|(?:replacement\s+)?(?:water\s+)?filters?|(?:(?:ink|toner)\s+)?cartridges?|pens?|pencils?|markers?|toothbrush(?:es)?|brush\s+heads?|batter(?:y|ies)(?![\s‐‑–-]+powered\b)|golf\s+balls?|tennis\s+balls?|ea(?:ch)?"""
 private val countPatterns = listOf(
   Regex("""\b($PACK_ALIAS)\s*[-‐‑– ]?\s*(?:packs?|pks?)\b""", RegexOption.IGNORE_CASE),
   Regex("""\b($QUANTITY_TOKEN)\s*[-‐‑– ]?\s*(?:packs?|counts?|ct|pks?)\b""", RegexOption.IGNORE_CASE),
@@ -1861,6 +1861,8 @@ private fun unresolvedLotComponents(ebay: EbayListing, product: AmazonProduct): 
       (titleWords(left).any { it !in productWords } || titleWords(right).any { it !in productWords })
   }
 }
+private val batteryPoweredPrefix = Regex("""^batter(?:y|ies)[\s‐‑–-]+powered\b""",
+  RegexOption.IGNORE_CASE)
 private val leadingCount = Regex("""^\s*($QUANTITY_TOKEN)\s+(?=([a-z]+)\b)""", RegexOption.IGNORE_CASE)
 private val notQuantity = setOf("in", "inch", "inches", "foot", "feet", "oz", "ounce",
   "ounces", "lb", "lbs", "gb", "tb", "mb", "mm", "cm", "ml", "liter", "litre",
@@ -1877,7 +1879,10 @@ private fun leadingQuantity(title: String): MatchResult? {
     val count = countToken(it.groupValues[1]) ?: 0
     val cartridgeCode = next in setOf("cartridge", "cartridges") &&
       (count > 24 || (count > 1 && next == "cartridge"))
-    !cartridgeCode && next !in notQuantity && next in setOf("unit", "units", "tub", "tubs", "tin", "tins",
+    // A power-source adjective (e.g. "100 Battery Powered Toothbrush")
+    // cannot independently establish quantity. Explicit lot/pack wording can.
+    val powerSource = batteryPoweredPrefix.containsMatchIn(title.substring(it.range.last + 1))
+    !cartridgeCode && !powerSource && next !in notQuantity && next in setOf("unit", "units", "tub", "tubs", "tin", "tins",
       "jar", "jars", "bottle", "bottles", "container", "containers", "can", "cans",
       "roll", "rolls", "bar", "bars", "filter", "filters", "cartridge", "cartridges",
       "pen", "pens", "pencil", "pencils", "marker", "markers", "toothbrush", "toothbrushes",
@@ -4826,6 +4831,28 @@ private fun saveReverseRecentAsins(context: Context, recent: Map<String, Long>, 
   discoveryPrefs(context).edit().putString("reverseRecentAsins", json.toString()).apply()
 }
 
+// Preserve family-level round-robin coverage, but don't use the first two
+// or three slots on nearly identical pack sizes when distinct verified sizes
+// are available. Fresh ASINs stay ahead of previously researched ones.
+// This reorders only eligible products, never changes a quantity or match.
+private fun diversifyReversePackSizes(ordered: List<AmazonProduct>,
+  recentAsins: Map<String, Long>): List<AmazonProduct> {
+  val (confirmed, unconfirmed) = ordered.partition { reverseHasPhysicalPack(it) }
+  val (fresh, recent) = confirmed.partition { it.asin !in recentAsins }
+  fun distinctPacksFirst(rows: List<AmazonProduct>): List<AmazonProduct> {
+    val seen = mutableSetOf<Int>()
+    val first = mutableListOf<AmazonProduct>()
+    val remainder = mutableListOf<AmazonProduct>()
+    for (product in rows) {
+      val count = product.quantityEvidence.count
+      if (count != null && seen.add(count)) first.add(product)
+      else remainder.add(product)
+    }
+    return first + remainder
+  }
+  return distinctPacksFirst(fresh) + distinctPacksFirst(recent) + unconfirmed
+}
+
 private fun balancedReverseCatalog(groups: List<List<ReverseCatalogCandidate>>, cap: Int): List<ReverseCatalogCandidate> {
   val seen = mutableSetOf<String>()
   val result = mutableListOf<ReverseCatalogCandidate>()
@@ -5038,6 +5065,13 @@ private fun prioritizedReverseChecks(candidates: Collection<ReverseCheck>, limit
   // opportunities first, then other promising rows; no blind exploration fill.
   if (quantityMode) addDiverse(promising.filter { it.quantityCandidate }, limit - selected.size, relax = true)
   addDiverse(promising, limit - selected.size, relax = true)
+  // If good candidates used fewer slots than requested, allow up to another
+  // 10% of the cap for credible bulk listings with an unconfirmed count.
+  // reverseNeedsBulkDetail already checks variant, brand and title evidence,
+  // as well as plausible unit economics. Never fill with arbitrary weak rows.
+  if (automatic && quantityMode)
+    addDiverse(bulkReview, minOf(limit - selected.size, maxOf(1, limit / 10)),
+      exploratory = true, relax = true)
   return selected.values.toList()
 }
 
@@ -5198,6 +5232,12 @@ private object ScanRuntime {
     var uncertainBulkQueued = 0
     var uncertainBulkChecked = 0
     var confirmedPackSampled = 0
+    var freshSampledAsins = 0
+    var diversePackFamilies = 0
+    var packSampleMix = ""
+    var promisingQueued = 0
+    var promisingSelected = 0
+    var exploratorySelected = 0
     var confirmedPackTargets = 0
     var searchedTargetCount = 0
     var bulkFocusedSearches = 0
@@ -5353,12 +5393,14 @@ private object ScanRuntime {
             reason == null
           }.sortedWith(compareBy<AmazonProduct> {
               if (config.automatic && config.adaptiveDiscovery && config.quantityMode && !reverseHasPhysicalPack(it)) 1 else 0
-            }.thenBy { if (config.adaptiveDiscovery && it.asin in recentAsins) 1 else 0 }
+            }.thenBy { if (config.adaptiveDiscovery) recentAsins[it.asin] ?: 0L else 0L }
               .thenByDescending { (if (config.adaptiveDiscovery) reverseCatalogPriority(it) else reverseCatalogEvidence(it).toDouble()) +
                 (if (config.quantityMode && reverseHasPhysicalPack(it)) 3.0 else 0.0) })
           eligible.forEach { allCatalogAsins.add(it.asin) }
           eligibleCatalog = allCatalogAsins.size
-          groups.add(eligible.map { ReverseCatalogCandidate(it, query) })
+          val ordered = if (config.automatic && config.adaptiveDiscovery && config.quantityMode)
+            diversifyReversePackSizes(eligible, recentAsins) else eligible
+          groups.add(ordered.map { ReverseCatalogCandidate(it, query) })
         } catch (e: ScanStoppedException) { throw e }
         catch (e: CancellationException) { throw e }
         catch (e: Exception) {
@@ -5382,6 +5424,13 @@ private object ScanRuntime {
       val sampledAsins = sample.map { it.product.asin }.toSet()
       sampled = sample.size
       confirmedPackSampled = sample.count { reverseHasPhysicalPack(it.product) }
+      freshSampledAsins = sample.count { it.product.asin !in recentAsins }
+      val confirmedSample = sample.filter { reverseHasPhysicalPack(it.product) }
+      diversePackFamilies = confirmedSample.groupBy { discoveryKey(it.source) }.values.count { group ->
+        group.mapNotNull { it.product.quantityEvidence.count }.distinct().size > 1
+      }
+      packSampleMix = confirmedSample.mapNotNull { it.product.quantityEvidence.count }
+        .groupingBy { it }.eachCount().toSortedMap().entries.joinToString(", ") { "${it.key}-unit: ${it.value}" }
       val targets = mutableListOf<ReverseTarget>()
       // Price the bounded product sample in the existing batches of at most 20,
       // preserving the shared SP-API pacing and retry rules.
@@ -5411,8 +5460,12 @@ private object ScanRuntime {
             if (price.fbaFeeAt(lowestOffer.totalPrice) == null) {
               unavailableFees++; continue
             }
+            // Valid offer and fee data were obtained even if this ASIN
+            // ultimately has no eBay search slot. Avoid repeatedly pricing it
+            // ahead of never-sampled candidates in the next automatic round.
+            processedAsins.add(asin)
             val economics = reverseEconomics(row.product, price, config)
-            if (economics == null) { noBuyingRoom++; processedAsins.add(asin); continue }
+            if (economics == null) { noBuyingRoom++; continue }
             targets.add(ReverseTarget(row, price, economics))
           }
           if (result.throttled) pricingNotice = "Amazon pricing throttled; only already priced ASINs were searched."
@@ -5683,6 +5736,9 @@ private object ScanRuntime {
       if (config.automatic && benchmarkAsin in researchedTargets) pilotBenchmark = "sampled, priced and eBay searched"
       val rows = prioritizedReverseChecks(queued.values, limit, config.automatic, config.quantityMode)
       queuedSummaryCount = queued.size
+      promisingQueued = queued.values.count { it.promising }
+      promisingSelected = rows.count { it.promising }
+      exploratorySelected = rows.size - promisingSelected
       promisingQuantitySummaries = queued.values.count { it.promising && it.quantityCandidate }
       uncertainBulkQueued = queued.values.count { it.needsBulkDetail }
       // The larger-lot diagnostics are based on the originating target and
@@ -5982,6 +6038,12 @@ private object ScanRuntime {
       "${qualified.size} listings meet scan-start profit criteria (${confident.size} medium/high), $qualifiedProducts unique Amazon products. " +
       "Discovery coverage: $confirmedPackSampled sampled ASINs with explicit pack counts, $confirmedPackTargets priced with buying room, " +
       "$searchedTargetCount targets searched, $bulkFocusedSearches lot-first targets. " +
+      (if (config.automatic && config.adaptiveDiscovery)
+        "Sample diversity: $freshSampledAsins ASINs not recently processed, ${sampled - freshSampledAsins} previously processed; " +
+        "$diversePackFamilies families sampled at more than one confirmed pack size" +
+        (if (packSampleMix.isNotBlank()) " ($packSampleMix)" else "") + ". " else "") +
+      "Detail selection: $promisingSelected of $promisingQueued promising summaries selected; " +
+      "$exploratorySelected exploratory summaries selected; ${(limit - candidateCount).coerceAtLeast(0)} unused detail slots. " +
       (if (pilotBenchmark.isNotBlank()) "Pilot benchmark B002FYCICW: $pilotBenchmark. " else "") +
       (if (config.automatic && config.adaptiveDiscovery)
         "Follow-up pricing: ${deferredUnpriced.size} identity-matched listings with unsampled ASINs; " +
