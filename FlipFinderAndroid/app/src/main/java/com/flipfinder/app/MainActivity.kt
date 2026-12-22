@@ -409,7 +409,8 @@ private fun reverseDiscoveryQueries(context: Context, categories: Set<String>, l
   val ordered = selected.drop(rotation) + selected.take(rotation)
   // Spend more catalog searches across different families, not more pricing
   // batches. Keep one family per chosen category before adding second families.
-  val extraFamilies = if (bulkFocused && limit >= 50) minOf(6, selected.size) else 0
+  val extraFamilies = if (bulkFocused && limit >= 50)
+    minOf(if (limit >= 100) 10 else 6, selected.size) else 0
   val budget = minOf(20, maxOf(selected.size, (limit + 9) / 10 + extraFamilies))
   val groups = ordered.map { category ->
     val seeds = reverseSeedPool(category, adaptive, quantityMode)
@@ -1799,6 +1800,63 @@ private fun primaryModelConflict(ebay: EbayListing, product: AmazonProduct): Boo
   return a.isNotBlank() && b.isNotBlank() && a != b
 }
 
+// Catalog-backed unit identity, not a generic rule that different model numbers
+// can be ignored. The 2016 Pilot catalog (p.22) identifies the same black G2
+// bold pen in 4- and 12-unit packages. These verified references are deliberately
+// narrow; extend only with documented maker evidence for the same physical unit.
+// https://www.deryadagitim.com/wp-content/uploads/Pilot-katalog.pdf#page=22
+// UPCs corroborated by the manufacturer-number listings for these exact packs.
+private data class CatalogPackReference(val unitKey: String, val units: Int,
+  val models: Set<String>, val gtin: String)
+private val verifiedCatalogPacks = listOf(
+  CatalogPackReference("pilot-g2-black-bold-1mm", 4,
+    setOf("31254", "g21c4blk", "pil31254"), "00072838312549"),
+  CatalogPackReference("pilot-g2-black-bold-1mm", 12,
+    setOf("31256", "g21blk", "pil31256"), "00072838312563")
+)
+private val pilotBoldPoint = Regex("""(?<![0-9.])1(?:\.0+)?\s*mm\b""", RegexOption.IGNORE_CASE)
+private val pilotOtherPoint = Regex("""\b(?:extra[- ]?fine|fine|medium|ultra[- ]?fine|refills?|erasable|mini|limited[- ]edition|fashion|metallic|assorted|multicolou?r)\b""", RegexOption.IGNORE_CASE)
+private val catalogNumericCode = Regex("""\b[0-9]{5}\b""")
+
+private fun verifiedCatalogPack(title: String, brand: String, models: List<String>,
+  identifiers: List<String>): CatalogPackReference? {
+  // Require affirmative, independent variant evidence in both titles; a
+  // bare SKU, a matching brand, or a generic product name is insufficient.
+  val words = titleWords(title)
+  if (knownValue(brand) !in setOf("", "pilot") || !titleNamesBrand(title, "Pilot") ||
+      !Regex("""\bg[- ]?2\b""", RegexOption.IGNORE_CASE).containsMatchIn(title) ||
+      "gel" !in words || words.none { it == "pen" || it == "pens" } ||
+      "black" !in words || "bold" !in words || !pilotBoldPoint.containsMatchIn(title) ||
+      pilotOtherPoint.containsMatchIn(title)) return null
+  if (words.any { it in setOf("blue", "red", "green", "purple", "pink", "orange", "white", "yellow", "brown", "gray", "grey", "silver", "gold") }) return null
+  // A second explicit tip size, a foreign model reference or an unexpected
+  // barcode is a reason to stop, not a reason to fall back to title guessing.
+  if (measurementTokens(title).any { it.endsWith("mm") && it != "1.0mm" }) return null
+  val structured = models.map { modelValue(it) }.filter { it.isNotBlank() }.toSet()
+  val titleCodes = catalogNumericCode.findAll(title).map { it.value }.toSet()
+  val titleModels = words.intersect(verifiedCatalogPacks.flatMap { it.models }.toSet())
+  val refs = structured + titleCodes + titleModels + modelCodes(stripQuantity(title))
+  val familyOnly = setOf("pilotg2", "pilotg21", "g21", "g2pilot")
+  return verifiedCatalogPacks.singleOrNull { ref ->
+    (refs.any { it in ref.models } || ref.gtin in identifiers) &&
+      refs.all { it in ref.models || it in familyOnly } &&
+      identifiers.all { it == ref.gtin }
+  }
+}
+
+// Only for quantity comparisons. A matching unit is not evidence that the
+// source lot already contains factory retail packs of the Amazon SKU.
+private fun verifiedPackUnitIdentity(listing: EbayListing, product: AmazonProduct): Boolean {
+  val units = listing.quantityEvidence.count ?: return false
+  val pack = product.quantityEvidence.count ?: return false
+  if (units <= pack || pack <= 0 || listing.quantityEvidence.conflict ||
+      product.quantityEvidence.conflict || !listing.quantityEvidence.textConfirmed ||
+      product.explicitPhysicalPackCount() != pack) return false
+  val a = verifiedCatalogPack(listing.title, listing.brand, listing.models + listing.model, listing.identifiers) ?: return false
+  val b = verifiedCatalogPack(product.title, product.brand, product.models + product.model, product.identifiers) ?: return false
+  return a.unitKey == b.unitKey && a.units != b.units && units % a.units == 0 && pack == b.units
+}
+
 private fun otherModelReferences(primary: String, models: List<String>): List<String> =
   models.filter { modelValue(it).isNotBlank() && modelValue(it) != modelValue(primary) }
     .distinctBy { modelValue(it) }
@@ -2688,7 +2746,8 @@ private fun findQuantityMatches(ebay: EbayListing, products: List<AmazonProduct>
     val sizesB = measurementTokens(p.title)
     val modelsB = (p.models + p.model).map { modelValue(it) }.filter { it.isNotBlank() }.toSet()
     val sameModel = modelsA.intersect(modelsB).isNotEmpty()
-    if (modelsA.isNotEmpty() && modelsB.isNotEmpty() && !sameModel) return@mapNotNull reject(p, "model conflict")
+    val catalogUnit = verifiedPackUnitIdentity(ebay, p)
+    if (modelsA.isNotEmpty() && modelsB.isNotEmpty() && !sameModel && !catalogUnit) return@mapNotNull reject(p, "model conflict")
     val sameBarcode = ebay.identifiers.intersect(p.identifiers.toSet()).isNotEmpty()
     val wordsB = quantityWords(p.title)
     val shared = wordsA.intersect(wordsB).size
@@ -2697,25 +2756,26 @@ private fun findQuantityMatches(ebay: EbayListing, products: List<AmazonProduct>
     val similarity = if (wordsA.size + wordsB.size > 0) 2.0 * shared / (wordsA.size + wordsB.size) else 0.0
     val codesA = modelCodes(stripQuantity(ebay.title))
     val codesB = modelCodes(stripQuantity(p.title))
-    if (!sameModel && !sameBarcode && codesA.isNotEmpty() && codesB.isNotEmpty() &&
+    if (!sameModel && !sameBarcode && !catalogUnit && codesA.isNotEmpty() && codesB.isNotEmpty() &&
         codesA.intersect(codesB).isEmpty()) return@mapNotNull reject(p, "title model conflict")
     val strongIdentity = exactBrand && (sameModel || sameBarcode) && shared >= 2 && coverage >= 0.50
     val titleIdentity = shared >= 3 && coverage >= 0.70 && similarity >= 0.55
-    if (!strongIdentity && !titleIdentity) return@mapNotNull reject(p, "insufficient unit identity")
-    if (primaryModelConflict(ebay, p)) return@mapNotNull reject(p, "primary model conflict")
+    if (!strongIdentity && !titleIdentity && !catalogUnit) return@mapNotNull reject(p, "insufficient unit identity")
+    if (primaryModelConflict(ebay, p) && !catalogUnit) return@mapNotNull reject(p, "primary model conflict")
     // Identical quantity-neutral identity words can support medium confidence
     // only with a confirmed brand, clear counts and no conflicting barcode.
     // Similar (but unequal) titles remain low; packaging still needs review.
     val strongTitle = exactBrand && wordsA == wordsB && shared >= 4 &&
       sizesA == sizesB && (ebay.identifiers.isEmpty() || p.identifiers.isEmpty() || sameBarcode)
     val explanation = when {
+      catalogUnit -> "Catalog-backed pack identifiers match individual unit; Amazon retail packaging not verified"
       strongIdentity -> "Brand and model/barcode evidence match"
       strongTitle -> "Brand and quantity-neutral product title match"
       else -> "Similar quantity-neutral title and brand"
     }
     Match(p, "$explanation; verify identical units and retail packaging",
-      if (strongIdentity || strongTitle) MatchConfidence.MEDIUM else MatchConfidence.LOW,
-      similarity + coverage + (if (strongIdentity) 3.0 else 0.0), QuantityPlan(units, pack))
+      if (catalogUnit || strongIdentity || strongTitle) MatchConfidence.MEDIUM else MatchConfidence.LOW,
+      similarity + coverage + (if (catalogUnit || strongIdentity) 3.0 else 0.0), QuantityPlan(units, pack))
   }.sortedWith(compareByDescending<Match> { it.confidence.priority }.thenByDescending { it.score })
   // Price distinct ASINs even if they share a pack size. Prefer diversity first,
   // then the next-best identity candidates, bounded to five alternatives per eBay lot.
@@ -4365,6 +4425,7 @@ fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Un
     MatchConfidence.LOW -> MaterialTheme.colorScheme.error
   }
   val profitColor = if (liveListingWarning.isNotBlank() || result.matchConfidence == MatchConfidence.LOW) Color(0xFFFBBF24)
+    else if (plan != null && result.profit >= 0) Color(0xFFFBBF24)
     else if (result.profit >= 0) Color(0xFF4ADE80) else MaterialTheme.colorScheme.error
   val ebayUnits = (plan?.ebayUnits ?: result.ebay.quantityEvidence.count ?: result.ebay.packQuantity)?.toString() ?: "Unknown"
   val amazonUnits = (plan?.amazonUnits ?: result.amazon.quantityEvidence.count ?: result.amazon.packQuantity)?.toString() ?: "Unknown"
@@ -4386,9 +4447,12 @@ fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Un
             tint = confidenceColor, modifier = Modifier.size(18.dp))
         }
         Spacer(Modifier.weight(1f))
-        Text(if (result.matchConfidence == MatchConfidence.LOW) "Review only · $estimateLabel" else estimateLabel,
-          style = MaterialTheme.typography.labelMedium,
-          color = if (result.matchConfidence != MatchConfidence.LOW && result.basis == EstimateBasis.CURRENT)
+        Text(when {
+          result.matchConfidence == MatchConfidence.LOW -> "Review only · $estimateLabel"
+          plan != null -> "Packaging review · $estimateLabel"
+          else -> estimateLabel
+        }, style = MaterialTheme.typography.labelMedium,
+          color = if (plan == null && result.matchConfidence != MatchConfidence.LOW && result.basis == EstimateBasis.CURRENT)
             MaterialTheme.colorScheme.onSurfaceVariant else Color(0xFFFBBF24))
       }
       if (matchExpanded) {
@@ -4397,9 +4461,13 @@ fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Un
           Text(result.matchReason, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium)
           if (result.matchConfidence == MatchConfidence.LOW) Text("Low identity confidence · review score capped at 49/100. Verify before relying on the estimate.",
             color = Color(0xFFFBBF24), style = MaterialTheme.typography.labelSmall)
-          if (primaryModelConflict(result.ebay, result.amazon))
-            Text("Primary model numbers differ. Verify the exact product.",
+          if (primaryModelConflict(result.ebay, result.amazon)) {
+            if (plan != null && verifiedPackUnitIdentity(result.ebay, result.amazon))
+              Text("Documented pack-specific product numbers differ; check retail packaging.",
+                color = Color(0xFFFBBF24), style = MaterialTheme.typography.bodySmall)
+            else Text("Primary model numbers differ. Verify the exact product.",
               color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+          }
           if (plan != null) Text("Unit identity is a separate check from retail packaging. Confirm the pack form and product number match the Amazon listing before selling; a split lot is not a factory-sealed smaller pack by default. Alternative comparisons for one lot cannot be added together.",
             color = Color(0xFFFBBF24), style = MaterialTheme.typography.bodySmall)
           Text("Full titles, identifiers and variants are in Listing comparison.", style = MaterialTheme.typography.labelSmall)
@@ -4464,7 +4532,7 @@ fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Un
         }
       }
       if (plan != null) {
-        Text("${plan.ebayUnits} units → ${plan.sellablePacks} complete Amazon packs" +
+        Text("${plan.ebayUnits} units → ${plan.sellablePacks} potential Amazon packs" +
           (if (plan.leftovers > 0) " · ${plan.leftovers} leftover" else ""),
           style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Medium)
         Text("Retail packaging not verified · may require repackaging",
@@ -4682,7 +4750,8 @@ private fun selectResults(scannerResults: List<ScannerDeal>, criteria: ResultCri
   scannerResults.mapNotNull { raw ->
     if (accessoryHostConflict(raw.ebay, raw.amazon) || manufacturerIdentityConflict(raw.ebay, raw.amazon) ||
         explicitProductVariantReason(raw.ebay, raw.amazon) != null ||
-        primaryModelConflict(raw.ebay, raw.amazon) ||
+        (primaryModelConflict(raw.ebay, raw.amazon) &&
+          !(raw.quantityPlan != null && verifiedPackUnitIdentity(raw.ebay, raw.amazon))) ||
         (raw.quantityPlan != null && (componentPackageRisk(raw.ebay.title) || componentPackageRisk(raw.amazon.title))) ||
         explicitSaleCountConflict(raw.ebay, raw.quantityPlan?.ebayUnits ?: raw.ebay.quantityEvidence.count) ||
         (raw.quantityPlan != null && !raw.ebay.quantityEvidence.textConfirmed)) return@mapNotNull null
@@ -5184,7 +5253,8 @@ private fun reversePossibleBulkHint(listing: EbayListing): Boolean =
 private fun reverseCredibleIdentity(listing: EbayListing, product: AmazonProduct,
   a: ReverseIdentity, b: ReverseIdentity): Boolean {
   if (manufacturerIdentityConflict(listing, product) || accessoryHostConflict(listing, product) ||
-      primaryModelConflict(listing, product) || reverseSummaryVariantMismatch(listing, product)) return false
+      (primaryModelConflict(listing, product) && !verifiedPackUnitIdentity(listing, product)) ||
+      reverseSummaryVariantMismatch(listing, product)) return false
   if (a.brand.isNotBlank() && b.brand.isNotBlank() && a.brand != b.brand) return false
   val barcode = a.identifiers.intersect(b.identifiers).isNotEmpty()
   val sameModel = a.models.intersect(b.models).isNotEmpty()
@@ -5192,6 +5262,7 @@ private fun reverseCredibleIdentity(listing: EbayListing, product: AmazonProduct
     (a.brand == b.brand || (a.brand.isBlank() && titleNamesBrand(listing.title, product.brand)))
   if (barcode && barcodeTitlePlausible(listing, product)) return true
   if (!brandVerified || !titleCorroboratesIdentity(listing, product)) return false
+  if (verifiedPackUnitIdentity(listing, product)) return true
   val shared = a.words.intersect(b.words).size
   val similarity = 2.0 * shared / (a.words.size + b.words.size).coerceAtLeast(1)
   return (sameModel && shared >= 2) ||
@@ -5254,7 +5325,8 @@ private fun reverseUnpricedBulkAlternative(listing: EbayListing, candidates: Lis
     // Strong evidence only: a model/barcode or an equivalent product name.
     val sameModel = a.models.intersect(b.models).isNotEmpty()
     val sameBarcode = a.identifiers.intersect(b.identifiers).isNotEmpty()
-    sameModel || sameBarcode || (a.words.size >= 4 && a.words == b.words)
+    sameModel || sameBarcode || verifiedPackUnitIdentity(listing, product) ||
+      (a.words.size >= 4 && a.words == b.words)
   }.sortedWith(compareByDescending<AmazonProduct> {
     val b = reverseIdentity(it)
     a.models.intersect(b.models).isNotEmpty() || a.identifiers.intersect(b.identifiers).isNotEmpty()
@@ -5431,6 +5503,7 @@ private object ScanRuntime {
   var stopRequested by mutableStateOf(false)
   var networkPaused by mutableStateOf(false)
   var searchMessage by mutableStateOf("")
+  var compactReverseSummary by mutableStateOf("")
   var scannerResults by mutableStateOf(listOf<ScannerDeal>())
   var scannedCount by mutableStateOf(0)
   var candidateCount by mutableStateOf(0)
@@ -5464,6 +5537,7 @@ private object ScanRuntime {
     if (scanning) return
     scannerResults = emptyList()
     searchMessage = ""
+    compactReverseSummary = ""
     scannedCount = 0
     candidateCount = 0
     activeDealTarget = 0
@@ -5504,6 +5578,7 @@ private object ScanRuntime {
     pending = config
     ensureHistory(context)
     activeHistoryStarted = System.currentTimeMillis()
+    compactReverseSummary = ""
     searchMessage = "Starting scan..."
     return try {
       context.startForegroundService(Intent(context, ScanForegroundService::class.java)
@@ -6076,7 +6151,8 @@ private object ScanRuntime {
           if (bulk) lotSearches++
           // A larger first page for automatic bulk searches increases
           // candidate coverage without adding eBay requests or detail calls.
-          val pageSize = if (config.automatic && config.adaptiveDiscovery && bulk) 30 else DISCOVERY_PAGE_SIZE
+          val pageSize = if (config.automatic && config.adaptiveDiscovery && bulk)
+            minOf(EBAY_PAGE_MAX, if (limit >= 100) 50 else 30) else DISCOVERY_PAGE_SIZE
           ebayRequest(label) { searchEbayPage(query, pageSize, 0,
             reverse = true, gtin = code, maxPrice = max, deliveryZip = config.deliveryZip) }.also { searchCache[cacheKey] = it }
         }
@@ -6172,7 +6248,8 @@ private object ScanRuntime {
             estimate.room > 0.0 && estimate.net + 0.000001 >= other.economics.requiredProfitPerPack &&
               estimate.cash + 0.000001 >= other.economics.requiredLotProfit &&
               !reverseSummaryVariantMismatch(listing, other.product) &&
-              !primaryModelConflict(listing, other.product) &&
+              (!primaryModelConflict(listing, other.product) ||
+                (config.quantityMode && verifiedPackUnitIdentity(listing, other.product))) &&
               reverseRelatedSummary(identity, identities.getValue(other.product.asin)) &&
               (!quantityOnly || estimate.sales > 1 || estimate.allocation < 1.0)
           }
@@ -6518,6 +6595,14 @@ private object ScanRuntime {
       val quantityPositive = positive.count { it.quantityPlan != null }
       val qualifiedProducts = qualifiedRows.map { it.amazon.asin }.distinct().size
       val visibleProducts = visible.map { it.amazon.asin }.distinct().size
+      val elapsedSeconds = (SystemClock.elapsedRealtime() - scanStartedAt) / 1000L
+      val apiErrors = catalogErrors + pricingErrors + ebaySearchErrors + ebayDetailErrors
+      ScanRuntime.compactReverseSummary = "${qualified.size} qualifying · ${reviewOnly.size} review only · ${elapsedSeconds / 60}m ${elapsedSeconds % 60}s\n" +
+        "$sampled Amazon products priced or attempted · ${summaryKeys.size} eBay listings found\n" +
+        "$checked checked / $limit allowed · $ebayAttempts eBay requests · $apiErrors API errors\n" +
+        (if (haltReason.isNotBlank()) "Ended early: $haltReason\n" else "") +
+        (if (pricingNotice.isNotBlank()) "$pricingNotice\n" else "") +
+        "${quantityMatched.size} quantity matches · ${uniquePositive.size} positive full-lot matches"
       searchMessage = (if (stopRequested) "Scan stopped." else if (haltReason.isNotBlank()) "Scan ended early: $haltReason" else "Scan finished.") +
         " Amazon-first · $amazonCatalogSearches catalog searches, $eligibleCatalog eligible unique ASINs, $sampled sampled ($priceBatches pricing batches), " +
         "$pricedAsins live offers, $withoutOffer without a current offer, $noBuyingRoom without buying room. " +
@@ -6530,6 +6615,7 @@ private object ScanRuntime {
           searchBlockedTargets.values.groupingBy { it }.eachCount().entries.joinToString(" · ") { "${it.key}: ${it.value}" } +
           (if (!config.automatic && ebayQueries == 0) " [${searchBlockedTargets.keys.take(5).joinToString(", ")}]" else "") + ". " else "") +
         "$ebayQueries eBay searches ($exactSearches exact barcode, $lotSearches quantity-oriented keyword), ${summaryKeys.size} unique eBay summaries, " +
+        (if (config.automatic && config.adaptiveDiscovery && config.quantityMode && limit >= 100) "broader bulk pages up to $EBAY_PAGE_MAX summaries per request; " else "") +
         "$checked of $candidateCount queued listings checked (cap $limit), $skippedSummary unsuitable summaries skipped, ${diagnostics.accessoryHostSkipped.count { it !in checkedKeys }} accessory/host conflict summaries skipped, ${economicSkippedKeys.count { it !in checkedKeys && it !in diagnostics.incompatiblePackSkipped }} impossible-price summaries skipped, ${diagnostics.incompatiblePackSkipped.count { it !in checkedKeys }} incompatible-pack summaries skipped, ${maxOf(0, queuedSummaryCount - candidateCount)} summaries not selected by recovery/evidence and diversity limits, $reusedSearches searches reused. " +
         "$identityRejected identity/condition or unpriced-match rejections. Shipping to ZIP ${config.deliveryZip}: " +
         "$recoveredShipping quotes recovered in details, $pickupOnly pickup-only, $unknownShipping unresolved. $unknownImports unknown import costs, $originSkipped non-US or unknown origins excluded; $unavailableFees ASINs without FBA fees. " +
@@ -6561,6 +6647,7 @@ private object ScanRuntime {
         "Quantity comparisons: ${quantityMatched.size} matched, $quantityPositive positive after full-lot cost, " +
         "${quantityMatched.size - quantityPositive} without positive full-lot profit, ${qualifiedRows.count { it.quantityPlan != null }} medium/high meet scan-start profit criteria; ${reviewRows.count { it.quantityPlan != null }} low-confidence review only. " +
         "${visible.map { listingKey(it.ebay) }.distinct().size} unique eBay listings across $visibleProducts visible Amazon products at scan start. " +
+        "Catalog-backed unit matches: ${matchedRows.count { it.quantityPlan != null && it.matchReason.contains("Catalog-backed pack identifiers") }}. " +
         diagnostics.summary() + " " +
         "Efficiency: $ebayAttempts eBay request attempts, ${(SystemClock.elapsedRealtime() - scanStartedAt) / 1000L}s elapsed, " +
         "${"%.1f".format(Locale.US, 100.0 * qualified.size / ebayAttempts.coerceAtLeast(1))} qualifying listings per 100 eBay attempts. " +
@@ -7405,7 +7492,8 @@ private fun FlipFinderBottomBar(page: FlipFinderPage, scanning: Boolean, paused:
 private fun CompactScanSummary(scanning: Boolean, paused: Boolean, stopping: Boolean,
   pricing: Boolean, checked: Int, candidates: Int, matches: Int, visible: Int,
   message: String, expanded: Boolean, onExpand: () -> Unit,
-  dealTarget: Int = 0, qualified: Int = 0, listingCap: Int = 0, round: Int = 0) {
+  dealTarget: Int = 0, qualified: Int = 0, listingCap: Int = 0, round: Int = 0,
+  compactSummary: String = "") {
   val finished = message.startsWith("Scan finished")
   val stopped = message.startsWith("Scan stopped")
   val heading = when {
@@ -7433,8 +7521,8 @@ private fun CompactScanSummary(scanning: Boolean, paused: Boolean, stopping: Boo
         verticalAlignment = Alignment.CenterVertically) {
         Text(heading, color = statusColor, style = MaterialTheme.typography.titleMedium,
           fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
-        Text("Details", style = MaterialTheme.typography.labelMedium,
-          color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(if (!scanning && compactSummary.isNotBlank()) "Diagnostics" else "Details",
+          style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         Icon(if (expanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
           contentDescription = if (expanded) "Hide scan details" else "Show scan details")
       }
@@ -7467,7 +7555,13 @@ private fun CompactScanSummary(scanning: Boolean, paused: Boolean, stopping: Boo
       if (dealTarget > 0 && !scanning && qualified < dealTarget)
         Text("Target not met · $qualified qualifying comparisons retained", color = Color(0xFFFBBF24),
           style = MaterialTheme.typography.labelMedium)
-      if (expanded || paused || (!scanning && !finished && !stopped)) {
+      if (!scanning && compactSummary.isNotBlank()) {
+        Text(compactSummary, style = MaterialTheme.typography.bodySmall)
+        if (expanded) {
+          HorizontalDivider()
+          Text(message, style = MaterialTheme.typography.bodySmall)
+        }
+      } else if (expanded || paused || (!scanning && !finished && !stopped)) {
         Text(message, style = MaterialTheme.typography.bodySmall)
       } else if ((scanning || (dealTarget > 0 && qualified < dealTarget)) && message.isNotBlank()) {
         Text(message.substringBefore("Checked "), style = MaterialTheme.typography.bodySmall,
@@ -7634,7 +7728,7 @@ class MainActivity : ComponentActivity() {
         var bulkExpanded by remember { mutableStateOf(false) }
         var dashboardExpanded by remember { mutableStateOf(false) }
         var savedExpanded by remember { mutableStateOf(false) }
-        var scanSummaryExpanded by remember(ScanRuntime.generation) { mutableStateOf(false) }
+        var scanSummaryExpanded by remember(ScanRuntime.generation, scanning) { mutableStateOf(false) }
         var activePage by remember { mutableStateOf(FlipFinderPage.SCANNER) }
         var settingsOpen by remember { mutableStateOf(false) }
         val scannerScroll = rememberScrollState()
@@ -8232,7 +8326,8 @@ class MainActivity : ComponentActivity() {
                       scannedCount, candidateCount, scannerResults.count { it.matchConfidence != MatchConfidence.LOW },
                       visibleScannerGroups.count { group -> group.any { it.matchConfidence != MatchConfidence.LOW } },
                       searchMessage, scanSummaryExpanded, { scanSummaryExpanded = !scanSummaryExpanded },
-                      ScanRuntime.activeDealTarget, ScanRuntime.targetQualified, ScanRuntime.activeScanLimit, ScanRuntime.activeScanRound)
+                      ScanRuntime.activeDealTarget, ScanRuntime.targetQualified, ScanRuntime.activeScanLimit,
+                      ScanRuntime.activeScanRound, ScanRuntime.compactReverseSummary)
                   } else if (searchMessage.isNotBlank()) {
                     Text(searchMessage, style = MaterialTheme.typography.bodySmall)
                   }
