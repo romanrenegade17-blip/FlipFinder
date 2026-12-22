@@ -659,7 +659,8 @@ data class ScannerDeal(
   // A research review score, not a sale likelihood or a comparison of ranks
   // across categories. Missing costs and weak matching reduce the score.
   val reviewScore: Int get() {
-    if (!hasEstimate || profitPerSale <= 0.0) return 0
+    if (!hasEstimate || profitPerSale <= 0.0 || cashSurplus <= 0.0 ||
+      accessoryHostConflict(ebay, amazon)) return 0
     val identity = when (matchConfidence) {
       MatchConfidence.HIGH -> 30.0
       MatchConfidence.MEDIUM -> 20.0
@@ -671,7 +672,14 @@ data class ScannerDeal(
     val estimates = (if (basis == EstimateBasis.CURRENT) 4.0 else 0.0) +
       (if (!fulfillmentCostMissing) 4.0 else 0.0) +
       (if (activeFeeQuote != null) 2.0 else 0.0)
-    return (identity + net + m + r + estimates).toInt().coerceIn(0, 100)
+    // Unverified identity must not look high priority just because a
+    // hypothetical price spread is unusually large.
+    val scoreCap = when (matchConfidence) {
+      MatchConfidence.LOW -> 49
+      MatchConfidence.MEDIUM -> 79
+      MatchConfidence.HIGH -> 100
+    }
+    return (identity + net + m + r + estimates).toInt().coerceIn(0, scoreCap)
   }
 
   fun maximumItemPrice(targetPerPack: Double): Double {
@@ -1876,6 +1884,99 @@ private fun measurementTokens(title: String): Set<String> =
       (it.groupValues[1].toDoubleOrNull()?.toString() ?: it.groupValues[1]) + unit
     }.toSet()
 
+// A product mentioned after "for", "fits" or "compatible with" may be the
+// host, not the item being sold. A seller can also copy the host's UPC/MPN.
+// Keep genuine accessory-to-accessory matches possible; reject known role
+// differences before identifier or profit-based matching.
+private val compatibilityClause = Regex(
+  """\b(?:compatible\s+with|designed\s+for|made\s+for|fits|works\s+with|for\s+use\s+with|replacement\s+for|for)\b""",
+  RegexOption.IGNORE_CASE)
+private val ordinaryForClause = Regex(
+  """^\s*(?:men|women|kids|children|boys|girls|adults|bab(?:y|ies)|toddlers|dogs|cats|school|office|home|travel|everyday|outdoor|indoor)\b""",
+  RegexOption.IGNORE_CASE)
+private val genericCaseRole = Regex("""\b(?:case|cover)\s*\z""", RegexOption.IGNORE_CASE)
+private val genericMountRole = Regex("""\b(?:stand|mount|holder)\s*\z""", RegexOption.IGNORE_CASE)
+private val supplementaryClause = Regex(
+  """\b(?:with|including|includes?|comes\s+with)\b|\bw\s*/|\s+\+\s+""",
+  RegexOption.IGNORE_CASE)
+private val offeredAccessoryPatterns = listOf(
+  "dock" to """\b(?:docks?|docking\s+stations?|charging\s+(?:stations?|bases?|cradles?)|charging\s+docks?|cradles?)\b""",
+  "charger" to """\b(?:chargers?|charging\s+adapters?|power\s+adapters?)\b""",
+  "receiver" to """\b(?:receivers?|dongles?|usb\s+receivers?)\b""",
+  "cable" to """\b(?:cables?|power\s+cords?|charging\s+cords?)\b(?![-\s]+knit)""",
+  "adapter" to """\b(?:adapters?|adaptors?|converters?)\b""",
+  "mouse-pad" to """\b(?:mouse\s*pads?|mouse\s*mats?)\b""",
+  "mouse-feet" to """\b(?:mouse\s+(?:feet|skates|glides)|replacement\s+(?:feet|skates|glides))\b""",
+  "keycap" to """\bkey\s*caps?\b""",
+  "battery" to """\b(?:batter(?:y|ies)\s+packs?|replacement\s+batter(?:y|ies)|batter(?:y|ies))\b(?![-\s]+(?:powered|operated|life|indicator))""",
+  "screen-protector" to """\b(?:screen\s+protectors?|tempered\s+glass\s+protectors?)\b""",
+  "protective-case" to """\b(?:(?:protective|carrying|travel|storage|phone|tablet|silicone|hard|soft|keyboard)\s+cases?|(?:protective|dust|replacement|phone)\s+covers?|sleeves?|pouches?)\b""",
+  "mount" to """\b(?:(?:desk|wall|monitor|tablet|phone|camera|adjustable)\s+(?:stands?|mounts?|holders?)|mounting\s+brackets?)\b""",
+  "replacement-part" to """\b(?:replacement\s+parts?|repair\s+kits?|spare\s+parts?)\b""",
+  "replacement-filter" to """\b(?:replacement\s+filters?|filter\s+cartridges?)\b""",
+  "printer-cartridge" to """\b(?:(?:ink|toner)\s+cartridges?|toner\s+refills?)\b""",
+  "refill" to """\b(?:refills?|replacement\s+refills?)\b""",
+  "cleaning-pad" to """\b(?:(?:sweeping|mopping|cleaning|refill|wet|dry)\s+(?:pads?|cloths?))\b""",
+  "brush-head" to """\b(?:replacement\s+brush\s+heads?|brush\s+heads?)\b"""
+).map { (role, pattern) -> role to Regex(pattern, RegexOption.IGNORE_CASE) }
+
+private data class OfferedIdentity(val roles: Set<String>, val offered: String, val reference: String)
+private fun offeredIdentity(title: String): OfferedIdentity {
+  val text = stripQuantity(cleanCatalogTitle(title))
+  val compatibility = compatibilityClause.findAll(text).firstOrNull { marker ->
+    !marker.value.equals("for", true) ||
+      !ordinaryForClause.containsMatchIn(text.substring(marker.range.last + 1))
+  }
+  val extras = supplementaryClause.find(text)
+  val compatibilityFirst = compatibility != null &&
+    (extras == null || compatibility.range.first <= extras.range.first)
+  val offered = when {
+    compatibilityFirst -> text.substring(0, compatibility!!.range.first).trim()
+    extras != null -> text.substring(0, extras.range.first).trim()
+    else -> text
+  }
+  val reference = if (compatibilityFirst)
+    text.substring(compatibility!!.range.last + 1).trim() else ""
+  // "For Logitech ... Dock" puts the host before the item name. When the
+  // compatibility phrase is leading, examine the full title for accessory
+  // nouns; still do not take the host brand/model as the offered identity.
+  val roleText = if (offered.isBlank() && compatibilityFirst) text else offered
+  val roles = offeredAccessoryPatterns.filter { (_, pattern) -> pattern.containsMatchIn(roleText) }
+    .map { it.first }.toMutableSet()
+  val roleWords = titleWords(roleText)
+  if ("swiffer" in roleWords && roleWords.any { it in setOf("pad", "pads", "cloth", "cloths") })
+    roles.add("cleaning-pad")
+  if (roles.contains("charger")) roles.remove("adapter") // power adapter ≈ charger, not a bare adapter
+  // A generic "case of 12" is packaging; "case for Logitech" is an accessory.
+  // Plain "stand mixer" and "cover girl" are not accessory indicators.
+  if (compatibilityFirst) {
+    if (genericCaseRole.containsMatchIn(roleText)) roles.add("protective-case")
+    if (genericMountRole.containsMatchIn(roleText)) roles.add("mount")
+  }
+  return OfferedIdentity(roles, offered, reference)
+}
+
+private fun hostOnlyReference(source: OfferedIdentity, hostTitle: String, hostBrand: String): Boolean {
+  if (source.reference.isBlank()) return false
+  val hostCodes = modelCodes(stripQuantity(hostTitle))
+  val refMentionsBrand = titleNamesBrand(source.reference, hostBrand)
+  val offeredMentionsBrand = titleNamesBrand(source.offered, hostBrand)
+  val refMentionsModel = modelCodes(source.reference).intersect(hostCodes).isNotEmpty()
+  val offeredMentionsModel = modelCodes(source.offered).intersect(hostCodes).isNotEmpty()
+  // Ordinary audience/usage phrases ("for men", "for school") do not name
+  // the opposing product's brand or model, and must not be blanket-rejected.
+  return (refMentionsBrand || refMentionsModel) && !offeredMentionsBrand && !offeredMentionsModel
+}
+
+private fun accessoryHostConflict(ebay: EbayListing, product: AmazonProduct): Boolean {
+  val a = offeredIdentity(ebay.title)
+  val b = offeredIdentity(product.title)
+  if (a.roles.isNotEmpty() || b.roles.isNotEmpty())
+    return a.roles.intersect(b.roles).isEmpty()
+  return hostOnlyReference(a, product.title, product.brand) ||
+    hostOnlyReference(b, ebay.title, ebay.brand)
+}
+
 private fun accessoryOrBundle(title: String): Set<String> {
   val words = titleWords(title)
   return words.intersect(setOf("replacement", "compatible", "accessory", "adapter",
@@ -1927,13 +2028,13 @@ private val extraMarker = Regex(
   """\s+\+\s*|\b(?:includes?|including|comes\s+with|complete\s+with|with\s+bonus)\b""",
   RegexOption.IGNORE_CASE)
 private val accessoryMarker = Regex(
-  """\b(?:with|w\s*/)(?:\s+)(?:a\s+|an\s+|the\s+)?(?:bonus|accessories|accessory|charger|cable|adapter|remote|case|pouch|bag|stand|mount|pad|light|battery|batteries|tool|brush)\b""",
+  """\b(?:with|w\s*/)(?:\s+)(?:a\s+|an\s+|the\s+)?(?:bonus|accessories|accessory|charger|cable|adapter|remote|dock|docking\s+station|charging\s+dock|receiver|dongle|case|pouch|bag|stand|mount|pad|light|battery|batteries|tool|brush)\b""",
   RegexOption.IGNORE_CASE)
 private val customVariant = Regex(
   """\b(?:with\s+(?:a\s+)?logos?|logoed|logo\s+(?:balls?|print(?:ed)?|design)|personalized|personalised|custom[-\s]+(?:printed|print|logo|design)|customized|customised|monogrammed|imprinted)\b""",
   RegexOption.IGNORE_CASE)
 private val negativeComponent = Regex(
-  """\b(?:without|no)\s+(?:a\s+|an\s+|the\s+)?(?:logo|charger|cable|adapter|remote|case|pouch|bag|stand|mount|pad|light|battery|batteries|accessor(?:y|ies))\b""",
+  """\b(?:without|no)\s+(?:a\s+|an\s+|the\s+)?(?:logo|charger|cable|adapter|remote|dock|docking\s+station|charging\s+dock|receiver|dongle|case|pouch|bag|stand|mount|pad|light|battery|batteries|accessor(?:y|ies))\b""",
   RegexOption.IGNORE_CASE)
 private val editionYear = Regex("""\b(?:19|20)[0-9]{2}\b""")
 
@@ -2023,6 +2124,7 @@ private fun findConfidentMatch(ebay: EbayListing, products: List<AmazonProduct>,
 
   val scored = products.distinctBy { it.asin }.mapNotNull { product ->
     if (alternativeListing(product.title, product.brand)) return@mapNotNull reject(product, "alternative product")
+    if (accessoryHostConflict(ebay, product)) return@mapNotNull reject(product, "accessory/host identity conflict")
     val brand = knownValue(product.brand)
     val models = (product.models + product.model).map { modelValue(it) }
       .filter { it.isNotBlank() }.toSet()
@@ -2127,6 +2229,7 @@ private fun findQuantityMatches(ebay: EbayListing, products: List<AmazonProduct>
   val modelsA = (ebay.models + ebay.model).map { modelValue(it) }.filter { it.isNotBlank() }.toSet()
   val sizesA = measurementTokens(ebay.title)
   val candidates = products.distinctBy { it.asin }.mapNotNull { p ->
+    if (accessoryHostConflict(ebay, p)) return@mapNotNull reject(p, "accessory/host identity conflict")
     val pack = p.quantityEvidence.count ?: return@mapNotNull reject(p, "Amazon count unknown")
     val brandB = knownValue(p.brand)
     val exactBrand = brandA.isNotBlank() && brandA == brandB
@@ -3846,6 +3949,8 @@ fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Un
         Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainerLowest,
           MaterialTheme.shapes.small).padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
           Text(result.matchReason, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium)
+          if (result.matchConfidence == MatchConfidence.LOW) Text("Low identity confidence · review score capped at 49/100. Verify before relying on the estimate.",
+            color = Color(0xFFFBBF24), style = MaterialTheme.typography.labelSmall)
           if (primaryModelConflict(result.ebay, result.amazon))
             Text("Primary model numbers differ. Verify the exact product.",
               color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
@@ -4051,7 +4156,7 @@ fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Un
           if (result.basis == EstimateBasis.CURRENT) lowest?.fulfillment.orEmpty() else "Unknown")
         DetailLine("Profit / pack if price drops 10%", if (lower.hasEstimate) money(lower.profitPerSale) else "New fee quote required")
         DetailLine("Review score", "${result.reviewScore}/100")
-        Text("Amazon fees are estimates, not final charges. Verify import costs, prep, inbound shipping and other expenses. The score is not a sale probability.",
+        Text("Amazon fees are estimates, not final charges. Verify import costs, prep, inbound shipping and other expenses. The score is not a sale probability; low-confidence identity caps the score at 49 and medium at 79.",
           style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
       }
       HorizontalDivider()
@@ -4129,6 +4234,7 @@ private fun selectResults(scannerResults: List<ScannerDeal>, criteria: ResultCri
     }
   }
   scannerResults.mapNotNull { raw ->
+    if (accessoryHostConflict(raw.ebay, raw.amazon)) return@mapNotNull null
     if (quantityOnly && raw.quantityPlan == null) return@mapNotNull null
     val pricePass = !useBuyingPriceRange || (raw.ebay.price >= ebayPriceRange.start && raw.ebay.price <= ebayPriceRange.endInclusive)
     val confidencePass = when (matchPriorityFilter) {
@@ -4565,6 +4671,7 @@ private class ReverseDiagnostics {
   val summaryUnknownCounts = mutableSetOf<String>()
   val summaryCountConflicts = mutableSetOf<String>()
   val incompatiblePackSkipped = mutableSetOf<String>()
+  val accessoryHostSkipped = mutableSetOf<String>()
   val checkedTargetAsins = mutableSetOf<String>()
   val terminal = linkedMapOf<String, Int>()
   val regularReasons = linkedMapOf<String, Int>()
@@ -5087,11 +5194,17 @@ private object ScanRuntime {
                   if (skippedKeys.add(key)) skippedSummary++
                   continue
                 }
-                val plausible = related.filterNot { reverseClearlyImpossible(listing, it, config.quantityMode) }
+                val compatibleRoles = related.filterNot { accessoryHostConflict(listing, it.product) }
+                if (compatibleRoles.isEmpty()) {
+                  if (key !in queued && key !in economicSkippedKeys) diagnostics.accessoryHostSkipped.add(key)
+                  continue
+                }
+                diagnostics.accessoryHostSkipped.remove(key)
+                val plausible = compatibleRoles.filterNot { reverseClearlyImpossible(listing, it, config.quantityMode) }
                 if (plausible.isEmpty()) {
                   if (key !in queued) {
                     economicSkippedKeys.add(key)
-                    if (related.all { reverseSummaryEconomics(listing, it, config.quantityMode).sales == 0 })
+                    if (compatibleRoles.all { reverseSummaryEconomics(listing, it, config.quantityMode).sales == 0 })
                       diagnostics.incompatiblePackSkipped.add(key)
                     else diagnostics.incompatiblePackSkipped.remove(key)
                   }
@@ -5349,7 +5462,7 @@ private object ScanRuntime {
       " Amazon-first · $amazonCatalogSearches catalog searches, $eligibleCatalog eligible unique ASINs, $sampled sampled ($priceBatches pricing batches), " +
       "$pricedAsins live offers, $withoutOffer without a current offer, $noBuyingRoom without buying room. " +
       "$ebayQueries eBay searches ($exactSearches exact barcode, $lotSearches bulk/quantity), ${summaryKeys.size} unique eBay summaries, " +
-      "$checked of $candidateCount queued listings checked (cap $limit), $skippedSummary unsuitable summaries skipped, ${economicSkippedKeys.count { it !in checkedKeys && it !in diagnostics.incompatiblePackSkipped }} impossible-price summaries skipped, ${diagnostics.incompatiblePackSkipped.count { it !in checkedKeys }} incompatible-pack summaries skipped, ${maxOf(0, queuedSummaryCount - candidateCount)} summaries not selected by score/diversity limits, $reusedSearches searches reused. " +
+      "$checked of $candidateCount queued listings checked (cap $limit), $skippedSummary unsuitable summaries skipped, ${diagnostics.accessoryHostSkipped.count { it !in checkedKeys }} accessory/host conflict summaries skipped, ${economicSkippedKeys.count { it !in checkedKeys && it !in diagnostics.incompatiblePackSkipped }} impossible-price summaries skipped, ${diagnostics.incompatiblePackSkipped.count { it !in checkedKeys }} incompatible-pack summaries skipped, ${maxOf(0, queuedSummaryCount - candidateCount)} summaries not selected by score/diversity limits, $reusedSearches searches reused. " +
       "$identityRejected identity/condition or unpriced-match rejections. Shipping to ZIP ${config.deliveryZip}: " +
       "$recoveredShipping quotes recovered in details, $pickupOnly pickup-only, $unknownShipping unresolved. $unknownImports unknown import costs, $originSkipped non-US or unknown origins excluded; $unavailableFees ASINs without FBA fees. " +
       (if (criteria?.useMinimumLotProfit == true) "Scan-start minimum full-lot profit: ${money(criteria.lotProfitThreshold())}. " else "") +
