@@ -1,0 +1,71 @@
+name: Initialize FlipFinder Signing
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: flipfinder-signing-setup
+  cancel-in-progress: false
+
+jobs:
+  setup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Generate permanent signing key
+        env:
+          GH_TOKEN: ${{ secrets.FLIPFINDER_SETUP_TOKEN }}
+          KEYSTORE_PASSWORD: ${{ secrets.FLIPFINDER_KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+
+          if [ -z "$GH_TOKEN" ]; then
+            echo "Setup token missing."
+            exit 1
+          fi
+
+          if [ "${#KEYSTORE_PASSWORD}" -lt 24 ]; then
+            echo "Keystore password must be at least 24 characters."
+            exit 1
+          fi
+
+          existing=$(gh secret list --repo "$GITHUB_REPOSITORY" --json name --jq '.[].name')
+
+          if grep -Fxq FLIPFINDER_KEYSTORE_BASE64 <<< "$existing"; then
+            echo "Signing key already exists. Refusing to replace it."
+            exit 1
+          fi
+
+          keytool -genkeypair \
+            -keystore "$RUNNER_TEMP/flipfinder-signing.p12" \
+            -storetype PKCS12 \
+            -alias flipfinder \
+            -keyalg RSA \
+            -keysize 3072 \
+            -validity 10000 \
+            -dname "CN=FlipFinder" \
+            -storepass:env KEYSTORE_PASSWORD \
+            -noprompt
+
+          base64 -w 0 "$RUNNER_TEMP/flipfinder-signing.p12" | \
+            gh secret set FLIPFINDER_KEYSTORE_BASE64 \
+              --repo "$GITHUB_REPOSITORY"
+
+      - name: Upload password-protected key backup
+        uses: actions/upload-artifact@v4
+        with:
+          name: FlipFinder-Signing-Key-Backup
+          path: ${{ runner.temp }}/flipfinder-signing.p12
+          retention-days: 1
+          if-no-files-found: error
