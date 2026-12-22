@@ -61,6 +61,7 @@ import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.HelpOutline
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.List
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.Calculate
@@ -6900,7 +6901,14 @@ class MainActivity : ComponentActivity() {
                   if (!automaticMode) {
                     OutlinedTextField(productSearch, { productSearch = it },
                       label = { Text(if (amazonFirst) "Amazon keyword or B0 ASIN" else "Product name or keyword") }, singleLine = true,
-                      modifier = Modifier.fillMaxWidth(), enabled = !scanning)
+                      modifier = Modifier.fillMaxWidth(), enabled = !scanning,
+                      trailingIcon = {
+                        if (productSearch.isNotEmpty()) {
+                          IconButton(onClick = { productSearch = "" }, enabled = !scanning) {
+                            Icon(Icons.Filled.Close, contentDescription = "Clear keyword")
+                          }
+                        }
+                      })
                   } else {
                     Card(Modifier.fillMaxWidth()) {
                       Column(Modifier.padding(horizontal = 10.dp, vertical = 3.dp), verticalArrangement = Arrangement.spacedBy(0.dp)) {
@@ -7324,7 +7332,14 @@ class MainActivity : ComponentActivity() {
                   if (amazonSearchExpanded) {
                   OutlinedTextField(amazonSearchQuery, { amazonSearchQuery = it },
                     label = { Text("Amazon product name or keyword") },
-                    modifier = Modifier.fillMaxWidth(), singleLine = true)
+                    modifier = Modifier.fillMaxWidth(), singleLine = true,
+                    trailingIcon = {
+                      if (amazonSearchQuery.isNotEmpty()) {
+                        IconButton(onClick = { amazonSearchQuery = "" }) {
+                          Icon(Icons.Filled.Close, contentDescription = "Clear Amazon keyword")
+                        }
+                      }
+                    })
                   Button(
                     onClick = {
                       val query = amazonSearchQuery.trim()
