@@ -1812,13 +1812,21 @@ private val verifiedCatalogPacks = listOf(
   CatalogPackReference("pilot-g2-black-bold-1mm", 4,
     setOf("31254", "g21c4blk", "pil31254"), "00072838312549"),
   CatalogPackReference("pilot-g2-black-bold-1mm", 12,
-    setOf("31256", "g21blk", "pil31256"), "00072838312563")
+    setOf("31256", "g21blk", "pil31256"), "00072838312563"),
+  // Official PRO-SPIN PS-40 product page, 3ct/12ct variants and GTINs:
+  // https://prospinsports.com/products/ps-40-pickleball-balls?variant=49898596466926
+  // B0HBZL4T7Y catalog model PBB-003 lacks the manufacturer yellow suffix.
+  // Accept that alias only with explicit yellow PS-40 unit identity.
+  CatalogPackReference("prospin-ps40-outdoor-yellow", 3,
+    setOf("pbb003y", "pbb003"), "00850040710984"),
+  CatalogPackReference("prospin-ps40-outdoor-yellow", 12,
+    setOf("pbb012y"), "00850040710939")
 )
 private val pilotBoldPoint = Regex("""(?<![0-9.])1(?:\.0+)?\s*mm\b""", RegexOption.IGNORE_CASE)
 private val pilotOtherPoint = Regex("""\b(?:extra[- ]?fine|fine|medium|ultra[- ]?fine|refills?|erasable|mini|limited[- ]edition|fashion|metallic|assorted|multicolou?r)\b""", RegexOption.IGNORE_CASE)
 private val catalogNumericCode = Regex("""\b[0-9]{5}\b""")
 
-private fun verifiedCatalogPack(title: String, brand: String, models: List<String>,
+private fun verifiedPilotPack(title: String, brand: String, models: List<String>,
   identifiers: List<String>): CatalogPackReference? {
   // Require affirmative, independent variant evidence in both titles; a
   // bare SKU, a matching brand, or a generic product name is insufficient.
@@ -1834,15 +1842,45 @@ private fun verifiedCatalogPack(title: String, brand: String, models: List<Strin
   if (measurementTokens(title).any { it.endsWith("mm") && it != "1.0mm" }) return null
   val structured = models.map { modelValue(it) }.filter { it.isNotBlank() }.toSet()
   val titleCodes = catalogNumericCode.findAll(title).map { it.value }.toSet()
-  val titleModels = words.intersect(verifiedCatalogPacks.flatMap { it.models }.toSet())
+  val pilotPacks = verifiedCatalogPacks.filter { it.unitKey == "pilot-g2-black-bold-1mm" }
+  val titleModels = words.intersect(pilotPacks.flatMap { it.models }.toSet())
   val refs = structured + titleCodes + titleModels + modelCodes(stripQuantity(title))
   val familyOnly = setOf("pilotg2", "pilotg21", "g21", "g2pilot")
-  return verifiedCatalogPacks.singleOrNull { ref ->
+  return pilotPacks.singleOrNull { ref ->
     (refs.any { it in ref.models } || ref.gtin in identifiers) &&
       refs.all { it in ref.models || it in familyOnly } &&
       identifiers.all { it == ref.gtin }
   }
 }
+
+// Unlike a broad title similarity rule, these manufacturer references identify
+// explicitly documented yellow outdoor PS-40 package variants. Do not assume
+// a 12-pack listing contains 12 units solely from its part number.
+private val proSpinPs40 = Regex("""\bps[- ]?40\b""", RegexOption.IGNORE_CASE)
+private val proSpinPackCode = Regex("""\bpbb[- ]?[0-9]{3}(?:[- ]?[a-z](?![a-z]))?\b""", RegexOption.IGNORE_CASE)
+private fun verifiedProSpinPack(title: String, brand: String, models: List<String>,
+  identifiers: List<String>): CatalogPackReference? {
+  val words = titleWords(title)
+  if (knownValue(brand) !in setOf("", "prospin") || !titleNamesBrand(title, "PRO-SPIN") ||
+      !proSpinPs40.containsMatchIn(title) || "outdoor" !in words ||
+      ("pickleballs" !in words && !("pickleball" in words && words.any { it == "ball" || it == "balls" })) ||
+      "yellow" !in words) return null
+  if (words.any { it in setOf("indoor", "assorted", "mixed", "red", "blue", "green", "orange", "pink", "white", "black", "purple", "replacement", "replica") }) return null
+  val familyPacks = verifiedCatalogPacks.filter { it.unitKey == "prospin-ps40-outdoor-yellow" }
+  val structured = models.map { modelValue(it) }.filter { it.isNotBlank() }.toSet()
+  val titleRefs = proSpinPackCode.findAll(title).map { modelValue(it.value) }.toSet()
+  // Remove only the independently recognized pack-code text before inspecting
+  // for competing model tokens. Unknown model codes are not silently removed.
+  val refs = structured + titleRefs + modelCodes(stripQuantity(proSpinPackCode.replace(title, " ")))
+  val familyOnly = setOf("ps40", "prospinps40")
+  return familyPacks.singleOrNull { ref ->
+    (refs.any { it in ref.models } || ref.gtin in identifiers) &&
+      refs.all { it in ref.models || it in familyOnly } && identifiers.all { it == ref.gtin }
+  }
+}
+private fun verifiedCatalogPack(title: String, brand: String, models: List<String>,
+  identifiers: List<String>): CatalogPackReference? =
+  verifiedPilotPack(title, brand, models, identifiers) ?: verifiedProSpinPack(title, brand, models, identifiers)
 
 // Only for quantity comparisons. A matching unit is not evidence that the
 // source lot already contains factory retail packs of the Amazon SKU.
@@ -2145,7 +2183,9 @@ private fun leadingQuantity(title: String): MatchResult? {
     // A power-source adjective (e.g. "100 Battery Powered Toothbrush")
     // cannot independently establish quantity. Explicit lot/pack wording can.
     val powerSource = batteryPoweredPrefix.containsMatchIn(title.substring(it.range.last + 1))
-    !cartridgeCode && !powerSource && next !in notQuantity && next in setOf("unit", "units", "tub", "tubs", "tin", "tins",
+    !cartridgeCode && !powerSource &&
+      !nonQuantityCompound.containsMatchIn(title.substring(it.range.last + 1)) &&
+      next !in notQuantity && next in setOf("unit", "units", "tub", "tubs", "tin", "tins",
       "jar", "jars", "bottle", "bottles", "container", "containers", "can", "cans",
       "roll", "rolls", "bar", "bars", "filter", "filters", "cartridge", "cartridges",
       "pen", "pens", "pencil", "pencils", "marker", "markers", "toothbrush", "toothbrushes",
@@ -2179,10 +2219,22 @@ private fun ambiguousQuantityText(text: String): Boolean =
     ambiguousDozenPrefix.containsMatchIn(explicitHalfDozen.replace(text, " ")) ||
     dozenPattern.findAll(text).any { physicalDozenCount(it) == null }
 
-private fun countFromPattern(pattern: Regex, match: MatchResult): Int? {
+private val nonQuantityNumberPrefix = Regex(
+  """\b(?:size|waist|length|width|height|diameter|capacity|model|series|sku|mpn|part(?:\s+number)?|fits|up\s+to|measures?)\s*[:#=-]?\s*$""",
+  RegexOption.IGNORE_CASE)
+private val nonQuantityCompound = Regex(
+  """^\s*(?:(?:bottle|can)\s+openers?|(?:pen|pencil|marker|toothbrush|battery|cartridge|filter|container|bottle|can|roll)\s+(?:holders?|chargers?|cases?|lids?|caps?|wrenches?|racks?|organizers?|dispensers?|trays?)|(?:golf|tennis)\s+balls?\s+(?:markers?|machines?|holders?))\b""",
+  RegexOption.IGNORE_CASE)
+private fun countFromPattern(pattern: Regex, match: MatchResult, text: String): Int? {
   val count = countToken(match.groupValues[1]) ?: return null
+  val preceding = text.substring(0, match.range.first).takeLast(60)
+  // A labeled dimension/model number is never a sale count. "Pack of 42"
+  // starts its own count phrase; the preceding cue is not part of that phrase.
+  if (nonQuantityNumberPrefix.containsMatchIn(preceding)) return null
   if (pattern == countPatterns.last()) {
     val noun = match.value.substring(match.groupValues[1].length).trim().lowercase(Locale.US)
+    val compound = noun + text.substring(match.range.last + 1).take(40)
+    if (nonQuantityCompound.containsMatchIn(compound)) return null
     // E.g. Canon 275 ink cartridge, HP 67 cartridges. Use explicit "pack",
     // "count" or "lot of" for larger cartridge lots rather than bare codes.
     if (noun.endsWith("cartridge") || noun.endsWith("cartridges")) {
@@ -2195,7 +2247,7 @@ private fun explicitCounts(title: String, includeLeading: Boolean = true): Set<I
   val values = dozenPattern.findAll(title).mapNotNull { physicalDozenCount(it) }.toMutableSet()
   val withoutDozens = dozenPattern.replace(title, " ")
   values.addAll(countPatterns.flatMap { pattern ->
-    pattern.findAll(withoutDozens).mapNotNull { countFromPattern(pattern, it) }.toList()
+    pattern.findAll(withoutDozens).mapNotNull { countFromPattern(pattern, it, withoutDozens) }.toList()
   })
   // After removing complete dozen phrases, an independent leading quantity
   // may still corroborate or contradict the physical count.
@@ -2265,7 +2317,7 @@ private fun soldDescriptionCounts(description: String): Pair<Set<Int>, Boolean> 
     if (ambiguousQuantityText(tail)) ambiguous = true
     for (pattern in countPatterns) {
       val match = pattern.find(tail)?.takeIf { it.range.first == 0 } ?: continue
-      countFromPattern(pattern, match)?.let { found.add(it) }
+      countFromPattern(pattern, match, tail)?.let { found.add(it) }
     }
     dozenPattern.find(tail)?.takeIf { it.range.first == 0 }?.let {
       physicalDozenCount(it)?.let { count -> found.add(count) }
@@ -2314,9 +2366,15 @@ private fun stripQuantity(title: String, removeLeading: Boolean = true): String 
   var cleaned = dozenPattern.replace(title, " ")
   // Preserve product nouns (e.g. "golf balls" in "12 golf balls") as
   // identity evidence even when removing their explicit numerical quantity.
-  for (pattern in countPatterns.dropLast(1)) cleaned = pattern.replace(cleaned, " ")
-  cleaned = countPatterns.last().replace(cleaned) { match ->
-    if (countFromPattern(countPatterns.last(), match) == null) match.value
+  for (pattern in countPatterns.dropLast(1)) {
+    val input = cleaned
+    cleaned = pattern.replace(input) { match ->
+      if (countFromPattern(pattern, match, input) == null) match.value else " "
+    }
+  }
+  val bareInput = cleaned
+  cleaned = countPatterns.last().replace(bareInput) { match ->
+    if (countFromPattern(countPatterns.last(), match, bareInput) == null) match.value
     else match.value.substring(match.groupValues[1].length).trim()
       .takeUnless { it.lowercase(Locale.US) in setOf("ea", "each", "unit", "units") }.orEmpty()
   }
@@ -5271,6 +5329,27 @@ private fun reverseCredibleIdentity(listing: EbayListing, product: AmazonProduct
 
 // This is permission to spend a detail request, NOT a quantity estimate.
 // A count must still be confirmed by full listing data and final matching.
+private fun reversePromisingIdentity(listing: EbayListing, target: ReverseTarget,
+  quantityMode: Boolean, estimate: ReverseSummaryEconomics, a: ReverseIdentity, b: ReverseIdentity): Boolean {
+  val product = target.product
+  val bulkPlan = quantityMode && reverseIsBulkPlan(estimate)
+  val knownPackIdentity = bulkPlan && verifiedPackUnitIdentity(listing, product)
+  val sharedBarcode = a.identifiers.intersect(b.identifiers).isNotEmpty()
+  val sharedModel = a.models.intersect(b.models).isNotEmpty()
+  if (!bulkPlan && a.identifiers.isNotEmpty() && b.identifiers.isNotEmpty() && !sharedBarcode) return false
+  if (a.models.isNotEmpty() && b.models.isNotEmpty() && !sharedModel && !knownPackIdentity) return false
+  if (!reverseCredibleIdentity(listing, product, a, b)) return false
+  if (knownPackIdentity || sharedBarcode || sharedModel) return true
+  // Bare brand/category overlap is not a reason to spend an automatic detail
+  // request. Match the same identity threshold used by the final quantity path.
+  val titleA = modelCodes(stripQuantity(listing.title))
+  val titleB = modelCodes(stripQuantity(product.title))
+  if (titleA.isNotEmpty() && titleB.isNotEmpty() && titleA.intersect(titleB).isEmpty()) return false
+  val shared = a.words.intersect(b.words).size
+  val similarity = 2.0 * shared / (a.words.size + b.words.size).coerceAtLeast(1)
+  return shared >= 3 && reverseSummaryOverlap(a, b) >= 0.70 && similarity >= 0.55
+}
+
 private fun reverseNeedsBulkDetail(listing: EbayListing, target: ReverseTarget,
   a: ReverseIdentity, b: ReverseIdentity): Boolean {
   if (!reverseUnconfirmedCount(listing) || listing.quantityEvidence.conflict ||
@@ -5299,6 +5378,7 @@ private fun reverseRecoverableDetail(listing: EbayListing, target: ReverseTarget
   quantityMode: Boolean, quantityOnly: Boolean, a: ReverseIdentity, b: ReverseIdentity): Boolean {
   if (!reverseCredibleIdentity(listing, target.product, a, b)) return false
   val estimate = reverseSummaryEconomics(listing, target, quantityMode)
+  if (!reversePromisingIdentity(listing, target, quantityMode, estimate, a, b)) return false
   if (estimate.sales <= 0 || listing.price > estimate.ceiling + 0.005) return false
   if (quantityOnly && !reverseIsBulkPlan(estimate)) return false
   if (listing.shipping == null || listing.importCost == null) return true
@@ -5355,6 +5435,7 @@ private class ReverseDiagnostics {
   val summaryCountHints = mutableSetOf<String>()
   val recoveredDetailCounts = mutableSetOf<String>()
   val summaryCountConflicts = mutableSetOf<String>()
+  val weakPromisingIdentity = mutableSetOf<String>()
   val incompatiblePackSkipped = mutableSetOf<String>()
   val accessoryHostSkipped = mutableSetOf<String>()
   val manufacturerSkipped = mutableSetOf<String>()
@@ -5395,7 +5476,7 @@ private class ReverseDiagnostics {
     return "Diagnostics (assigned Amazon target; counts are per listing within each stage): " +
       "summary count unconfirmed ${summaryUnknownCounts.size} (${summaryCountHints.size} with bulk clues), " +
       "${recoveredDetailCounts.size} multi-unit counts confirmed in detail text, conflicting count ${summaryCountConflicts.size}, " +
-      "${summaryLargerLots.size} explicitly larger-lot summaries; ${checkedTargetAsins.size} distinct target ASINs checked. " +
+      "${summaryLargerLots.size} explicitly larger-lot summaries; ${weakPromisingIdentity.size} economically plausible summaries demoted by identity screen; ${checkedTargetAsins.size} distinct target ASINs checked. " +
       "Detail outcomes: ${counts(terminal)}. " +
       "Regular identity rejections when no priced match: ${counts(regularReasons)}. " +
       "Quantity evaluation: ${counts(quantityReasons)}." +
@@ -5414,8 +5495,14 @@ private fun prioritizedReverseChecks(candidates: Collection<ReverseCheck>, limit
   val explorationCounts = mutableMapOf<String, Int>()
   val promising = ranked.filter { it.promising }
   val exploration = ranked.filterNot { it.promising || it.unpricedAlternative != null }
+  // Last two broad scans: 29 missing-count lookups, zero confirmed quantities.
+  // Retain a bounded learning sample instead of exhausting every spare slot.
   val bulkReview = if (automatic && quantityMode) exploration.filter { it.needsBulkDetail }
     else emptyList()
+  val bulkProbeCap = minOf(8, maxOf(1, limit / 10))
+  fun spareBulkProbes(): Int = (bulkProbeCap - selected.values.count {
+    !it.promising && it.needsBulkDetail
+  }).coerceAtLeast(0)
   val recovery = if (automatic) exploration.filter { it.recoveryEligible && !it.needsBulkDetail }
     else emptyList()
   val unpricedBulk = if (automatic && quantityMode) ranked.filter { it.unpricedAlternative != null }
@@ -5457,7 +5544,7 @@ private fun prioritizedReverseChecks(candidates: Collection<ReverseCheck>, limit
   // Credible unknown counts and near-ceiling candidates come first.
   // Generic weak exploration still has the original small reserve.
   val beforeExploration = selected.size
-  addDiverse(bulkReview, explorationReserve, exploratory = true)
+  addDiverse(bulkReview, minOf(explorationReserve, spareBulkProbes()), exploratory = true)
   addDiverse(recovery, explorationReserve - (selected.size - beforeExploration), exploratory = true)
   val unusedExplorationReserve = (explorationReserve - (selected.size - beforeExploration)).coerceAtLeast(0)
   if (!automatic) addDiverse(exploration, unusedExplorationReserve, exploratory = true)
@@ -5470,9 +5557,9 @@ private fun prioritizedReverseChecks(candidates: Collection<ReverseCheck>, limit
   // Spare capacity: use credible unresolved rows, first with diversity and
   // then with soft caps relaxed. No arbitrary weak rows beyond the reserve.
   if (automatic) {
-    addDiverse(bulkReview, limit - selected.size, exploratory = true)
+    addDiverse(bulkReview, minOf(limit - selected.size, spareBulkProbes()), exploratory = true)
     addDiverse(recovery, limit - selected.size, exploratory = true)
-    addDiverse(bulkReview, limit - selected.size, exploratory = true, relax = true)
+    addDiverse(bulkReview, minOf(limit - selected.size, spareBulkProbes()), exploratory = true, relax = true)
     addDiverse(recovery, limit - selected.size, exploratory = true, relax = true)
     // An unpriced alternative cannot claim profit before pricing; keep this
     // experimental class below 10% of the original request budget.
@@ -5481,7 +5568,7 @@ private fun prioritizedReverseChecks(candidates: Collection<ReverseCheck>, limit
     // Weak exploratory rows are a last resort, and never receive more than
     // the unused portion of the original exploration reserve.
     addDiverse(exploration.filterNot { it.needsBulkDetail || it.recoveryEligible },
-      minOf(limit - selected.size, unusedExplorationReserve), exploratory = true)
+      minOf(limit - selected.size, unusedExplorationReserve, maxOf(1, minOf(5, limit / 20))), exploratory = true)
   }
   return selected.values.toList()
 }
@@ -5900,9 +5987,10 @@ private object ScanRuntime {
         else minOf(40, maxOf(10, (limit + 3) / 4))
       // Use the otherwise-unused capacity in the existing 20-ASIN pricing
       // batches, but leave at least one eBay request per sampled ASIN.
-      val amazonCap = if (config.automatic)
-        minOf(searchBudget, ((previousAmazonCap + 19) / 20) * 20)
-        else previousAmazonCap
+      val roundedAmazonCap = ((previousAmazonCap + 19) / 20) * 20
+      val broadAmazonCap = if (config.automatic && config.adaptiveDiscovery && config.quantityMode && limit >= 100)
+        maxOf(60, roundedAmazonCap) else roundedAmazonCap
+      val amazonCap = if (config.automatic) minOf(searchBudget, broadAmazonCap) else previousAmazonCap
       val sample = balancedReverseCatalog(groups, amazonCap)
       val sampledAsins = sample.map { it.product.asin }.toSet()
       sampled = sample.size
@@ -6243,7 +6331,7 @@ private object ScanRuntime {
           }
           economicSkippedKeys.remove(key)
           diagnostics.incompatiblePackSkipped.remove(key)
-          val viable = plausible.filter { other ->
+          val economicCandidates = plausible.filter { other ->
             val estimate = reverseSummaryEconomics(listing, other, config.quantityMode)
             estimate.room > 0.0 && estimate.net + 0.000001 >= other.economics.requiredProfitPerPack &&
               estimate.cash + 0.000001 >= other.economics.requiredLotProfit &&
@@ -6253,6 +6341,14 @@ private object ScanRuntime {
               reverseRelatedSummary(identity, identities.getValue(other.product.asin)) &&
               (!quantityOnly || estimate.sales > 1 || estimate.allocation < 1.0)
           }
+          val viable = if (config.automatic && config.adaptiveDiscovery) economicCandidates.filter { other ->
+            reversePromisingIdentity(listing, other, config.quantityMode,
+              reverseSummaryEconomics(listing, other, config.quantityMode), identity,
+              identities.getValue(other.product.asin))
+          } else economicCandidates
+          if (economicCandidates.isNotEmpty() && viable.isEmpty() && queued[key]?.promising != true)
+            diagnostics.weakPromisingIdentity.add(key)
+          else if (viable.isNotEmpty()) diagnostics.weakPromisingIdentity.remove(key)
           val isPromising = viable.isNotEmpty()
           for (other in viable) {
             val estimate = reverseSummaryEconomics(listing, other, config.quantityMode)
@@ -6642,7 +6738,8 @@ private object ScanRuntime {
         "Matching safeguards: ${diagnostics.manufacturerSkipped.count { it !in checkedKeys }} manufacturer/aftermarket summary rejections, " +
         "${diagnostics.quantityConflictSkipped.count { it !in checkedKeys }} sale-quantity summary conflicts. " +
         "Quantity discovery: $promisingQuantitySummaries promising bulk summaries queued, $checkedQuantityCandidates likely bulk comparisons checked; " +
-        "$uncertainBulkQueued uncertain bulk summaries queued, $uncertainBulkChecked checked for missing counts. " +
+        "$uncertainBulkQueued uncertain bulk summaries queued, $uncertainBulkChecked checked for missing counts" +
+        (if (config.automatic && config.quantityMode) " (exploratory unknown-count probe cap ${minOf(8, maxOf(1, limit / 10))})" else "") + ". " +
         largerLotFunnel +
         "Quantity comparisons: ${quantityMatched.size} matched, $quantityPositive positive after full-lot cost, " +
         "${quantityMatched.size - quantityPositive} without positive full-lot profit, ${qualifiedRows.count { it.quantityPlan != null }} medium/high meet scan-start profit criteria; ${reviewRows.count { it.quantityPlan != null }} low-confidence review only. " +
