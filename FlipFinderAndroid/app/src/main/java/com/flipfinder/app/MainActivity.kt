@@ -511,7 +511,8 @@ val inventoryStatuses = listOf(
   "Watching", "Purchased", "Listed on Amazon", "Sold", "Not Profitable"
 )
 
-data class QuantityEvidence(val count: Int?, val conflict: Boolean = false)
+data class QuantityEvidence(val count: Int?, val conflict: Boolean = false,
+  val textConfirmed: Boolean = false)
 data class QuantityPlan(val ebayUnits: Int, val amazonUnits: Int) {
   val sellablePacks: Int get() = ebayUnits / amazonUnits
   val leftovers: Int get() = ebayUnits % amazonUnits
@@ -726,7 +727,9 @@ data class ScannerDeal(
   // across categories. Missing costs and weak matching reduce the score.
   val reviewScore: Int get() {
     if (!hasEstimate || profitPerSale <= 0.0 || cashSurplus <= 0.0 ||
-      accessoryHostConflict(ebay, amazon)) return 0
+      accessoryHostConflict(ebay, amazon) || manufacturerIdentityConflict(ebay, amazon) ||
+      explicitSaleCountConflict(ebay, quantityPlan?.ebayUnits ?: ebay.quantityEvidence.count) ||
+      (quantityPlan != null && !ebay.quantityEvidence.textConfirmed)) return 0
     val identity = when (matchConfidence) {
       MatchConfidence.HIGH -> 30.0
       MatchConfidence.MEDIUM -> 20.0
@@ -1105,7 +1108,17 @@ private fun choiceListing(title: String): Boolean =
 
 // A seller's structured brand/MPN can contradict the listing's title.
 // Do not price expressly generic substitutes as the referenced brand.
-private fun alternativeListing(title: String, brand: String): Boolean {
+private val explicitAftermarketWording = Regex(
+  """\b(?:aftermarket|third[-\s]+party|remanufactured|re[-\s]?manufactured|non[-\s]?oem|""" +
+    """not\s+oem|generic\s+(?:toner|ink|cartridges?|filters?)|""" +
+    """compatible\s+(?:(?!with\b|for\b)[a-z0-9-]+\s+){0,4}""" +
+    """(?:(?:toner|ink)\s+cartridges?|cartridges?|replacement\s+filters?)|""" +
+    """refilled\s+(?:(?:toner|ink)\s+)?cartridges?)\b""",
+  RegexOption.IGNORE_CASE)
+private val genuineManufacturerWording = Regex(
+  """\b(?:genuine|authentic|original|oem)\b""", RegexOption.IGNORE_CASE)
+
+private fun alternativeListing(title: String, brand: String, evaluateReference: Boolean = true): Boolean {
   val text = title.trim().lowercase(Locale.US)
   val explicit = Regex(
     """\b(?:alt[.]?\s+(?:of|to|for)|alternative\s+(?:of|to|for)|""" +
@@ -1113,16 +1126,22 @@ private fun alternativeListing(title: String, brand: String): Boolean {
       """(?:non[-\s]?genuine|non[-\s]?authentic|not\s+(?:genuine|authentic|original|official)|""" +
       """knock[-\s]?off|look[-\s]?alike|off[-\s]?brand))\b"""
   )
-  if (explicit.containsMatchIn(text)) return true
+  if (explicit.containsMatchIn(text) || explicitAftermarketWording.containsMatchIn(text)) return true
   val declaredBrand = brand.trim()
   if (knownValue(declaredBrand).isBlank()) return false
   val escaped = Regex.escape(declaredBrand.lowercase(Locale.US))
   val contradiction = Regex(
     """\b(?:not\s+(?:(?:a|an|real|genuine|authentic|original)\s+)*|""" +
-      """non[-\s]|compatible\s+with\s+|replica\s+of\s+|""" +
+      """non[-\s]|replica\s+of\s+|""" +
       """substitute\s+for\s+)""" + escaped + """\b"""
   )
-  return contradiction.containsMatchIn(text)
+  if (contradiction.containsMatchIn(text)) return true
+  if (!evaluateReference) return false
+  // Genuine Brother toner may say "compatible with Brother printers". The
+  // manufacturer's name must describe the offered item, not just its host.
+  val offered = offeredIdentity(title)
+  return offered.reference.isNotBlank() && titleNamesBrand(offered.reference, brand) &&
+    !titleNamesBrand(offered.offered, brand)
 }
 
 private fun isFactoryNew(listing: EbayListing): Boolean =
@@ -1505,16 +1524,13 @@ private fun ebayPackQuantity(item: JSONObject, title: String): Int? =
   ebayQuantityEvidence(item, title).count
 
 private fun ebayQuantityEvidence(item: JSONObject, title: String): QuantityEvidence {
-  val fields = listOf("Number in Pack", "Pack Quantity", "Package Quantity",
-    "Number of Items", "Unit Quantity")
+  // Unit Quantity may describe a unit-pricing measure; stock counts are not
+  // units included in the asking price. Neither establishes a physical lot.
+  val fields = listOf("Number in Pack", "Pack Quantity", "Package Quantity", "Number of Items")
   val counts = fields.mapNotNull { positiveInteger(ebayAspect(item, it)) } +
     listOfNotNull(item.optInt("lotSize", 0).takeIf { it > 0 })
-  val base = resolveQuantityEvidence(title, counts, firstAspect(item, "Size"))
-  val shortDescription = item.optString("shortDescription", "")
-  val describedCounts = explicitCounts(shortDescription, includeLeading = false).toList()
-  val described = if (ambiguousQuantityText(shortDescription)) QuantityEvidence(null, true)
-    else resolveQuantityEvidence("", describedCounts)
-  return mergeQuantityEvidence(base, described)
+  return resolveEbayQuantityEvidence(title, counts, firstAspect(item, "Size"),
+    item.optString("shortDescription", ""))
 }
 
 private suspend fun fetchEbayDetails(listing: EbayListing,
@@ -1564,6 +1580,14 @@ private suspend fun fetchEbayDetails(listing: EbayListing,
   val brand = root.optString("brand", "").takeIf { knownValue(it).isNotBlank() }
     ?: firstAspect(root, "Brand").ifBlank { listing.brand }
   val ids = (ebayIdentifiers(root) + listing.identifiers).distinct()
+  val freshQuantity = ebayQuantityEvidence(root, title)
+  val mergedQuantity = if (strictFresh) freshQuantity
+    else mergeQuantityEvidence(listing.quantityEvidence, freshQuantity)
+  // A summary can be stale. A multi-unit estimate must still be supported
+  // by the current item title or explicit description fetched in details.
+  val verifiedQuantity = if (!mergedQuantity.conflict && (mergedQuantity.count ?: 0) > 1 &&
+      (!freshQuantity.textConfirmed || freshTitle.isBlank())) QuantityEvidence(null)
+    else mergedQuantity
   return listing.copy(
     title = title, price = price, currency = currency,
     condition = freshCondition.ifBlank { listing.condition },
@@ -1580,7 +1604,7 @@ private suspend fun fetchEbayDetails(listing: EbayListing,
     deliveryUnavailable = detailQuote.pickupOnly || (shipping == null && listing.deliveryUnavailable),
     identifiers = ids, brand = brand, model = models.firstOrNull().orEmpty(),
     models = models,
-    packQuantity = ebayPackQuantity(root, title) ?: listing.packQuantity,
+    packQuantity = verifiedQuantity.count,
     pieceCount = positiveInteger(firstAspect(root, "Number of Pieces", "Piece Count"))
       ?: listing.pieceCount,
     color = firstAspect(root, "Color", "Colour").ifBlank { listing.color },
@@ -1592,11 +1616,10 @@ private suspend fun fetchEbayDetails(listing: EbayListing,
       (knownValue(brand).isNotBlank() && knownValue(listing.brand).isNotBlank() &&
         knownValue(brand) != knownValue(listing.brand)),
     alternativeListing = listing.alternativeListing || alternativeListing(title, brand) ||
-      alternativeListing(root.optString("shortDescription", ""), brand),
+      alternativeListing(root.optString("shortDescription", ""), brand, evaluateReference = false),
     detailed = true,
     restricted = listing.restricted || root.optBoolean("adultOnly", false) || excludedResearchTitle(title),
-    quantityEvidence = if (strictFresh) ebayQuantityEvidence(root, title)
-      else mergeQuantityEvidence(listing.quantityEvidence, ebayQuantityEvidence(root, title)),
+    quantityEvidence = verifiedQuantity,
     ambiguousLot = listing.ambiguousLot || mixedLot.containsMatchIn(title) ||
       mixedLot.containsMatchIn(root.optString("shortDescription", ""))
   )
@@ -1788,12 +1811,13 @@ private val countWords = mapOf("one" to 1, "two" to 2, "three" to 3, "four" to 4
   "duo" to 2, "triple" to 3, "quadruple" to 4)
 private const val QUANTITY_TOKEN = """[0-9]{1,3}|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve"""
 private const val PACK_ALIAS = """single|twin|double|duo|triple|quadruple"""
+private const val PHYSICAL_UNIT_NOUN = """units?|tubs?|tins?|jars?|bottles?|containers?|cans?|rolls?|bars?|(?:replacement\s+)?(?:water\s+)?filters?|(?:(?:ink|toner)\s+)?cartridges?|pens?|pencils?|markers?|toothbrush(?:es)?|brush\s+heads?|batter(?:y|ies)|golf\s+balls?|tennis\s+balls?|ea(?:ch)?"""
 private val countPatterns = listOf(
   Regex("""\b($PACK_ALIAS)\s*[-‐‑– ]?\s*(?:packs?|pks?)\b""", RegexOption.IGNORE_CASE),
   Regex("""\b($QUANTITY_TOKEN)\s*[-‐‑– ]?\s*(?:packs?|counts?|ct|pks?)\b""", RegexOption.IGNORE_CASE),
   Regex("""\b(?:pack|lot|set|bundle|case|box)\s+of\s+($QUANTITY_TOKEN)\b""", RegexOption.IGNORE_CASE),
-  Regex("""\b($QUANTITY_TOKEN)\s*[x×]\s*(?=[a-z])""", RegexOption.IGNORE_CASE),
-  Regex("""\b($QUANTITY_TOKEN|single)\s+(?:units?|tubs?|tins?|jars?|bottles?|containers?|cans?|rolls?|bars?|golf\s+balls?|ea(?:ch)?)\b""", RegexOption.IGNORE_CASE)
+  Regex("""(?<![A-Za-z0-9./-])($QUANTITY_TOKEN)\s*(?:x\s+|×\s*)(?=[a-z])""", RegexOption.IGNORE_CASE),
+  Regex("""(?<![A-Za-z0-9./-])($QUANTITY_TOKEN|single)\s+(?:$PHYSICAL_UNIT_NOUN)\b""", RegexOption.IGNORE_CASE)
 )
 // Explicit nested packs can have two separate quantity levels. Do not mistake
 // "2 x twin pack" or "2 packs of 2" for just two individual items.
@@ -1848,7 +1872,17 @@ private fun countToken(s: String): Int? =
   (s.toIntOrNull() ?: countWords[s.lowercase(Locale.US)])?.takeIf { it in 1..999 }
 private fun leadingQuantity(title: String): MatchResult? {
   val m = leadingCount.find(title) ?: return null
-  return m.takeIf { it.groupValues[2].lowercase(Locale.US) !in notQuantity }
+  return m.takeIf {
+    val next = it.groupValues[2].lowercase(Locale.US)
+    val count = countToken(it.groupValues[1]) ?: 0
+    val cartridgeCode = next in setOf("cartridge", "cartridges") &&
+      (count > 24 || (count > 1 && next == "cartridge"))
+    !cartridgeCode && next !in notQuantity && next in setOf("unit", "units", "tub", "tubs", "tin", "tins",
+      "jar", "jars", "bottle", "bottles", "container", "containers", "can", "cans",
+      "roll", "rolls", "bar", "bars", "filter", "filters", "cartridge", "cartridges",
+      "pen", "pens", "pencil", "pencils", "marker", "markers", "toothbrush", "toothbrushes",
+      "battery", "batteries", "each", "ea")
+  }
 }
 // "1 dozen" is one retail package containing 12 physical units, not one unit.
 // Parse the whole phrase before other count signals or leading numbers.
@@ -1877,11 +1911,23 @@ private fun ambiguousQuantityText(text: String): Boolean =
     ambiguousDozenPrefix.containsMatchIn(explicitHalfDozen.replace(text, " ")) ||
     dozenPattern.findAll(text).any { physicalDozenCount(it) == null }
 
+private fun countFromPattern(pattern: Regex, match: MatchResult): Int? {
+  val count = countToken(match.groupValues[1]) ?: return null
+  if (pattern == countPatterns.last()) {
+    val noun = match.value.substring(match.groupValues[1].length).trim().lowercase(Locale.US)
+    // E.g. Canon 275 ink cartridge, HP 67 cartridges. Use explicit "pack",
+    // "count" or "lot of" for larger cartridge lots rather than bare codes.
+    if (noun.endsWith("cartridge") || noun.endsWith("cartridges")) {
+      if (count > 24 || (count > 1 && !noun.endsWith("cartridges"))) return null
+    }
+  }
+  return count
+}
 private fun explicitCounts(title: String, includeLeading: Boolean = true): Set<Int> {
   val values = dozenPattern.findAll(title).mapNotNull { physicalDozenCount(it) }.toMutableSet()
   val withoutDozens = dozenPattern.replace(title, " ")
   values.addAll(countPatterns.flatMap { pattern ->
-    pattern.findAll(withoutDozens).mapNotNull { countToken(it.groupValues[1]) }.toList()
+    pattern.findAll(withoutDozens).mapNotNull { countFromPattern(pattern, it) }.toList()
   })
   // After removing complete dozen phrases, an independent leading quantity
   // may still corroborate or contradict the physical count.
@@ -1897,16 +1943,72 @@ private fun resolveQuantityEvidence(title: String, structured: List<Int>,
   val named = explicitCounts(title) + explicitCounts(size, includeLeading = false)
   val fields = structured.filter { it in 1..999 }.toSet()
   val multi = (named + fields).filter { it > 1 }.toSet()
-  // Structured 1 may refer to one outer package; conflicting multi-unit counts block conversion.
-  if (multi.size > 1 || structured.any { it > 999 })
+  // The title/size may explicitly say one unit. Never override that with a
+  // larger structured value. A structured 1 alone may mean one outer pack.
+  if (named.size > 1 || multi.size > 1 ||
+      (1 in named && fields.any { it > 1 }) || structured.any { it > 999 })
     return QuantityEvidence(null, true)
-  return QuantityEvidence(multi.singleOrNull() ?: (named + fields).singleOrNull())
+  val count = multi.singleOrNull() ?: (named + fields).singleOrNull()
+  return QuantityEvidence(count, textConfirmed = count != null && count in named)
 }
+
+private val soldQuantityPrefix = Regex(
+  """\b(?:you\s+(?:will\s+)?receive|(?:this|the)\s+(?:listing|lot|sale)\s+(?:is\s+for|includes?|contains?)|(?:package|lot)\s+(?:includes?|contains?)|quantity\s+included)\s*[:=-]?\s*""",
+  RegexOption.IGNORE_CASE)
+
+// A description can mention another pack size or a printer model. Only an
+// explicit statement of what the buyer receives supplies quantity evidence.
+private fun soldDescriptionCounts(description: String): Pair<Set<Int>, Boolean> {
+  val found = mutableSetOf<Int>()
+  var ambiguous = false
+  for (marker in soldQuantityPrefix.findAll(description)) {
+    val tail = description.substring(marker.range.last + 1).trimStart().take(100)
+      .substringBefore(';').substringBefore('\n')
+    if (ambiguousQuantityText(tail)) ambiguous = true
+    for (pattern in countPatterns) {
+      val match = pattern.find(tail)?.takeIf { it.range.first == 0 } ?: continue
+      countFromPattern(pattern, match)?.let { found.add(it) }
+    }
+    dozenPattern.find(tail)?.takeIf { it.range.first == 0 }?.let {
+      physicalDozenCount(it)?.let { count -> found.add(count) }
+    }
+  }
+  return found to ambiguous
+}
+
+private fun resolveEbayQuantityEvidence(title: String, structured: List<Int>,
+  size: String = "", description: String = ""): QuantityEvidence {
+  if (ambiguousQuantityText(title) || ambiguousQuantityText(size))
+    return QuantityEvidence(null, true)
+  val (describedCounts, describedConflict) = soldDescriptionCounts(description)
+  if (describedConflict) return QuantityEvidence(null, true)
+  val named = explicitCounts(title, includeLeading = false) + describedCounts
+  val fields = (structured + explicitCounts(size, includeLeading = false)).filter { it in 1..999 }.toSet()
+  val multipleFields = fields.filter { it > 1 }.toSet()
+  if (named.size > 1 || multipleFields.size > 1 || structured.any { it > 999 })
+    return QuantityEvidence(null, true)
+  val count = named.singleOrNull()
+  // Even explicit one-item wording wins over a larger untrustworthy field:
+  // flag the disagreement, rather than assuming five units at one-unit price.
+  if (count != null && multipleFields.any { it != count })
+    return QuantityEvidence(null, true)
+  if (count != null) return QuantityEvidence(count, textConfirmed = true)
+  // A structured-only multi-count can be a stock/variation/measurement value.
+  // It is not adequate evidence of a sale lot; reserve review for real wording.
+  return QuantityEvidence(if (multipleFields.isEmpty() && 1 in fields) 1 else null)
+}
+
 private fun mergeQuantityEvidence(a: QuantityEvidence, b: QuantityEvidence): QuantityEvidence {
   if (a.conflict || b.conflict) return QuantityEvidence(null, true)
-  val values = listOfNotNull(a.count, b.count).filter { it > 1 }.toSet()
-  return if (values.size > 1) QuantityEvidence(null, true)
-    else QuantityEvidence(values.singleOrNull() ?: b.count ?: a.count)
+  if (a.count != null && b.count != null && a.count != b.count) {
+    // One structured package can contain an explicitly stated multi-unit lot.
+    if (a.count == 1 && !a.textConfirmed && b.textConfirmed) return b
+    if (b.count == 1 && !b.textConfirmed && a.textConfirmed) return a
+    return QuantityEvidence(null, true)
+  }
+  val count = b.count ?: a.count
+  return QuantityEvidence(count, textConfirmed =
+    (a.count == count && a.textConfirmed) || (b.count == count && b.textConfirmed))
 }
 private fun stripQuantity(title: String, removeLeading: Boolean = true): String {
   var cleaned = dozenPattern.replace(title, " ")
@@ -1914,7 +2016,8 @@ private fun stripQuantity(title: String, removeLeading: Boolean = true): String 
   // identity evidence even when removing their explicit numerical quantity.
   for (pattern in countPatterns.dropLast(1)) cleaned = pattern.replace(cleaned, " ")
   cleaned = countPatterns.last().replace(cleaned) { match ->
-    match.value.substring(match.groupValues[1].length).trim()
+    if (countFromPattern(countPatterns.last(), match) == null) match.value
+    else match.value.substring(match.groupValues[1].length).trim()
       .takeUnless { it.lowercase(Locale.US) in setOf("ea", "each", "unit", "units") }.orEmpty()
   }
   if (removeLeading) leadingQuantity(cleaned)?.let { cleaned = cleaned.removeRange(it.range) }
@@ -1929,8 +2032,7 @@ private fun AmazonProduct.quantityPlanTitleCount(): Int? =
 private fun AmazonProduct.explicitPhysicalPackCount(): Int? {
   if (ambiguousQuantityText(title) || ambiguousQuantityText(size)) return null
   val counts = explicitCounts(title) + explicitCounts(size, includeLeading = false)
-  return counts.filter { it > 1 }.toSet().singleOrNull()
-    ?: counts.singleOrNull()
+  return counts.singleOrNull()
 }
 
 private fun quantityWords(title: String): Set<String> =
@@ -2041,6 +2143,33 @@ private fun accessoryHostConflict(ebay: EbayListing, product: AmazonProduct): Bo
     return a.roles.intersect(b.roles).isEmpty()
   return hostOnlyReference(a, product.title, product.brand) ||
     hostOnlyReference(b, ebay.title, ebay.brand)
+}
+
+private fun manufacturerIdentityConflict(ebay: EbayListing, product: AmazonProduct): Boolean {
+  if (explicitAftermarketWording.containsMatchIn(ebay.title) ||
+      explicitAftermarketWording.containsMatchIn(product.title)) return true
+  if (knownValue(product.brand).isBlank()) return false
+  val offered = offeredIdentity(ebay.title)
+  val refsBrand = offered.reference.isNotBlank() && titleNamesBrand(offered.reference, product.brand)
+  val offeredBrand = titleNamesBrand(offered.offered, product.brand)
+  // A model number appearing before "for Brother" is not evidence of brand.
+  // This is particularly important for cartridges, filters and other refills.
+  if (refsBrand && !offeredBrand) return true
+  if (genuineManufacturerWording.containsMatchIn(product.title) && !offeredBrand) {
+    // Require independent evidence for OEM catalog items. A single exact GTIN
+    // plus the declared manufacturer can corroborate a brief seller title,
+    // but an explicitly referenced host brand above is always a rejection.
+    val sameBrand = knownValue(ebay.brand) == knownValue(product.brand)
+    val sharedBarcode = ebay.identifiers.intersect(product.identifiers.toSet()).isNotEmpty()
+    if (!sameBrand || !sharedBarcode) return true
+  }
+  return false
+}
+
+private fun explicitSaleCountConflict(listing: EbayListing, expected: Int? = listing.quantityEvidence.count): Boolean {
+  if (listing.quantityEvidence.conflict || ambiguousQuantityText(listing.title)) return true
+  val counts = explicitCounts(listing.title, includeLeading = false)
+  return counts.size > 1 || (expected != null && counts.any { it != expected })
 }
 
 private fun accessoryOrBundle(title: String): Set<String> {
@@ -2190,7 +2319,9 @@ private fun findConfidentMatch(ebay: EbayListing, products: List<AmazonProduct>,
 
   val scored = products.distinctBy { it.asin }.mapNotNull { product ->
     if (alternativeListing(product.title, product.brand)) return@mapNotNull reject(product, "alternative product")
+    if (manufacturerIdentityConflict(ebay, product)) return@mapNotNull reject(product, "manufacturer/aftermarket conflict")
     if (accessoryHostConflict(ebay, product)) return@mapNotNull reject(product, "accessory/host identity conflict")
+    if (explicitSaleCountConflict(ebay)) return@mapNotNull reject(product, "conflicting sale quantity")
     val brand = knownValue(product.brand)
     val models = (product.models + product.model).map { modelValue(it) }
       .filter { it.isNotBlank() }.toSet()
@@ -2286,7 +2417,7 @@ private fun findQuantityMatches(ebay: EbayListing, products: List<AmazonProduct>
     return null
   }
   val units = ebay.quantityEvidence.count ?: return emptyList()
-  if (units < 2 || ebay.quantityEvidence.conflict || !ebay.detailed ||
+  if (units < 2 || !ebay.quantityEvidence.textConfirmed || explicitSaleCountConflict(ebay) || !ebay.detailed ||
       ebay.restricted || ebay.choiceListing || ebay.alternativeListing ||
       alternativeListing(ebay.title, ebay.brand) ||
       ebay.identifiers.size > 1 || ebay.ambiguousLot || mixedLot.containsMatchIn(ebay.title)) return emptyList()
@@ -2295,6 +2426,7 @@ private fun findQuantityMatches(ebay: EbayListing, products: List<AmazonProduct>
   val modelsA = (ebay.models + ebay.model).map { modelValue(it) }.filter { it.isNotBlank() }.toSet()
   val sizesA = measurementTokens(ebay.title)
   val candidates = products.distinctBy { it.asin }.mapNotNull { p ->
+    if (manufacturerIdentityConflict(ebay, p)) return@mapNotNull reject(p, "manufacturer/aftermarket conflict")
     if (accessoryHostConflict(ebay, p)) return@mapNotNull reject(p, "accessory/host identity conflict")
     val pack = p.quantityEvidence.count ?: return@mapNotNull reject(p, "Amazon count unknown")
     val brandB = knownValue(p.brand)
@@ -2483,7 +2615,8 @@ private fun balancedCandidates(
 // existing round-robin category diversity. No extra network requests.
 private fun listingEvidence(listing: EbayListing, preferQuantity: Boolean): Int {
   if (listing.restricted || listing.choiceListing || listing.alternativeListing ||
-      listing.deliveryUnavailable || listing.ambiguousLot || !isFactoryNew(listing) || listing.currency != "USD") return -100
+      listing.deliveryUnavailable || listing.ambiguousLot || explicitSaleCountConflict(listing) ||
+      !isFactoryNew(listing) || listing.currency != "USD") return -100
   var score = 0
   if (listing.identifiers.size == 1) score += 7
   if (knownValue(listing.brand).isNotBlank()) score += 2
@@ -2915,7 +3048,9 @@ private fun ebayRecheckProblem(original: EbayListing, fresh: EbayListing): Strin
   if ((original.sellerName.isNotBlank() && !original.sellerName.equals(fresh.sellerName, true)) ||
       original.originCountry != fresh.originCountry ||
       normalized(original.title) != normalized(fresh.title) ||
-      original.quantityEvidence != fresh.quantityEvidence ||
+      original.quantityEvidence.count != fresh.quantityEvidence.count ||
+      original.quantityEvidence.conflict != fresh.quantityEvidence.conflict ||
+      (original.quantityEvidence.textConfirmed && !fresh.quantityEvidence.textConfirmed) ||
       !original.condition.equals(fresh.condition, true))
     return "Listing details changed since the scan. Rescan before relying on this estimate."
   if (original.shipping == null || original.importCost == null ||
@@ -4300,7 +4435,9 @@ private fun selectResults(scannerResults: List<ScannerDeal>, criteria: ResultCri
     }
   }
   scannerResults.mapNotNull { raw ->
-    if (accessoryHostConflict(raw.ebay, raw.amazon)) return@mapNotNull null
+    if (accessoryHostConflict(raw.ebay, raw.amazon) || manufacturerIdentityConflict(raw.ebay, raw.amazon) ||
+        explicitSaleCountConflict(raw.ebay, raw.quantityPlan?.ebayUnits ?: raw.ebay.quantityEvidence.count) ||
+        (raw.quantityPlan != null && !raw.ebay.quantityEvidence.textConfirmed)) return@mapNotNull null
     if (quantityOnly && raw.quantityPlan == null) return@mapNotNull null
     val pricePass = !useBuyingPriceRange || (raw.ebay.price >= ebayPriceRange.start && raw.ebay.price <= ebayPriceRange.endInclusive)
     val confidencePass = when (matchPriorityFilter) {
@@ -4765,6 +4902,8 @@ private class ReverseDiagnostics {
   val summaryCountConflicts = mutableSetOf<String>()
   val incompatiblePackSkipped = mutableSetOf<String>()
   val accessoryHostSkipped = mutableSetOf<String>()
+  val manufacturerSkipped = mutableSetOf<String>()
+  val quantityConflictSkipped = mutableSetOf<String>()
   val checkedTargetAsins = mutableSetOf<String>()
   val terminal = linkedMapOf<String, Int>()
   val regularReasons = linkedMapOf<String, Int>()
@@ -5298,6 +5437,16 @@ private object ScanRuntime {
                   else if (pack != null && units > pack && product.explicitPhysicalPackCount() == pack)
                     diagnostics.summaryLargerLots.add(key)
                 }
+                if (explicitSaleCountConflict(listing)) {
+                  diagnostics.quantityConflictSkipped.add(key)
+                  if (skippedKeys.add(key)) skippedSummary++
+                  continue
+                }
+                if (explicitAftermarketWording.containsMatchIn(listing.title)) {
+                  diagnostics.manufacturerSkipped.add(key)
+                  if (skippedKeys.add(key)) skippedSummary++
+                  continue
+                }
                 if (listingEvidence(listing, config.quantityMode) < 0 ||
                     (userMin != null && listing.price < userMin) ||
                     (userMax != null && listing.price > userMax)) {
@@ -5317,7 +5466,14 @@ private object ScanRuntime {
                   if (skippedKeys.add(key)) skippedSummary++
                   continue
                 }
-                val compatibleRoles = related.filterNot { accessoryHostConflict(listing, it.product) }
+                val compatibleManufacturers = related.filterNot { manufacturerIdentityConflict(listing, it.product) }
+                if (compatibleManufacturers.isEmpty()) {
+                  diagnostics.manufacturerSkipped.add(key)
+                  if (skippedKeys.add(key)) skippedSummary++
+                  continue
+                }
+                diagnostics.manufacturerSkipped.remove(key)
+                val compatibleRoles = compatibleManufacturers.filterNot { accessoryHostConflict(listing, it.product) }
                 if (compatibleRoles.isEmpty()) {
                   if (key !in queued && key !in economicSkippedKeys) diagnostics.accessoryHostSkipped.add(key)
                   continue
@@ -5495,6 +5651,7 @@ private object ScanRuntime {
             !isFactoryNew(listing) -> "not factory-new"
             listing.currency != "USD" -> "non-USD"
             listing.identifiers.size > 1 -> "multiple barcodes"
+            explicitSaleCountConflict(listing) -> "conflicting sale quantity"
             knownMixedOrUncertainLot(listing) -> "mixed lot or conflicting quantity"
             else -> null
           }
@@ -5638,6 +5795,8 @@ private object ScanRuntime {
       "Discovery coverage: $confirmedPackSampled sampled ASINs with explicit pack counts, $confirmedPackTargets priced with buying room, " +
       "$searchedTargetCount targets searched, $bulkFocusedSearches lot-first targets. " +
       (if (pilotBenchmark.isNotBlank()) "Pilot benchmark B002FYCICW: $pilotBenchmark. " else "") +
+      "Matching safeguards: ${diagnostics.manufacturerSkipped.count { it !in checkedKeys }} manufacturer/aftermarket summary rejections, " +
+      "${diagnostics.quantityConflictSkipped.count { it !in checkedKeys }} sale-quantity summary conflicts. " +
       "Quantity discovery: $promisingQuantitySummaries promising bulk summaries queued, $checkedQuantityCandidates likely bulk comparisons checked; " +
       "$uncertainBulkQueued uncertain bulk summaries queued, $uncertainBulkChecked checked for missing counts. " +
       largerLotFunnel +
@@ -7185,7 +7344,7 @@ class MainActivity : ComponentActivity() {
                             includeQuantityMatches = it
                             if (!it) quantityOnly = false
                           }, !scanning, Modifier.weight(1f))
-                          HelpTip("Quantity Matching", "Compare bulk eBay lots against smaller Amazon packs. Explicit counts and compatible product identities are required. Up to five alternatives per listing are checked. Mixed or uncertain lots are excluded. Verify retail packaging.")
+                          HelpTip("Quantity Matching", "Compare bulk eBay lots against smaller Amazon packs. Sale quantity must be confirmed in the listing title or explicit seller description; stock and unit-pricing counts cannot establish a lot. Conflicting counts and manufacturer substitutes are excluded. Up to five alternatives per listing are checked. Mixed or uncertain lots are excluded. Verify retail packaging.")
                         }
                         if (includeQuantityMatches) CompactCheck("Quantity-adjusted results only", quantityOnly, { quantityOnly = it })
                         if (automaticMode) Row(verticalAlignment = Alignment.CenterVertically) {
