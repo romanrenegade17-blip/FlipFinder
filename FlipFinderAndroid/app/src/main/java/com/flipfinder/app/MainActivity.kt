@@ -4648,6 +4648,21 @@ private data class ReverseTarget(val candidate: ReverseCatalogCandidate, val pri
   val product: AmazonProduct get() = candidate.product
 }
 
+// Already verified eBay listing and identity matches, not raw search summaries.
+// Keep the original listing and match evidence; only its Amazon price is missing.
+private data class ReverseUnpricedCheck(val listing: EbayListing, val source: DiscoveryQuery,
+  val key: String, val matches: List<Match>, val regularReason: String)
+
+private fun reverseFollowUpProducts(checks: List<ReverseUnpricedCheck>, cap: Int = 20): List<AmazonProduct> =
+  checks.flatMap { check -> check.matches.map { it to check.key } }
+    .groupBy { it.first.product.asin }.entries.sortedWith(
+      compareByDescending<Map.Entry<String, List<Pair<Match, String>>>> { entry ->
+        entry.value.maxOf { it.first.confidence.priority }
+      }.thenByDescending { entry -> entry.value.map { it.second }.distinct().size }
+        .thenByDescending { entry -> entry.value.any { it.first.quantityPlan != null } }
+        .thenBy { it.key })
+    .take(cap.coerceIn(0, 20)).map { it.value.first().first.product }
+
 private fun reverseRequiredProfit(criteria: ResultCriteria?, packPrice: Double): Double {
   if (criteria == null) return 0.0
   val profit = (finiteNumber(criteria.minimumScannerProfit) ?: 0.0).coerceAtLeast(0.0)
@@ -5202,6 +5217,14 @@ private object ScanRuntime {
     var sampled = 0
     var eligibleCatalog = 0
     var usablePricedTargets = 0
+    val deferredUnpriced = mutableListOf<ReverseUnpricedCheck>()
+    val followUpCap = minOf(20, maxOf(5, limit / 5))
+    var followUpAsins = 0
+    var followUpUsable = 0
+    var followUpRecovered = 0
+    var followUpQualified = 0
+    var followUpWithoutOffer = 0
+    var followUpWithoutRoom = 0
     val decodedCatalogAsins = mutableSetOf<String>()
     val rejectedCatalog = linkedMapOf<String, MutableSet<String>>()
     val catalogRejectionExamples = linkedMapOf<String, String>()
@@ -5356,6 +5379,7 @@ private object ScanRuntime {
         minOf(searchBudget, ((previousAmazonCap + 19) / 20) * 20)
         else previousAmazonCap
       val sample = balancedReverseCatalog(groups, amazonCap)
+      val sampledAsins = sample.map { it.product.asin }.toSet()
       sampled = sample.size
       confirmedPackSampled = sample.count { reverseHasPhysicalPack(it.product) }
       val targets = mutableListOf<ReverseTarget>()
@@ -5676,6 +5700,58 @@ private object ScanRuntime {
         "$largerSelected selected; $largerPriceSkipped price-pruned, $largerPackSkipped incompatible-pack, " +
         "$largerRoleSkipped accessory conflict, $largerOther other exclusions. "
       candidateCount = rows.size
+      // Both initial prices and the bounded follow-up use the same verified
+      // detail, ASIN-specific fee estimate, full-lot and per-pack checks.
+      suspend fun evaluateReverseListing(listing: EbayListing, source: DiscoveryQuery,
+        key: String, matches: List<Match>, pricedTargets: Map<String, ReverseTarget>): Boolean {
+        val shipping = listing.shipping ?: return false
+        val imports = listing.importCost ?: return false
+        matchedKeys.add(key)
+        var profitableMatch = false
+        var positiveMatch = false
+        for (match in matches) {
+          val matchedTarget = pricedTargets[match.product.asin] ?: continue
+          val price = matchedTarget.pricing
+          val offer = price.lowestOffer ?: continue
+          val prior = historyCache[match.product.asin] ?: withContext(Dispatchers.IO) {
+            try {
+              // Respect the existing history opt-in; no new records when disabled.
+              if (config.recordHistory) priceStore.recordSnapshot(match.product.asin, price, match.product, config.retainHistoryDays)
+              priceStore.prior(match.product.asin, config.retainHistoryDays)
+            } catch (e: Exception) {
+              historyWarning = "Local pricing history unavailable: ${e.javaClass.simpleName}"
+              emptyList()
+            }
+          }.also { historyCache[match.product.asin] = it }
+          val deal = ScannerDeal(listing, match.product, price, listing.price + shipping + imports,
+            0.0, 0.0, 0.0, 0.0, config.feeRate, 0.0, 0.0, source.category,
+            "Amazon-first · ${match.reason}", match.confidence, match.quantityPlan, prior,
+            EstimateBasis.UNPRICED, HistoryPeriod.D90, config.extraCosts,
+            config.fbaExtra, config.fbmExtra, config.autoReferralFees, config.feeRate)
+            .atPrice(offer.totalPrice, EstimateBasis.CURRENT, offer.fulfillment)
+          matchedRows.add(deal)
+          if (deal.quantityPlan != null && (deal.profitPerSale <= 0.0 || deal.cashSurplus <= 0.0))
+            diagnostics.example(listing, match.product,
+              "quantity matched; net/pack ${money(deal.profitPerSale)}, full-lot cash ${money(deal.cashSurplus)}")
+          // Positive allocated profit alone can hide a losing full lot.
+          // Preserve both checks and the selected minimum net/margin criteria.
+          val targetProfit = matchedTarget.economics.requiredProfitPerPack
+          if (deal.profitPerSale > 0.0 && deal.cashSurplus > 0.0) {
+            positiveMatch = true
+            if (deal.profitPerSale + 0.000001 >= targetProfit &&
+                deal.cashSurplus + 0.000001 >= matchedTarget.economics.requiredLotProfit) {
+              profitableMatch = true
+              scannerResults = scannerResults + deal
+            }
+          }
+        }
+        diagnostics.count(diagnostics.terminal, when {
+          profitableMatch -> "passes scan-start profit"
+          positiveMatch -> "positive below requested profit filters"
+          else -> "matched, no positive full-lot profit"
+        })
+        return profitableMatch
+      }
       for (row in rows) {
           if (stopRequested || haltReason.isNotBlank() || checked >= limit) break
           val summary = row.listing
@@ -5737,7 +5813,8 @@ private object ScanRuntime {
           }
           if (summary.shipping == null) recoveredShipping++
           // Include all eligible catalog candidates in identity validation, even
-          // unpriced alternatives. Only priced targets may become opportunities.
+          // unpriced alternatives. Only targets with valid price and fee quotes
+          // may become opportunities; unsampled candidates can be deferred.
           val targetProduct = row.target.product
           var regularReason = ""
           var quantityReason = ""
@@ -5769,54 +5846,96 @@ private object ScanRuntime {
             identityRejected++
             diagnostics.count(diagnostics.terminal, if (allMatches.isEmpty()) "no identity match" else "only unpriced catalog match")
             if (regularReason.isNotBlank()) diagnostics.count(diagnostics.regularReasons, regularReason)
+            // No retries of ASINs already sampled (no offer, failed quote,
+            // unprofitable price, etc.). Queue only previously unrequested
+            // identity matches from safe and fully checked eBay listings.
+            if (config.automatic && config.adaptiveDiscovery) {
+              val unsampledMatches = allMatches.filter { it.product.asin !in sampledAsins }
+              if (unsampledMatches.isNotEmpty())
+                deferredUnpriced.add(ReverseUnpricedCheck(listing, source, key, unsampledMatches, regularReason))
+            }
             learned.add(ScanCandidate(listing, source.category, "reverse|${discoveryKey(source)}"))
             continue
           }
-          matchedKeys.add(key)
-          var profitableMatch = false
-          var positiveMatch = false
-          for (match in matches) {
-            val matchedTarget = targetByAsin[match.product.asin] ?: continue
-            val price = matchedTarget.pricing
-            val offer = price.lowestOffer ?: continue
-            val prior = historyCache[match.product.asin] ?: withContext(Dispatchers.IO) {
-              try {
-                // Respect the existing history opt-in; no new records when disabled.
-                if (config.recordHistory) priceStore.recordSnapshot(match.product.asin, price, match.product, config.retainHistoryDays)
-                priceStore.prior(match.product.asin, config.retainHistoryDays)
-              } catch (e: Exception) {
-                historyWarning = "Local pricing history unavailable: ${e.javaClass.simpleName}"
-                emptyList()
-              }
-            }.also { historyCache[match.product.asin] = it }
-            val deal = ScannerDeal(listing, match.product, price, listing.price + shipping + (listing.importCost ?: 0.0),
-              0.0, 0.0, 0.0, 0.0, config.feeRate, 0.0, 0.0, source.category,
-              "Amazon-first · ${match.reason}", match.confidence, match.quantityPlan, prior,
-              EstimateBasis.UNPRICED, HistoryPeriod.D90, config.extraCosts,
-              config.fbaExtra, config.fbmExtra, config.autoReferralFees, config.feeRate)
-              .atPrice(offer.totalPrice, EstimateBasis.CURRENT, offer.fulfillment)
-            matchedRows.add(deal)
-            if (deal.quantityPlan != null && (deal.profitPerSale <= 0.0 || deal.cashSurplus <= 0.0))
-              diagnostics.example(listing, match.product,
-                "quantity matched; net/pack ${money(deal.profitPerSale)}, full-lot cash ${money(deal.cashSurplus)}")
-            // Positive allocated profit alone can hide a losing full lot.
-            // Preserve both checks and the selected minimum net/margin criteria.
-            val targetProfit = matchedTarget.economics.requiredProfitPerPack
-            if (deal.profitPerSale > 0.0 && deal.cashSurplus > 0.0) {
-              positiveMatch = true
-              if (deal.profitPerSale + 0.000001 >= targetProfit &&
-                  deal.cashSurplus + 0.000001 >= matchedTarget.economics.requiredLotProfit) {
-                profitableMatch = true
-                scannerResults = scannerResults + deal
-              }
-            }
-          }
-          diagnostics.count(diagnostics.terminal, when {
-            profitableMatch -> "passes scan-start profit"
-            positiveMatch -> "positive below requested profit filters"
-            else -> "matched, no positive full-lot profit"
-          })
+          evaluateReverseListing(listing, source, key, matches, targetByAsin)
           learned.add(ScanCandidate(listing, source.category, "reverse|${discoveryKey(source)}"))
+      }
+      // One extra price batch, at most 20 distinct unsampled ASINs. No extra
+      // eBay calls and no relaxed identity checks. Use provider pacing, offer
+      // identity validation and fee quotes just as in the initial stage.
+      if (!stopRequested && haltReason.isBlank() && pricingNotice.isBlank() && deferredUnpriced.isNotEmpty()) {
+        val candidates = reverseFollowUpProducts(deferredUnpriced, followUpCap)
+        val label = "Amazon-first · follow-up pricing (${candidates.size} ASINs)"
+        if (candidates.isNotEmpty()) {
+          pricingStage = true
+          searchMessage = label
+          followUpAsins = candidates.size
+          try {
+            val batch = recovery.request(label) {
+              fetchAmazonPriceBatch(candidates.map { it.asin }, { stopRequested }) { searchMessage = "$label — $it" }
+            }
+            val quotes = attachFbaFees(batch.prices, { stopRequested }, recovery, label,
+              { searchMessage = it }, { lastError = it })
+            val followUpTargets = mutableMapOf<String, ReverseTarget>()
+            for (product in candidates) {
+              val asin = product.asin
+              val price = quotes[asin.uppercase(Locale.US)]
+              if (price == null) {
+                pricingErrors++
+                lastError = batch.errors[asin] ?: batch.unassignedError.ifBlank { "No follow-up pricing response for $asin" }
+                continue
+              }
+              val offer = price.lowestOffer
+              if (offer == null) {
+                followUpWithoutOffer++
+                processedAsins.add(asin)
+                continue
+              }
+              if (price.fbaFeeAt(offer.totalPrice) == null) {
+                unavailableFees++
+                continue
+              }
+              val economics = reverseEconomics(product, price, config)
+              if (economics == null) {
+                followUpWithoutRoom++
+                processedAsins.add(asin)
+                continue
+              }
+              // The source is used only for metadata; each listing retains
+              // its own original discovery category when evaluated below.
+              val source = deferredUnpriced.first { check -> check.matches.any { it.product.asin == asin } }.source
+              followUpTargets[asin] = ReverseTarget(ReverseCatalogCandidate(product, source), price, economics)
+              processedAsins.add(asin)
+            }
+            followUpUsable = followUpTargets.size
+            if (benchmarkAsin in followUpTargets) pilotBenchmark = "not initially sampled; usable follow-up price"
+            if (batch.throttled) pricingNotice = "Amazon follow-up batch throttled; only valid returned prices were used."
+            for (check in deferredUnpriced) {
+              if (stopRequested) throw ScanStoppedException()
+              val matches = check.matches.filter { it.product.asin in followUpTargets }
+              if (matches.isEmpty()) continue
+              val profitable = evaluateReverseListing(check.listing, check.source, check.key, matches, followUpTargets)
+              followUpRecovered++
+              if (profitable) followUpQualified++
+              // Replace the provisional unpriced terminal outcome rather
+              // than counting the same listing twice in scan diagnostics.
+              identityRejected--
+              fun decrement(map: MutableMap<String, Int>, reason: String) {
+                val count = map[reason] ?: return
+                if (count <= 1) map.remove(reason) else map[reason] = count - 1
+              }
+              decrement(diagnostics.terminal, "only unpriced catalog match")
+              if (check.regularReason.isNotBlank()) decrement(diagnostics.regularReasons, check.regularReason)
+            }
+          } catch (e: ScanStoppedException) { throw e }
+          catch (e: CancellationException) { throw e }
+          catch (e: Exception) {
+            pricingErrors += candidates.size
+            lastError = e.message.orEmpty().take(180)
+            if (e is WorkerRequestException && e.throttled)
+              pricingNotice = "Amazon follow-up pricing allowance reached; initial scan results retained."
+          } finally { pricingStage = false }
+        }
       }
     } catch (e: ScanStoppedException) { /* summarize completed work below */ }
     catch (e: CancellationException) { throw e }
@@ -5864,6 +5983,13 @@ private object ScanRuntime {
       "Discovery coverage: $confirmedPackSampled sampled ASINs with explicit pack counts, $confirmedPackTargets priced with buying room, " +
       "$searchedTargetCount targets searched, $bulkFocusedSearches lot-first targets. " +
       (if (pilotBenchmark.isNotBlank()) "Pilot benchmark B002FYCICW: $pilotBenchmark. " else "") +
+      (if (config.automatic && config.adaptiveDiscovery)
+        "Follow-up pricing: ${deferredUnpriced.size} identity-matched listings with unsampled ASINs; " +
+        "${deferredUnpriced.flatMap { it.matches }.map { it.product.asin }.distinct().size} distinct eligible ASINs, " +
+        "$followUpAsins requested (cap $followUpCap), $followUpUsable usable price/fee targets, " +
+        "$followUpWithoutOffer without offer, $followUpWithoutRoom without buying room; " +
+        "$followUpRecovered listings evaluated, $followUpQualified additional qualifying listings; " +
+        "${deferredUnpriced.size - followUpRecovered} deferred listings not evaluated with usable pricing. " else "") +
       "Matching safeguards: ${diagnostics.manufacturerSkipped.count { it !in checkedKeys }} manufacturer/aftermarket summary rejections, " +
       "${diagnostics.quantityConflictSkipped.count { it !in checkedKeys }} sale-quantity summary conflicts. " +
       "Quantity discovery: $promisingQuantitySummaries promising bulk summaries queued, $checkedQuantityCandidates likely bulk comparisons checked; " +
