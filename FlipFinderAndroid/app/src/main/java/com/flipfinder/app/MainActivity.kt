@@ -83,6 +83,8 @@ import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
@@ -256,6 +258,14 @@ private fun discoveryPrefs(context: Context) =
   context.getSharedPreferences("FlipFinderDiscoveryV2", Context.MODE_PRIVATE)
 
 private fun discoveryKey(q: DiscoveryQuery): String = "${q.category}|${q.categoryId}|${q.keyword}"
+private fun hybridFamilyEvidence(context: Context, source: DiscoveryQuery): ProfitYield {
+  val p = discoveryPrefs(context)
+  val key = discoveryKey(source)
+  val n = p.getFloat("hybridIdentityN:$key", 0f).toDouble().coerceAtLeast(0.0)
+  val hits = p.getFloat("hybridIdentityHit:$key", 0f).toDouble().coerceIn(0.0, n)
+  return ProfitYield(n, hits)
+}
+
 private fun initialDiscoveryOffset(context: Context, q: DiscoveryQuery): Int =
   discoveryPrefs(context).getInt("offset:${discoveryKey(q)}", 0).let {
     if (it in 0..9990 && it % DISCOVERY_PAGE_SIZE == 0) it else 0
@@ -1313,7 +1323,8 @@ private suspend fun pacedAmazonGet(
   path: String,
   pricing: Boolean,
   stop: () -> Boolean = { false },
-  onWait: (String) -> Unit = {}
+  onWait: (String) -> Unit = {},
+  beforeRequest: suspend () -> Unit = {}
 ): JSONObject {
   val mutex = if (pricing) priceLock else catalogLock
   val interval = if (pricing) 31_000L else 700L
@@ -1324,6 +1335,7 @@ private suspend fun pacedAmazonGet(
       val last = if (pricing) lastPriceRequest else lastCatalogRequest
       val next = if (last == null) 0L else last + interval
       waitForAmazonSlot(maxOf(next, retryDeadline), stop, onWait, label)
+      beforeRequest()
       if (stop()) throw ScanStoppedException()
       val now = SystemClock.elapsedRealtime()
       if (pricing) lastPriceRequest = now else lastCatalogRequest = now
@@ -1668,7 +1680,7 @@ suspend fun searchAmazon(
   onWait: (String) -> Unit = {}
 ): List<AmazonProduct> {
   val encoded = URLEncoder.encode(query, "UTF-8")
-  return searchAmazonPath("amazon-search?q=$encoded", stop, onWait)
+  return searchAmazonPath("amazon-search?q=$encoded", stop, onWait = onWait)
 }
 
 // Amazon returns independent website display-group and classification ranks.
@@ -1698,9 +1710,10 @@ private fun readAmazonCategoryRanks(
 private suspend fun searchAmazonPath(
   path: String,
   stop: () -> Boolean,
+  beforeRequest: suspend () -> Unit = {},
   onWait: (String) -> Unit
 ): List<AmazonProduct> {
-  val json = pacedAmazonGet(path, false, stop, onWait)
+  val json = pacedAmazonGet(path, false, stop, onWait, beforeRequest)
   val resultsObject = json.optJSONObject("results") ?: json
   val items = resultsObject.optJSONArray("items")
     ?: json.optJSONArray("items") ?: JSONArray()
@@ -3135,12 +3148,13 @@ suspend fun fetchAmazonPrice(
 private suspend fun fetchAmazonPriceBatch(
   asins: List<String>,
   stop: () -> Boolean,
+  beforeRequest: suspend () -> Unit = {},
   onWait: (String) -> Unit
 ): BatchPriceResult {
   val unique = asins.map { it.trim().uppercase(Locale.US) }.distinct()
   require(unique.size in 1..20 && unique.all { it.matches(Regex("[A-Z0-9]{10}")) })
   val encoded = URLEncoder.encode(unique.joinToString(","), "UTF-8")
-  val root = pacedAmazonGet("amazon-price-batch?asins=$encoded", true, stop, onWait)
+  val root = pacedAmazonGet("amazon-price-batch?asins=$encoded", true, stop, onWait, beforeRequest)
   val responses = root.optJSONArray("responses")
     ?: throw IllegalStateException("Amazon returned no batch pricing response.")
 
@@ -3184,7 +3198,8 @@ private val feeLock = Mutex()
 private var lastFeeRequest: Long? = null
 
 private suspend fun getFbaFeeBatch(items: List<Pair<String, Double>>,
-  stop: () -> Boolean = { false }, onWait: (String) -> Unit = {}): List<FbaFeeQuote> {
+  stop: () -> Boolean = { false }, onWait: (String) -> Unit = {},
+  beforeRequest: suspend () -> Unit = {}): List<FbaFeeQuote> {
   val unique = items.filter { it.second.isFinite() && it.second > 0.0 && it.second <= 1000000.0 }
     .distinctBy { it.first.uppercase(Locale.US) to feeCents(it.second) }
   if (unique.isEmpty()) return emptyList()
@@ -3195,6 +3210,7 @@ private suspend fun getFbaFeeBatch(items: List<Pair<String, Double>>,
     var retryDeadline = 0L
     for (attempt in 0..1) {
       waitForAmazonSlot(maxOf((lastFeeRequest ?: -2100L) + 2100L, retryDeadline), stop, onWait, "Amazon FBA fees")
+      beforeRequest()
       if (stop()) throw ScanStoppedException()
       lastFeeRequest = SystemClock.elapsedRealtime()
       try { return@withLock workerGet("amazon-fees-batch?items=$encoded") }
@@ -3236,26 +3252,37 @@ private suspend fun getFbaFeeBatch(items: List<Pair<String, Double>>,
 // Primary offers first; optional competing offer prices are independently quoted.
 private suspend fun attachFbaFees(prices: Map<String, AmazonPriceResult>, stop: () -> Boolean,
   recovery: ScanConnectionRecovery, label: String, onWait: (String) -> Unit,
-  onError: (String) -> Unit, historical: List<Pair<String, Double>> = emptyList()): Map<String, AmazonPriceResult> {
+  onError: (String) -> Unit, historical: List<Pair<String, Double>> = emptyList(),
+  primaryOnly: Boolean = false, beforeRequest: suspend () -> Unit = {},
+  onFeeRequest: (Long) -> Unit = {}): Map<String, AmazonPriceResult> {
   val primary = prices.mapNotNull { (asin, p) -> p.lowestOffer?.takeIf { it.currency == "USD" && it.totalPrice > 0.0 }?.let { asin to it.totalPrice } }
   val secondary = prices.flatMap { (asin, p) -> listOfNotNull(p.lowestFba, p.lowestFbm)
     .filter { it.currency == "USD" && it.totalPrice > 0.0 }.map { asin to it.totalPrice } }
   val downside = (primary + historical).map { (asin, value) -> asin to (feeCents(value * 0.9) / 100.0) }
-  val requests = (primary + secondary + historical + downside)
+  // Screening needs only the CURRENT price-specific fee quote. Optional
+  // competing and downside scenarios are added for actual displayed results.
+  val requests = (if (primaryOnly) primary else primary + secondary + historical + downside)
     .filter { it.second.isFinite() && it.second > 0.0 && it.second <= 1000000.0 }
     .distinctBy { it.first to feeCents(it.second) }
+    .filter { (asin, price) -> prices[asin]?.fbaFeeAt(price) == null }
   val quotes = mutableListOf<FbaFeeQuote>()
   for (group in requests.chunked(20)) {
     if (stop()) throw ScanStoppedException()
     onWait("$label — estimating Amazon FBA fees")
     try {
-      quotes.addAll(recovery.request(label) { getFbaFeeBatch(group, stop, onWait) })
+      quotes.addAll(recovery.request(label) {
+        val started = SystemClock.elapsedRealtime()
+        try { getFbaFeeBatch(group, stop, onWait, beforeRequest) }
+        finally { onFeeRequest(SystemClock.elapsedRealtime() - started) }
+      })
     } catch (e: ScanStoppedException) { throw e }
     catch (e: CancellationException) { throw e }
     catch (e: Exception) { onError(e.message.orEmpty().take(180)) }
   }
   val byAsin = quotes.groupBy { it.asin }
-  return prices.mapValues { (asin, p) -> p.copy(fbaFeeQuotes = byAsin[asin].orEmpty()) }
+  return prices.mapValues { (asin, p) ->
+    p.copy(fbaFeeQuotes = (p.fbaFeeQuotes + byAsin[asin].orEmpty()).distinctBy { feeCents(it.price) })
+  }
 }
 
 private fun parseAmazonPriceResponse(first: JSONObject): AmazonPriceResult {
@@ -5165,6 +5192,30 @@ private fun reverseSummaryVariantMismatch(listing: EbayListing, product: AmazonP
   return colorsA.isNotEmpty() && colorsB.isNotEmpty() && colorsA.intersect(colorsB).isEmpty()
 }
 
+// Process-local identity cache. No persistent catalog, no seller data,
+// no price/offer/fee reuse. Bypass on explicit keyword and rank-filter scans.
+private object ReverseCatalogCache {
+  private data class Entry(val at: Long, val products: List<AmazonProduct>)
+  private val entries = linkedMapOf<String, Entry>()
+  private const val TTL_MS = 10 * 60 * 1000L
+  private const val MAX_ENTRIES = 48
+  @Synchronized fun get(path: String): List<AmazonProduct>? {
+    val entry = entries[path] ?: return null
+    if (SystemClock.elapsedRealtime() - entry.at >= TTL_MS) {
+      entries.remove(path)
+      return null
+    }
+    return entry.products
+  }
+  @Synchronized fun put(path: String, products: List<AmazonProduct>) {
+    if (products.isEmpty()) return
+    entries.remove(path)
+    entries[path] = Entry(SystemClock.elapsedRealtime(), products.toList())
+    while (entries.size > MAX_ENTRIES) entries.remove(entries.keys.first())
+  }
+  @Synchronized fun clear() { entries.clear() }
+}
+
 private fun reverseCatalogRejection(product: AmazonProduct, criteria: ResultCriteria?): String? {
   if (!product.asin.matches(Regex("[A-Z0-9]{10}"))) return "invalid ASIN"
   if (product.isParent) return "parent variation"
@@ -5765,7 +5816,7 @@ private object ScanRuntime {
     private val generation: Int get() = ScanRuntime.generation
     private var searchMessage: String
       get() = ScanRuntime.searchMessage
-      set(value) { ScanRuntime.searchMessage = value }
+      set(value) { if (!ScanRuntime.networkPaused) ScanRuntime.searchMessage = value }
     private var networkPaused: Boolean
       get() = ScanRuntime.networkPaused
       set(value) { ScanRuntime.networkPaused = value }
@@ -5796,6 +5847,16 @@ private object ScanRuntime {
     private val supplyCheckedKeys = mutableSetOf<String>()
     private var supplySelected = 0
     private var supplyCatalogLookups = 0
+    private var initialCacheHits = 0
+    private var supplyCacheHits = 0
+    private var supplyCatalogReuse = 0
+    private var supplyInformedAsins = 0
+    private var supplyRelatedSelected = 0
+    private var supplyIndependentSelected = 0
+    private var supplyIdentityHits = 0
+    private var optionalFeeMs = 0L
+    private val supplyExamples = mutableListOf<String>()
+    private val supplyIdentityObservations = mutableListOf<Pair<DiscoveryQuery, Boolean>>()
     private val supplyCatalogCache = mutableMapOf<String, List<AmazonProduct>>()
     private val runGeneration = generation
     private val scanStartedAt = SystemClock.elapsedRealtime()
@@ -5809,6 +5870,7 @@ private object ScanRuntime {
     private var connectionPauses = 0
     private var catalogErrors = 0
     private var pricingErrors = 0
+    private var feeBatchErrors = 0
     private var ebaySearchErrors = 0
     private var ebayDetailErrors = 0
     private var staleListings = 0
@@ -5886,24 +5948,79 @@ private object ScanRuntime {
     private val historyCache = mutableMapOf<String, List<PriceObservation>>()
     private val searchedFamilies = mutableListOf<String>()
     private val priceStore = PriceObservationStore(context)
+    private data class ApiTiming(var calls: Int = 0, var ms: Long = 0L)
+    private val apiTimings = linkedMapOf<String, ApiTiming>()
+    private fun recordApiTime(kind: String, elapsed: Long) {
+      val timing = apiTimings.getOrPut(kind) { ApiTiming() }
+      timing.calls++
+      timing.ms += elapsed
+    }
+    private suspend fun <T> measured(kind: String, block: suspend () -> T): T {
+      val start = SystemClock.elapsedRealtime()
+      try { return block() }
+      finally { recordApiTime(kind, SystemClock.elapsedRealtime() - start) }
+    }
+    private val pauseLock = Mutex()
+    private suspend fun awaitRunning() {
+      while (networkPaused && !stopRequested) delay(250L)
+      if (stopRequested) throw ScanStoppedException()
+    }
+    private suspend fun awaitSharedResume(reason: String) {
+      val alreadyPaused = networkPaused
+      pauseLock.withLock {
+        if (stopRequested) throw ScanStoppedException()
+        // A concurrently paused lane shares the existing Resume action.
+        if (alreadyPaused && !networkPaused) return@withLock
+        ScanRuntime.searchMessage = reason
+        networkPaused = true
+        try { awaitRunning() }
+        finally { if (generation == runGeneration) networkPaused = false }
+      }
+    }
     private val recovery = ScanConnectionRecovery(
       stop = { stopRequested }, onStatus = { searchMessage = it },
       onRetry = { connectionRetries++ }, awaitResume = { reason ->
         connectionPauses++
-        networkPaused = true
-        searchMessage = reason
-        try {
-          while (networkPaused && !stopRequested) delay(250L)
-          if (stopRequested) throw ScanStoppedException()
-        } finally { if (generation == runGeneration) networkPaused = false }
+        awaitSharedResume(reason)
       }
     )
+    private suspend fun catalogLookup(path: String, label: String, supply: Boolean): List<AmazonProduct> {
+      awaitRunning()
+      val cacheEnabled = hybridEnabled && criteria?.useRankFilter != true
+      if (cacheEnabled) ReverseCatalogCache.get(path)?.let {
+        if (supply) supplyCacheHits++ else initialCacheHits++
+        return it
+      }
+      val products = recovery.request(label) {
+        awaitRunning()
+        measured("Amazon catalog") {
+          searchAmazonPath(path, { stopRequested }, beforeRequest = { awaitRunning() }) { searchMessage = "$label — $it" }
+        }
+      }
+      if (cacheEnabled) ReverseCatalogCache.put(path, products)
+      return products
+    }
+    private suspend fun quotePrices(asins: List<String>, label: String): BatchPriceResult =
+      recovery.request(label) {
+        awaitRunning()
+        measured("Amazon price") {
+          fetchAmazonPriceBatch(asins, { stopRequested }, beforeRequest = { awaitRunning() }) { searchMessage = "$label — $it" }
+        }
+      }
+    private suspend fun quoteFees(prices: Map<String, AmazonPriceResult>, label: String,
+      primaryOnly: Boolean): Map<String, AmazonPriceResult> {
+      awaitRunning()
+      return attachFbaFees(prices, { stopRequested }, recovery, label,
+        { searchMessage = it }, { feeBatchErrors++; lastError = it }, primaryOnly = primaryOnly,
+        beforeRequest = { awaitRunning() }, onFeeRequest = { recordApiTime("Amazon fee", it) })
+    }
+
     // Respect provider throttling rather than discarding all queued work.
     // A short explicit Retry-After permits one automatic retry. Otherwise pause
     // and let the user resume after the allowance resets. The foreground
     // service owns the in-memory queue; process death still ends the scan.
     private var nextEbayAt = 0L
-    private suspend fun <T> ebayRequest(label: String, request: suspend () -> T): T {
+    private suspend fun <T> ebayRequest(label: String, kind: String, request: suspend () -> T): T {
       var autoRetried = false
       while (true) {
         if (stopRequested) throw ScanStoppedException()
@@ -5913,9 +6030,10 @@ private object ScanRuntime {
         }
         try {
           return recovery.request(label) {
+            awaitRunning()
             nextEbayAt = SystemClock.elapsedRealtime() + 450L
             ebayAttempts++
-            request()
+            measured(kind) { request() }
           }
         } catch (e: WorkerRequestException) {
           if (!e.throttled) throw e
@@ -5932,12 +6050,7 @@ private object ScanRuntime {
             }
           } else {
             ratePauses++
-            networkPaused = true
-            searchMessage = "eBay request allowance reached. Queue and completed results retained while this scan remains active. Resume after the allowance resets."
-            try {
-              while (networkPaused && !stopRequested) delay(250L)
-              if (stopRequested) throw ScanStoppedException()
-            } finally { if (generation == runGeneration) networkPaused = false }
+            awaitSharedResume("eBay request allowance reached. Queue and completed results retained while this scan remains active. Resume after the allowance resets.")
             autoRetried = false
           }
         }
@@ -5957,20 +6070,21 @@ private object ScanRuntime {
       val identities: Map<String, ReverseIdentity>,
       val queued: MutableMap<String, ReverseCheck>,
       val quantityOnly: Boolean,
-      val quantityHitsByAsin: MutableMap<String, Int>
+      val quantityHitsByAsin: MutableMap<String, Int>,
+      val quantityHitKeys: MutableSet<String> = mutableSetOf()
     )
 
     suspend fun execute() {
       try {
-        var started = SystemClock.elapsedRealtime()
-        val prepared = prepareCatalog()
-        catalogStageMs = SystemClock.elapsedRealtime() - started
-        if (hybridEnabled) {
-          started = SystemClock.elapsedRealtime()
-          discoverAndVerifySupply(prepared)
-          supplyStageMs = SystemClock.elapsedRealtime() - started
+        checkCapabilities()
+        val budget = reverseSearchBudget()
+        val prepared = if (hybridEnabled) prepareHybrid(budget) else {
+          val started = SystemClock.elapsedRealtime()
+          priceCatalog(collectCatalog(), budget, emptyList()).also {
+            catalogStageMs = SystemClock.elapsedRealtime() - started
+          }
         }
-        started = SystemClock.elapsedRealtime()
+        var started = SystemClock.elapsedRealtime()
         val rows = discoverCandidates(prepared)
         reverseSearchMs = SystemClock.elapsedRealtime() - started
         started = SystemClock.elapsedRealtime()
@@ -5979,12 +6093,19 @@ private object ScanRuntime {
         started = SystemClock.elapsedRealtime()
         followUpPricing()
         followUpMs = SystemClock.elapsedRealtime() - started
+        if (hybridEnabled) {
+          started = SystemClock.elapsedRealtime()
+          enrichResultFees()
+          optionalFeeMs = SystemClock.elapsedRealtime() - started
+        }
       } catch (e: ScanStoppedException) { /* summarize completed work below */ }
       catch (e: CancellationException) { throw e }
       catch (e: Exception) { haltReason = e.message.orEmpty().ifBlank { e.javaClass.simpleName }.take(200) }
       finally {
         if (config.automatic && config.adaptiveDiscovery) {
           if (learned.isNotEmpty()) runCatching { updateProfitYield(context, learned, scannerResults) }
+          if (hybridEnabled && supplyIdentityObservations.isNotEmpty())
+            runCatching { saveSupplyIdentityYield() }
           if (processedAsins.isNotEmpty()) runCatching { saveReverseRecentAsins(context, recentAsins, processedAsins) }
         }
         runCatching { priceStore.close() }
@@ -5993,7 +6114,10 @@ private object ScanRuntime {
       finishSummary()
     }
 
-    private suspend fun prepareCatalog(): PreparedReverseScan {
+    private fun reverseSearchBudget(): Int = minOf(160, maxOf(8,
+      if (config.quantityMode && config.automatic) (limit * 3 + 4) / 5 else (limit + 1) / 2))
+
+    private suspend fun checkCapabilities() {
       searchMessage = "$scanDirection · checking Worker capabilities..."
       val capabilities = try { recovery.request("Checking reverse-search Worker") { workerGet("capabilities") } }
       catch (e: ScanStoppedException) { throw e }
@@ -6005,6 +6129,13 @@ private object ScanRuntime {
         throw IllegalStateException("Deploy the shipping-context Worker before scanning.")
       if (capabilities.optInt("feeEstimationVersion", 0) < 1) throw IllegalStateException("Deploy the FBA fees Worker before scanning.")
       if (config.automatic) advanceReverseDiscovery(context, config.queries, config.adaptiveDiscovery, config.quantityMode)
+    }
+
+    private data class CatalogDiscovery(val groups: List<List<ReverseCatalogCandidate>>) {
+      val products: List<AmazonProduct> = groups.flatten().map { it.product }.distinctBy { it.asin }
+    }
+
+    private suspend fun collectCatalog(): CatalogDiscovery {
       val groups = mutableListOf<List<ReverseCatalogCandidate>>()
       // Distinct product families are sampled first; do not assume a product's
       // search rank or high list price is evidence of demand or profit.
@@ -6023,11 +6154,7 @@ private object ScanRuntime {
           val catalogPath = if (exactAsin != null)
             "amazon-search?identifier=$exactAsin&identifierType=ASIN&details=1&limit=20"
             else "amazon-search?q=$encoded&details=1&limit=20"
-          val products = recovery.request(label) {
-            searchAmazonPath(catalogPath, { stopRequested }) {
-              searchMessage = "$label — $it"
-            }
-          }
+          val products = catalogLookup(catalogPath, label, supply = false)
           decodedCatalogAsins.addAll(products.map { it.asin })
           val eligible = products.filter { product ->
             val reason = reverseCatalogRejection(product, criteria)
@@ -6059,8 +6186,13 @@ private object ScanRuntime {
         }
       }
       eligibleCatalog = allCatalogAsins.size
-      val searchBudget = minOf(160, maxOf(8,
-        if (config.quantityMode && config.automatic) (limit * 3 + 4) / 5 else (limit + 1) / 2))
+      return CatalogDiscovery(groups)
+    }
+
+    private suspend fun priceCatalog(catalog: CatalogDiscovery, searchBudget: Int,
+      supplyRows: List<SupplyCandidate>): PreparedReverseScan {
+      val groups = catalog.groups
+      val allCatalogAsins = catalog.products.map { it.asin }.toSet()
       val previousAmazonCap = if (config.automatic && config.adaptiveDiscovery)
         minOf(80, maxOf(10, (limit * 3 + 9) / 10))
         else minOf(40, maxOf(10, (limit + 3) / 4))
@@ -6074,7 +6206,14 @@ private object ScanRuntime {
       val amazonCap = if (hybridEnabled)
         minOf(40, broadAmazonCap, searchBudget - supplySearchBudget(searchBudget))
       else if (config.automatic) minOf(searchBudget, broadAmazonCap) else previousAmazonCap
-      val sample = balancedReverseCatalog(groups, amazonCap)
+      val baseline = balancedReverseCatalog(groups, amazonCap)
+      val candidateByAsin = groups.flatten().associateBy { it.product.asin }
+      // Only bounded slots are supply-informed; the rest retain family/pack diversity.
+      val supplyPreferred = (supplyRows.mapNotNull { it.relatedAsins.firstOrNull() } +
+        supplyRows.mapNotNull { it.relatedAsins.getOrNull(1) }).distinct()
+        .mapNotNull { candidateByAsin[it] }.take(minOf(10, amazonCap / 4))
+      supplyInformedAsins = supplyPreferred.size
+      val sample = (supplyPreferred + baseline).distinctBy { it.product.asin }.take(amazonCap)
       val sampledAsins = sample.map { it.product.asin }.toSet()
       sampled = sample.size
       confirmedPackSampled = sample.count { reverseHasPhysicalPack(it.product) }
@@ -6095,11 +6234,8 @@ private object ScanRuntime {
         searchMessage = label
         try {
           priceBatches++
-          val result = recovery.request(label) {
-            fetchAmazonPriceBatch(rows.map { it.product.asin }, { stopRequested }) { searchMessage = "$label — $it" }
-          }
-          val quoted = attachFbaFees(result.prices, { stopRequested }, recovery, label,
-            { searchMessage = it }, { lastError = it })
+          val result = quotePrices(rows.map { it.product.asin }, label)
+          val quoted = quoteFees(result.prices, label, primaryOnly = hybridEnabled)
           for (row in rows) {
             val asin = row.product.asin
             val price = quoted[asin.uppercase(Locale.US)]
@@ -6141,14 +6277,43 @@ private object ScanRuntime {
         benchmarkAsin in allCatalogAsins -> "eligible, not sampled"
         else -> "not in eligible catalog results"
       }
-      val products = groups.flatten().map { it.product }.distinctBy { it.asin }
-      return PreparedReverseScan(searchBudget, sampledAsins, targets, products)
+      return PreparedReverseScan(searchBudget, sampledAsins, targets, catalog.products)
+    }
+
+    private suspend fun prepareHybrid(budget: Int): PreparedReverseScan = coroutineScope {
+      val catalogStarted = SystemClock.elapsedRealtime()
+      var supplySearchMs = 0L
+      val supplyDeferred = async {
+        val started = SystemClock.elapsedRealtime()
+        discoverSupplyGroups(budget).also { supplySearchMs = SystemClock.elapsedRealtime() - started }
+      }
+      val catalog = collectCatalog()
+      val catalogCollectionMs = SystemClock.elapsedRealtime() - catalogStarted
+      val groups = supplyDeferred.await()
+      val rows = rankSupply(catalog, groups)
+      supplySelected = rows.size
+      candidateCount = rows.size
+      val pricesDeferred = async {
+        val started = SystemClock.elapsedRealtime()
+        priceCatalog(catalog, budget, rows).also {
+          catalogStageMs = catalogCollectionMs + SystemClock.elapsedRealtime() - started
+        }
+      }
+      val detailStarted = SystemClock.elapsedRealtime()
+      val verified = verifySupply(catalog.products, rows)
+      supplyStageMs = supplySearchMs + SystemClock.elapsedRealtime() - detailStarted
+      val prepared = pricesDeferred.await()
+      evaluateSupply(prepared, verified)
+      prepared
     }
 
     private fun supplySearchBudget(total: Int): Int =
       if (hybridEnabled) minOf(12, maxOf(1, total / 5)) else 0
 
-    private data class SupplyCandidate(val listing: EbayListing, val source: DiscoveryQuery)
+    private data class SupplyCandidate(val listing: EbayListing, val source: DiscoveryQuery,
+      val relatedAsins: List<String> = emptyList(), val evidenceScore: Int = 0)
+    private data class VerifiedSupply(val listing: EbayListing, val source: DiscoveryQuery,
+      val key: String, val matches: List<Match>)
     private fun confirmedSupplyLot(listing: EbayListing): Boolean =
       listingEvidence(listing, true) >= 0 &&
         listing.quantityEvidence.textConfirmed && !listing.quantityEvidence.conflict &&
@@ -6157,27 +6322,44 @@ private object ScanRuntime {
         !explicitAftermarketWording.containsMatchIn(listing.title) &&
         !alternativeListing(listing.title, listing.brand)
 
-    private fun supplyIdentityScore(listing: EbayListing, brands: Set<String>): Int {
-      val brand = knownValue(listing.brand)
-      val titleBrand = brands.any { titleNamesBrand(listing.title, it) }
-      return listingEvidence(listing, true) +
-        (if (brand.isNotBlank() || titleBrand) 5 else 0) +
-        (if (meaningfulTitle(stripQuantity(listing.title)).size >= 4) 2 else 0)
+    private fun supplySearchStreams(budget: Int): List<Pair<DiscoveryQuery, String>> {
+      val sources = config.queries.distinctBy { discoveryKey(it) }
+      val rotating = sources.take((budget * 2 + 2) / 3)
+      val categories = sources.map { it.category }.distinct()
+      if (categories.isEmpty()) return emptyList()
+      val prefs = discoveryPrefs(context)
+      val cursor = prefs.getInt("hybridSupplyRotation", 0) and Int.MAX_VALUE
+      val rotation = cursor % categories.size
+      val orderedCategories = categories.drop(rotation) + categories.take(rotation)
+      // A small focused lane tests known manufacturer family keywords from
+      // the existing seed library, not random, brandless wholesale categories.
+      val branded = orderedCategories.mapNotNull { category ->
+        val seeds = reverseBulkSeeds[category].orEmpty()
+        if (seeds.isEmpty()) null else seeds[(cursor / categories.size) % seeds.size].let {
+          DiscoveryQuery(it.term, category, it.categoryId)
+        }
+      }
+      val proven = (sources + orderedCategories.flatMap { category ->
+        reverseBulkSeeds[category].orEmpty().map { DiscoveryQuery(it.term, category, it.categoryId) }
+      }).distinctBy { discoveryKey(it) }.filter {
+        hybridFamilyEvidence(context, it).proven || profitYield(context, "hybrid|${discoveryKey(it)}").proven
+      }.sortedByDescending {
+        hybridFamilyEvidence(context, it).score + profitYield(context, "hybrid|${discoveryKey(it)}").score
+      }
+      prefs.edit().putInt("hybridSupplyRotation", (cursor % 100000 + 1)).apply()
+      // Two thirds rotate by category even when prior families have performed well.
+      return (rotating.map { it to "lot" } + proven.map { it to "bulk" } + branded.map { it to "bulk" } +
+        sources.map { it to "lot" } + sources.map { it to "bulk" }).distinct().take(budget)
     }
 
-    private suspend fun discoverSupply(prepared: PreparedReverseScan): List<SupplyCandidate> {
-      val budget = supplySearchBudget(prepared.searchBudget)
+    private suspend fun discoverSupplyGroups(searchBudget: Int): List<List<SupplyCandidate>> {
+      val budget = supplySearchBudget(searchBudget)
       val groups = mutableListOf<List<SupplyCandidate>>()
-      val brands = prepared.products.map { knownValue(it.brand) }.filter { it.isNotBlank() }.toSet()
       val userMax = if (criteria?.useBuyingPriceRange == true) criteria.ebayPriceRange.endInclusive.toDouble() else null
       val userMin = if (criteria?.useBuyingPriceRange == true) criteria.ebayPriceRange.start.toDouble() else null
       if (userMax != null && userMax < 0.01) return emptyList()
-      // Rotate through the same selected categories, but search actual lots
-      // without requiring a pre-selected or even a pre-priced Amazon SKU.
-      val sources = config.queries.distinctBy { discoveryKey(it) }
-      val streams = sources.map { it to "lot" } + sources.map { it to "bulk" }
-      for ((source, suffix) in streams.take(budget)) {
-        if (stopRequested || haltReason.isNotBlank() || ebayQueries >= prepared.searchBudget) break
+      for ((source, suffix) in supplySearchStreams(budget)) {
+        if (stopRequested || haltReason.isNotBlank() || ebayQueries >= searchBudget) break
         val keyword = "${source.keyword} $suffix"
         if (excludedResearchTitle(keyword)) continue
         val label = "Hybrid · eBay bulk search ${supplySearches + 1}/$budget: $keyword"
@@ -6186,7 +6368,7 @@ private object ScanRuntime {
           supplySearches++
           ebayQueries++
           lotSearches++
-          val page = ebayRequest(label) {
+          val page = ebayRequest(label, "eBay search") {
             searchEbayPage(source.copy(keyword = keyword), minOf(EBAY_PAGE_MAX, 50), 0,
               reverse = true, maxPrice = userMax, deliveryZip = config.deliveryZip)
           }
@@ -6194,25 +6376,13 @@ private object ScanRuntime {
             val key = listingKey(listing)
             summaryKeys.add(key)
             supplySummaryKeys.add(key)
-            if (criteria != null) {
-              if (userMin != null && listing.price < userMin) return@filter false
-              if (userMax != null && listing.price > userMax) return@filter false
-            }
+            if (userMin != null && listing.price < userMin) return@filter false
+            if (userMax != null && listing.price > userMax) return@filter false
             if (!confirmedSupplyLot(listing)) return@filter false
-            // Summary brand often is absent. A detailed title is enough to
-            // earn an exploratory slot, never enough to verify an identity.
-            if (knownValue(listing.brand).isBlank() && modelValue(listing.model).isBlank() &&
-                listing.identifiers.isEmpty() && meaningfulTitle(stripQuantity(listing.title)).size < 4)
-              return@filter false
             supplyEligibleKeys.add(key)
             true
           }.distinctBy { listingKey(it) }
-          // Unit price only ranks candidates within a family and never counts
-          // as profit. Diversity is enforced below before any detail calls.
-          groups.add(rows.sortedWith(compareByDescending<EbayListing> { supplyIdentityScore(it, brands) }
-            .thenBy { discoveryUnitCost(it, true) ?: Double.MAX_VALUE }
-            .thenByDescending { it.quantityEvidence.count ?: 0 })
-            .map { SupplyCandidate(it, source) })
+          groups.add(rows.map { SupplyCandidate(it, source) })
         } catch (e: ScanStoppedException) { throw e }
         catch (e: CancellationException) { throw e }
         catch (e: Exception) {
@@ -6221,16 +6391,102 @@ private object ScanRuntime {
           if (e is WorkerRequestException && e.throttled) haltReason = "eBay search allowance reached."
         }
       }
-      val selected = linkedMapOf<String, SupplyCandidate>()
-      for (i in 0 until (groups.maxOfOrNull { it.size } ?: 0)) {
-        for (group in groups) {
-          if (selected.size >= hybridDetailCap) break
-          val row = group.getOrNull(i) ?: continue
-          selected.putIfAbsent(listingKey(row.listing), row)
-        }
-        if (selected.size >= hybridDetailCap) break
+      return groups
+    }
+
+    private data class SupplyCatalogIndex(val bySource: Map<String, List<AmazonProduct>>,
+      val byBrand: Map<String, List<AmazonProduct>>, val byBarcode: Map<String, List<AmazonProduct>>,
+      val identities: Map<String, ReverseIdentity>)
+
+    private fun supplyIndex(catalog: CatalogDiscovery): SupplyCatalogIndex {
+      val products = catalog.products
+      return SupplyCatalogIndex(catalog.groups.flatten().groupBy { discoveryKey(it.source) }
+        .mapValues { (_, candidates) -> candidates.map { it.product }.distinctBy { it.asin } },
+        products.filter { knownValue(it.brand).isNotBlank() }.groupBy { knownValue(it.brand) },
+        products.flatMap { product -> product.identifiers.map { it to product } }
+          .groupBy({ it.first }, { it.second }), products.associate { it.asin to reverseIdentity(it) })
+    }
+
+    private fun rankSupplyCandidate(row: SupplyCandidate, index: SupplyCatalogIndex): SupplyCandidate? {
+      val listing = row.listing
+      val identity = reverseIdentity(listing)
+      val units = listing.quantityEvidence.count ?: return null
+      val familyProducts = index.bySource[discoveryKey(row.source)].orEmpty()
+      val inferredBrands = if (identity.brand.isBlank() && familyProducts.isEmpty())
+        index.byBrand.keys.filter { titleNamesBrand(listing.title, it) }.take(2) else emptyList()
+      val pool = (familyProducts + index.byBrand[identity.brand].orEmpty() +
+        inferredBrands.flatMap { index.byBrand[it].orEmpty() } +
+        listing.identifiers.flatMap { index.byBarcode[it].orEmpty() }).distinctBy { it.asin }
+      val related = pool.filter { product ->
+        val other = index.identities.getValue(product.asin)
+        val pack = product.quantityEvidence.count ?: return@filter false
+        if (pack !in 1..units || !reverseHasPhysicalPack(product) ||
+            (criteria?.quantityOnly == true && pack == units)) return@filter false
+        if (!reverseRelatedSummary(identity, other)) return@filter false
+        if (!reverseCredibleIdentity(listing, product, identity, other)) return@filter false
+        !variantConflict(listing, product, allowQuantityDifference = units > pack)
+      }.sortedWith(compareByDescending<AmazonProduct> { product ->
+        val other = index.identities.getValue(product.asin)
+        (if (identity.identifiers.intersect(other.identifiers).isNotEmpty()) 8 else 0) +
+          (if (identity.models.intersect(other.models).isNotEmpty()) 6 else 0) +
+          (if (verifiedPackUnitIdentity(listing, product)) 6 else 0)
+      }.thenByDescending { reverseSummaryOverlap(identity, index.identities.getValue(it.asin)) }
+        .thenBy { it.quantityEvidence.count ?: Int.MAX_VALUE }).take(3)
+      val titleModel = modelCodes(stripQuantity(listing.title)).isNotEmpty()
+      val titleBrand = pool.any { titleNamesBrand(listing.title, it.brand) }
+      val curatedFamily = reverseBulkSeeds[row.source.category].orEmpty().any { it.term == row.source.keyword }
+      val familyWords = meaningfulTitle(row.source.keyword)
+      val focusedTitle = curatedFamily && familyWords.size >= 2 &&
+        titleWords(listing.title).containsAll(familyWords)
+      val identified = listing.identifiers.size == 1 ||
+        ((identity.brand.isNotBlank() || titleBrand || focusedTitle) &&
+          (identity.models.isNotEmpty() || titleModel || measurementTokens(listing.title).isNotEmpty()))
+      // Protect a small independent-discovery lane, but don't spend detail
+      // requests on a brand/category-only or generic cheap lot.
+      if (related.isEmpty() && !identified) return null
+      return row.copy(relatedAsins = related.map { it.asin },
+        evidenceScore = listingEvidence(listing, true) +
+          (if (identified) 5 else 0) + (if (related.isNotEmpty()) 20 else 0))
+    }
+
+    private fun rankSupply(catalog: CatalogDiscovery, groups: List<List<SupplyCandidate>>): List<SupplyCandidate> {
+      val index = supplyIndex(catalog)
+      val ranked = groups.map { group ->
+        group.mapNotNull { rankSupplyCandidate(it, index) }
+          .sortedWith(compareByDescending<SupplyCandidate> { it.evidenceScore }
+            .thenBy { discoveryUnitCost(it.listing, true) ?: Double.MAX_VALUE }
+            .thenByDescending { it.listing.quantityEvidence.count ?: 0 })
       }
+      val selected = linkedMapOf<String, SupplyCandidate>()
+      val independentReserve = maxOf(1, hybridDetailCap / 4)
+      fun addDiverse(groups: List<List<SupplyCandidate>>, cap: Int) {
+        for (i in 0 until (groups.maxOfOrNull { it.size } ?: 0)) {
+          for (group in groups) {
+            if (selected.size >= cap) return
+            group.getOrNull(i)?.let { row -> selected.putIfAbsent(listingKey(row.listing), row) }
+          }
+        }
+      }
+      addDiverse(ranked.map { group -> group.filter { it.relatedAsins.isNotEmpty() } }, hybridDetailCap - independentReserve)
+      // Independent candidates may need their own targeted catalog query.
+      // Do not select more independent detail checks than the lookup allowance.
+      val independentCap = minOf(hybridLookupCap, hybridDetailCap - selected.size)
+      addDiverse(ranked.map { group -> group.filter { it.relatedAsins.isEmpty() } }, selected.size + independentCap)
+      // Reallocate unused exploratory slots to catalog-corroborated candidates.
+      addDiverse(ranked.map { group -> group.filter { it.relatedAsins.isNotEmpty() } }, hybridDetailCap)
+      supplyRelatedSelected = selected.values.count { it.relatedAsins.isNotEmpty() }
+      supplyIndependentSelected = selected.size - supplyRelatedSelected
       return selected.values.toList()
+    }
+
+    private fun saveSupplyIdentityYield() {
+      val editor = discoveryPrefs(context).edit()
+      for ((key, rows) in supplyIdentityObservations.groupBy { discoveryKey(it.first) }) {
+        val prior = hybridFamilyEvidence(context, rows.first().first)
+        editor.putFloat("hybridIdentityN:$key", (prior.samples * 0.90 + rows.size).toFloat())
+        editor.putFloat("hybridIdentityHit:$key", (prior.reward * 0.90 + rows.count { it.second }).toFloat())
+      }
+      editor.apply()
     }
 
     private suspend fun supplyCatalog(listing: EbayListing): List<AmazonProduct> {
@@ -6247,19 +6503,28 @@ private object ScanRuntime {
       if (documented != null) for (model in documented.models) {
         neutral = neutral.replace(Regex("""\b${Regex.escape(model)}\b""", RegexOption.IGNORE_CASE), " ")
       }
-      val keyword = neutral.trim().split(Regex("""\s+""")).take(12).joinToString(" ").take(140)
+      val combined = neutral.replace(Regex("""\b([0-9]+(?:\.[0-9]+)?)\s+(mm|cm|oz|ml|g|kg|mg|lb|gb|tb)\b""",
+        RegexOption.IGNORE_CASE)) { it.groupValues[1] + it.groupValues[2] }
+      val words = Regex("""[A-Za-z0-9]+(?:[.\-][A-Za-z0-9]+)*""").findAll(combined)
+        .map { it.value }.filter { it.lowercase(Locale.US) !in titleNoise &&
+          it.lowercase(Locale.US) !in reverseQueryFiller }.toList()
+      val variants = words.filter { it.lowercase(Locale.US) in reverseColorWords ||
+        it.lowercase(Locale.US) in reverseVariantWords || measurementTokens(it).isNotEmpty() }
+        .distinctBy { it.lowercase(Locale.US) }.take(4)
+      val variantKeys = variants.map { it.lowercase(Locale.US) }.toSet()
+      val brand = listing.brand.takeIf { knownValue(it).isNotBlank() && !containsPhrase(neutral, it) }
+      val keyword = (listOfNotNull(brand) + words.filterNot { it.lowercase(Locale.US) in variantKeys }.take(7) + variants)
+        .distinctBy { it.lowercase(Locale.US) }.joinToString(" ").take(140)
       if (keyword.isBlank() || excludedResearchTitle(keyword)) return emptyList()
       val cacheKey = keyword.lowercase(Locale.US)
-      supplyCatalogCache[cacheKey]?.let { return it }
+      supplyCatalogCache[cacheKey]?.let { supplyCacheHits++; return it }
       if (supplyCatalogLookups >= hybridLookupCap || stopRequested || haltReason.isNotBlank()) return emptyList()
       val label = "Hybrid · Amazon lookup ${supplyCatalogLookups + 1}/$hybridLookupCap: $keyword"
       searchMessage = label
       return try {
         supplyCatalogLookups++
         val encoded = URLEncoder.encode(keyword, "UTF-8")
-        val products = recovery.request(label) {
-          searchAmazonPath("amazon-search?q=$encoded&details=1&limit=20", { stopRequested }) { searchMessage = "$label — $it" }
-        }
+        val products = catalogLookup("amazon-search?q=$encoded&details=1&limit=20", label, supply = true)
         products.filter { reverseCatalogRejection(it, criteria) == null }
           .distinctBy { it.asin }.also { supplyCatalogCache[cacheKey] = it }
       } catch (e: ScanStoppedException) { throw e }
@@ -6276,11 +6541,8 @@ private object ScanRuntime {
       (listOfNotNull(findConfidentMatch(listing, products)) + findQuantityMatches(listing, products))
         .distinctBy { it.product.asin }
 
-    private suspend fun discoverAndVerifySupply(prepared: PreparedReverseScan) {
-      val rows = discoverSupply(prepared)
-      supplySelected = rows.size
-      candidateCount = rows.size
-      val targets = prepared.targets.associateBy { it.product.asin }
+    private suspend fun verifySupply(products: List<AmazonProduct>, rows: List<SupplyCandidate>): List<VerifiedSupply> {
+      val result = mutableListOf<VerifiedSupply>()
       for (row in rows) {
         if (stopRequested || haltReason.isNotBlank() || checked >= limit) break
         val key = listingKey(row.listing)
@@ -6288,20 +6550,45 @@ private object ScanRuntime {
         val sourceKey = "hybrid|${discoveryKey(row.source)}"
         val verified = verifyEbayCandidate(row.listing, row.source, sourceKey, "Hybrid supply")
         supplyCheckedKeys.add(key)
-        val listing = verified ?: continue
-        if (!confirmedSupplyLot(listing)) {
-          identityRejected++
-          diagnostics.count(diagnostics.terminal, "supply lot count/identity not confirmed")
-          learned.add(ScanCandidate(listing, row.source.category, sourceKey))
+        if (verified == null || !confirmedSupplyLot(verified)) {
+          if (verified != null) {
+            supplyIdentityObservations.add(row.source to false)
+            identityRejected++
+            diagnostics.count(diagnostics.terminal, "supply lot count/identity not confirmed")
+            learned.add(ScanCandidate(verified, row.source.category, sourceKey))
+          }
           continue
         }
+        val listing = verified
         learned.add(ScanCandidate(listing, row.source.category, sourceKey))
-        var matches = supplyMatches(listing, prepared.products)
-        if (matches.none { it.confidence != MatchConfidence.LOW && it.product.asin in targets }) {
+        // Search the shared initial catalog and all already-read lookup results.
+        val known = (products + supplyCatalogCache.values.flatten()).distinctBy { it.asin }
+        var matches = supplyMatches(listing, known)
+        // A strong unpriced match is useful: reserve follow-up pricing instead
+        // of spending another catalog query to find the same product again.
+        if (matches.any { it.confidence != MatchConfidence.LOW }) supplyCatalogReuse++
+        else {
           val additional = supplyCatalog(listing)
           if (additional.isNotEmpty())
-            matches = supplyMatches(listing, (prepared.products + additional).distinctBy { it.asin })
+            matches = supplyMatches(listing, (known + additional).distinctBy { it.asin })
         }
+        val strong = matches.any { it.confidence != MatchConfidence.LOW }
+        supplyIdentityObservations.add(row.source to strong)
+        if (strong) supplyIdentityHits++
+        if (!strong && supplyExamples.size < 3)
+          supplyExamples.add("${listing.title.take(108)} [${if (matches.isEmpty()) "no catalog match" else "low confidence"}]")
+        result.add(VerifiedSupply(listing, row.source, key, matches))
+      }
+      return result
+    }
+
+    private suspend fun evaluateSupply(prepared: PreparedReverseScan, rows: List<VerifiedSupply>) {
+      val targets = prepared.targets.associateBy { it.product.asin }
+      for (row in rows) {
+        if (stopRequested) break
+        val listing = row.listing
+        val key = row.key
+        val matches = row.matches
         val priced = matches.filter { it.product.asin in targets }
         val unsampled = matches.filter { it.product.asin !in prepared.sampledAsins }
         if (priced.isEmpty()) {
@@ -6322,7 +6609,7 @@ private object ScanRuntime {
       sourceKey: String, stage: String): EbayListing? {
       val key = listingKey(summary)
       searchMessage = "$stage · verifying ${checked + 1}/$candidateCount: ${summary.title}"
-      val listing = try { ebayRequest("Verifying eBay listing ${checked + 1}") { fetchEbayDetails(summary, config.deliveryZip) } }
+      val listing = try { ebayRequest("Verifying eBay listing ${checked + 1}", "eBay detail") { fetchEbayDetails(summary, config.deliveryZip) } }
       catch (e: ScanStoppedException) { throw e }
       catch (e: CancellationException) { throw e }
       catch (e: Exception) {
@@ -6378,6 +6665,19 @@ private object ScanRuntime {
       return listing
     }
 
+    private fun hybridFollowUpOrder(targets: List<ReverseTarget>, quantities: Map<String, Int>,
+      direct: Map<String, Int>): List<ReverseTarget> {
+      fun hits(t: ReverseTarget): Int = (quantities[t.product.asin] ?: 0) + (direct[t.product.asin] ?: 0)
+      val productive = targets.filter { hits(it) > 0 }.sortedByDescending { hits(it) }
+      val exploring = targets.filter { hits(it) == 0 }.sortedByDescending { reverseHasPhysicalPack(it.product) }
+      val result = mutableListOf<ReverseTarget>()
+      for (i in 0 until maxOf(productive.size, exploring.size)) {
+        productive.getOrNull(i)?.let { result.add(it) }
+        exploring.getOrNull(i)?.let { result.add(it) }
+      }
+      return result
+    }
+
     private suspend fun discoverCandidates(prepared: PreparedReverseScan): List<ReverseCheck> {
       val searchBudget = prepared.searchBudget
       val sampledAsins = prepared.sampledAsins
@@ -6420,9 +6720,11 @@ private object ScanRuntime {
       val bulkSearched = mutableSetOf<String>()
       val fallbackSearched = mutableSetOf<String>()
       for (pass in 0..5) {
-        // First round reaches diverse ASINs. Subsequent rounds prioritize
-        // confirmed physical pack sizes with no promising quantity hit yet.
-        val passTargets = if (config.quantityMode && (pass > 0 || (config.automatic && config.adaptiveDiscovery))) orderedTargets.sortedWith(
+        // First round reaches diverse ASINs. Hybrid later alternates credible
+        // hit-producing families with unexplored variants.
+        val passTargets = if (hybridEnabled && pass > 0)
+          hybridFollowUpOrder(orderedTargets, quantityHitsByAsin, directHitsByAsin)
+        else if (config.quantityMode && (pass > 0 || (config.automatic && config.adaptiveDiscovery))) orderedTargets.sortedWith(
           compareByDescending<ReverseTarget> { reverseHasPhysicalPack(it.product) }
             .thenBy { (quantityHitsByAsin[it.product.asin] ?: 0) > 0 }) else orderedTargets
         for ((index, target) in passTargets.withIndex()) {
@@ -6557,7 +6859,7 @@ private object ScanRuntime {
           // candidate coverage without adding eBay requests or detail calls.
           val pageSize = if (config.automatic && config.adaptiveDiscovery && bulk)
             minOf(EBAY_PAGE_MAX, if (limit >= 100) 50 else 30) else DISCOVERY_PAGE_SIZE
-          ebayRequest(label) { searchEbayPage(query, pageSize, 0,
+          ebayRequest(label, "eBay search") { searchEbayPage(query, pageSize, 0,
             reverse = true, gtin = code, maxPrice = max, deliveryZip = config.deliveryZip) }.also { searchCache[cacheKey] = it }
         }
         researchedTargets.add(product.asin)
@@ -6669,7 +6971,8 @@ private object ScanRuntime {
           val isPromising = viable.isNotEmpty()
           for (other in viable) {
             val estimate = reverseSummaryEconomics(listing, other, config.quantityMode)
-            if (estimate.sales > 1 || estimate.allocation < 1.0)
+            if ((estimate.sales > 1 || estimate.allocation < 1.0) &&
+                pool.quantityHitKeys.add("${other.product.asin}|$key"))
               quantityHitsByAsin[other.product.asin] = (quantityHitsByAsin[other.product.asin] ?: 0) + 1
           }
           val bulkViable = if (config.automatic && config.adaptiveDiscovery && config.quantityMode)
@@ -6860,11 +7163,8 @@ private object ScanRuntime {
           searchMessage = label
           followUpAsins = candidates.size
           try {
-            val batch = recovery.request(label) {
-              fetchAmazonPriceBatch(candidates.map { it.asin }, { stopRequested }) { searchMessage = "$label — $it" }
-            }
-            val quotes = attachFbaFees(batch.prices, { stopRequested }, recovery, label,
-              { searchMessage = it }, { lastError = it })
+            val batch = quotePrices(candidates.map { it.asin }, label)
+            val quotes = quoteFees(batch.prices, label, primaryOnly = hybridEnabled)
             val followUpTargets = mutableMapOf<String, ReverseTarget>()
             for (product in candidates) {
               val asin = product.asin
@@ -6935,6 +7235,19 @@ private object ScanRuntime {
       }
     }
 
+    private suspend fun enrichResultFees() {
+      if (stopRequested || haltReason.isNotBlank() || pricingNotice.isNotBlank() || scannerResults.isEmpty()) return
+      val prices = scannerResults.associate { it.amazon.asin to it.pricing }
+      val label = "Hybrid · completing fee scenarios for ${prices.size} result ASINs"
+      val quotes = quoteFees(prices, label, primaryOnly = false)
+      // Existing current-price quotes remain untouched. If an optional quote
+      // fails, the existing UI explicitly says a new fee quote is required.
+      scannerResults = scannerResults.map { deal ->
+        val priced = quotes[deal.amazon.asin] ?: return@map deal
+        deal.copy(pricing = priced)
+      }
+    }
+
     private fun finishSummary() {
       // Keep the actual queued total on an interrupted scan; distinguish it
       // from the user-defined maximum and the number of checked listings.
@@ -6956,12 +7269,15 @@ private object ScanRuntime {
       val qualifiedProducts = qualifiedRows.map { it.amazon.asin }.distinct().size
       val visibleProducts = visible.map { it.amazon.asin }.distinct().size
       val elapsedSeconds = (SystemClock.elapsedRealtime() - scanStartedAt) / 1000L
-      val apiErrors = catalogErrors + pricingErrors + ebaySearchErrors + ebayDetailErrors
+      val apiErrors = catalogErrors + pricingErrors + feeBatchErrors + ebaySearchErrors + ebayDetailErrors
       val supplyQualified = qualified.count { it in supplyCheckedKeys }
       val supplyMatched = matchedKeys.count { it in supplyCheckedKeys }
       val hybridSummary = if (hybridEnabled)
         "Supply-led: $supplySearches searches, ${supplySummaryKeys.size} summaries, ${supplyEligibleKeys.size} explicit-lot candidates, " +
-          "$supplySelected selected, ${supplyCheckedKeys.size} checked, $supplyCatalogLookups Amazon lookups, $supplyMatched priced matches, $supplyQualified qualifying. "
+          "$supplySelected selected ($supplyRelatedSelected catalog-corroborated, $supplyIndependentSelected independent), ${supplyCheckedKeys.size} checked, " +
+          "$supplyCatalogLookups targeted lookup attempts, $supplyIdentityHits medium/high identity hits, $supplyCatalogReuse reused catalog matches, " +
+          "$supplyInformedAsins supply-informed initial price slots, $supplyMatched priced matches, $supplyQualified qualifying. " +
+          (if (supplyExamples.isNotEmpty()) "Unmatched supply examples: ${supplyExamples.joinToString(" | ")}. " else "")
       else ""
       ScanRuntime.compactReverseSummary = "${qualified.size} qualifying · ${reviewOnly.size} review only · ${elapsedSeconds / 60}m ${elapsedSeconds % 60}s\n" +
         "${sampled + followUpAsins} Amazon products priced or attempted · ${summaryKeys.size} eBay listings found\n" +
@@ -6969,14 +7285,18 @@ private object ScanRuntime {
         (if (haltReason.isNotBlank()) "Ended early: $haltReason\n" else "") +
         (if (pricingNotice.isNotBlank()) "$pricingNotice\n" else "") +
         "${quantityMatched.size} quantity matches · ${uniquePositive.size} positive full-lot matches" +
-        (if (hybridEnabled) "\nHybrid supply: $supplySearches searches · $supplyCatalogLookups Amazon lookups · $supplyQualified qualifying" else "")
+        (if (hybridEnabled) "\nHybrid supply: $supplySearches searches · $supplyIdentityHits medium/high identity hits · $supplyQualified qualifying" else "")
       searchMessage = (if (stopRequested) "Scan stopped." else if (haltReason.isNotBlank()) "Scan ended early: $haltReason" else "Scan finished.") +
         " $scanDirection · $amazonCatalogSearches initial catalog searches, $eligibleCatalog eligible unique ASINs, $sampled sampled ($priceBatches pricing batches), " +
         "$pricedAsins live offers, $withoutOffer without a current offer, $noBuyingRoom without buying room. " +
         hybridSummary +
-        (if (!stopRequested && haltReason.isBlank()) "Stage time (s): initial catalog/pricing ${catalogStageMs / 1000}, " +
-          (if (hybridEnabled) "supply ${supplyStageMs / 1000}, " else "") +
-          "reverse search ${reverseSearchMs / 1000}, verification ${reverseVerifyMs / 1000}, follow-up ${followUpMs / 1000}. " else "") +
+        (if (!stopRequested && haltReason.isBlank()) "Stage time (s): catalog/pricing ${catalogStageMs / 1000}, " +
+          (if (hybridEnabled) "supply ${supplyStageMs / 1000} (parallel stages overlap), " else "") +
+          "reverse search ${reverseSearchMs / 1000}, verification ${reverseVerifyMs / 1000}, follow-up ${followUpMs / 1000}" +
+          (if (hybridEnabled) ", optional fees ${optionalFeeMs / 1000}" else "") + ". " else "") +
+        "API timing (operations / cumulative seconds, includes pacing): " +
+        apiTimings.entries.joinToString(" · ") { "${it.key} ${it.value.calls}/${it.value.ms / 1000}" } + ". " +
+        (if (hybridEnabled) "Catalog cache hits: initial $initialCacheHits, supply $supplyCacheHits; offer/fee quotes refreshed each scan. " else "") +
         "Catalog screening: ${decodedCatalogAsins.size} decoded ASINs, $usablePricedTargets usable priced targets. " +
         (if (rejectedCatalog.isNotEmpty()) "Catalog exclusions: " +
           rejectedCatalog.entries.joinToString(" · ") { "${it.key}: ${it.value.size}" } + ". " else "") +
@@ -7024,7 +7344,7 @@ private object ScanRuntime {
         "Efficiency: $ebayAttempts eBay request attempts, ${(SystemClock.elapsedRealtime() - scanStartedAt) / 1000L}s elapsed, " +
         "${"%.1f".format(Locale.US, 100.0 * qualified.size / ebayAttempts.coerceAtLeast(1))} qualifying listings per 100 eBay attempts. " +
         (best?.let { "Best medium/high current net per Amazon pack: ${money(it.profitPerSale)}. " } ?: "") +
-        "$catalogErrors Amazon catalog errors, $pricingErrors Amazon pricing errors, $ebaySearchErrors eBay search errors, $ebayDetailErrors eBay detail errors, $staleListings ended/out-of-stock listings." +
+        "$catalogErrors Amazon catalog errors, $pricingErrors Amazon pricing errors, $feeBatchErrors fee-batch errors, $ebaySearchErrors eBay search errors, $ebayDetailErrors eBay detail errors, $staleListings ended/out-of-stock listings." +
         (if (connectionRetries > 0 || connectionPauses > 0) " $connectionRetries connection retries, $connectionPauses connection pauses." else "") +
         (if (rateRetries > 0 || ratePauses > 0) " $rateRetries eBay rate-limit retries, $ratePauses rate-limit pauses." else "") +
         (if (pricingNotice.isNotBlank()) " $pricingNotice" else "") +
@@ -8454,7 +8774,7 @@ class MainActivity : ComponentActivity() {
                         listOf("eBay-first", "Amazon-first", "Hybrid"),
                         { amazonFirst = it != "eBay-first"; hybridDiscovery = it == "Hybrid" }, enabled = !scanning)
                     }
-                    HelpTip("Search direction", "eBay-first starts with listings. Amazon-first starts with live Amazon offers, calculates a buying ceiling and searches eBay by barcode and product keywords, including separate quantity lots. It ranks promising unique listings before verifying them, up to your selected cap. Hybrid shares the same request and detail budgets between Amazon-first and independent bulk-lot discovery. Use Automatic, Quantity Matching and Profit-focused discovery. Continuous targets and historical/no-offer research remain available in eBay-first.")
+                    HelpTip("Search direction", "eBay-first starts with listings. Amazon-first starts with live Amazon offers, calculates a buying ceiling and searches eBay by barcode and product keywords, including separate quantity lots. It ranks promising unique listings before verifying them, up to your selected cap. Hybrid shares the same request and detail budgets between Amazon-first and independent bulk-lot discovery. Independent requests can overlap without changing provider pacing. Prices and FBA fees are refreshed; catalog identity (including displayed rank) can be reused for up to 10 minutes unless the rank filter is enabled. Use Automatic, Quantity Matching and Profit-focused discovery. Continuous targets and historical/no-offer research remain available in eBay-first.")
                   }
                   if (!automaticMode) {
                     OutlinedTextField(productSearch, { productSearch = it },
@@ -9439,7 +9759,8 @@ class MainActivity : ComponentActivity() {
                       manualLoadingAsin = ""
                     }
                   }
-                  "discovery" -> { discoveryPrefs(context).edit().clear().apply() }
+                  "discovery" -> { discoveryPrefs(context).edit().clear().apply()
+                    ReverseCatalogCache.clear() }
                   "prices" -> {
                     settingsOpen = true
                     if (!amazonSearching && !amazonPriceLoading && !priceDataBusy) {
