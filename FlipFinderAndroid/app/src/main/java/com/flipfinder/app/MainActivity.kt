@@ -549,7 +549,8 @@ data class EbayListing(
   val sellerName: String = "",
   val deliveryZip: String = DEFAULT_DELIVERY_ZIP,
   val availability: String = "",
-  val material: String = ""
+  val material: String = "",
+  val reportedPackHints: List<Int> = emptyList()
 )
 
 data class AmazonCategoryRank(val categoryId: String, val category: String, val rank: Int)
@@ -1389,6 +1390,7 @@ private suspend fun searchEbayPage(query: DiscoveryQuery, limit: Int, offset: In
     val shipping = shippingQuote.cost
     val models = ebayModels(item)
     val title = item.optString("title", "Untitled listing")
+    val quantityEvidence = ebayQuantityEvidence(item, title)
     val listingId = item.optString("itemId", "")
     val safeUrl = canonicalEbayUrl(listingId)
     if (safeUrl.isBlank() || ebayAvailability(item) == "OUT_OF_STOCK") continue
@@ -1407,7 +1409,7 @@ private suspend fun searchEbayPage(query: DiscoveryQuery, limit: Int, offset: In
         model = models.firstOrNull().orEmpty(),
         listingId = listingId,
         models = models,
-        packQuantity = ebayPackQuantity(item, title),
+        packQuantity = quantityEvidence.count,
         pieceCount = positiveInteger(firstAspect(item, "Number of Pieces", "Piece Count")),
         color = firstAspect(item, "Color", "Colour"),
         size = firstAspect(item, "Size"),
@@ -1416,14 +1418,15 @@ private suspend fun searchEbayPage(query: DiscoveryQuery, limit: Int, offset: In
           item.optString("brand", "").takeIf { knownValue(it).isNotBlank() }
             ?: ebayAspect(item, "Brand")),
         restricted = item.optBoolean("adultOnly", false) || excludedResearchTitle(title),
-        quantityEvidence = ebayQuantityEvidence(item, title),
+        quantityEvidence = quantityEvidence,
         ambiguousLot = mixedLot.containsMatchIn(title),
         deliveryUnavailable = shippingQuote.pickupOnly,
         importCost = shippingQuote.importCost, originCountry = ebayOrigin(item),
         deliveryWindow = shippingQuote.deliveryWindow, sellerFeedback = ebayFeedback(item),
         sellerName = ebaySellerName(item), deliveryZip = deliveryZip,
         availability = ebayAvailability(item),
-        material = firstAspect(item, "Material")
+        material = firstAspect(item, "Material"),
+        reportedPackHints = ebayReportedPackCounts(item).filter { it in 2..999 }.distinct()
       )
     )
   }
@@ -1523,16 +1526,16 @@ private fun ebayShipping(item: JSONObject, currency: String, deliveryZip: String
   return EbayShippingQuote(null, "Shipping quote unavailable for ZIP $deliveryZip")
 }
 
-private fun ebayPackQuantity(item: JSONObject, title: String): Int? =
-  ebayQuantityEvidence(item, title).count
+private fun ebayReportedPackCounts(item: JSONObject): List<Int> {
+  // Do not consult stock available, quantity remaining or Unit Quantity.
+  val fields = listOf("Number in Pack", "Pack Quantity", "Package Quantity", "Number of Items")
+  return fields.mapNotNull { positiveInteger(ebayAspect(item, it)) } +
+    listOfNotNull(item.optInt("lotSize", 0).takeIf { it > 0 })
+}
 
 private fun ebayQuantityEvidence(item: JSONObject, title: String): QuantityEvidence {
-  // Unit Quantity may describe a unit-pricing measure; stock counts are not
-  // units included in the asking price. Neither establishes a physical lot.
-  val fields = listOf("Number in Pack", "Pack Quantity", "Package Quantity", "Number of Items")
-  val counts = fields.mapNotNull { positiveInteger(ebayAspect(item, it)) } +
-    listOfNotNull(item.optInt("lotSize", 0).takeIf { it > 0 })
-  return resolveEbayQuantityEvidence(title, counts, firstAspect(item, "Size"),
+  // Structured fields alone remain only a clue, never confirmation of a lot.
+  return resolveEbayQuantityEvidence(title, ebayReportedPackCounts(item), firstAspect(item, "Size"),
     item.optString("shortDescription", ""))
 }
 
@@ -1613,6 +1616,7 @@ private suspend fun fetchEbayDetails(listing: EbayListing,
     color = firstAspect(root, "Color", "Colour").ifBlank { listing.color },
     size = firstAspect(root, "Size").ifBlank { listing.size },
     material = firstAspect(root, "Material").ifBlank { listing.material },
+    reportedPackHints = ebayReportedPackCounts(root).filter { it in 2..999 }.distinct(),
     choiceListing = listing.choiceListing || choiceListing(title) ||
       choiceListing(root.optString("shortDescription", "")) || modelConflict ||
       (root.optString("itemGroupType", "").equals("SELLER_DEFINED_VARIATIONS", true) &&
@@ -4866,7 +4870,12 @@ private data class ReverseTarget(val candidate: ReverseCatalogCandidate, val pri
 // Already verified eBay listing and identity matches, not raw search summaries.
 // Keep the original listing and match evidence; only its Amazon price is missing.
 private data class ReverseUnpricedCheck(val listing: EbayListing, val source: DiscoveryQuery,
-  val key: String, val matches: List<Match>, val regularReason: String)
+  val key: String, val matches: List<Match>, val regularReason: String,
+  val previousOutcome: ReverseListingEvaluation? = null)
+
+private data class ReverseListingEvaluation(val outcome: String, val priority: Int) {
+  val qualifies: Boolean get() = priority == 3
+}
 
 private fun reverseFollowUpProducts(checks: List<ReverseUnpricedCheck>, cap: Int = 20): List<AmazonProduct> =
   checks.flatMap { check -> check.matches.map { it to check.key } }
@@ -5149,17 +5158,54 @@ private fun reverseSummaryScore(listing: EbayListing, target: ReverseTarget, qua
     (if (quantityMode && estimate.room > 0.0 && estimate.certainQuantity &&
       (estimate.sales > 1 || estimate.allocation < 1.0)) 15.0 else 0.0)
 }
-private val reverseBulkHint = Regex("""\b(?:bulk|lots?|wholesale|cases?|cartons?|dozens?)\b""", RegexOption.IGNORE_CASE)
+private enum class ReverseBulkFocus { LOT, PACK, VARIANT }
+private fun reverseInitialBulkFocus(index: Int, automaticAdaptive: Boolean): ReverseBulkFocus =
+  if (!automaticAdaptive) ReverseBulkFocus.VARIANT else when (index % 3) {
+    0 -> ReverseBulkFocus.LOT
+    1 -> ReverseBulkFocus.PACK
+    else -> ReverseBulkFocus.VARIANT
+  }
+
+private val reverseBulkHint = Regex("""\b(?:bulk|lots?|wholesale|cases?|cartons?|dozens?|multi[- ]?packs?|bundles?)\b""", RegexOption.IGNORE_CASE)
+private val reverseQtyHint = Regex("""\b(?:qty|quantity)\s*[:=]?\s*(?:[2-9]|[1-9][0-9]{1,2})\b""", RegexOption.IGNORE_CASE)
+private val reverseLeadingNumberHint = Regex("""^\s*(?:new\s+)?(?:[2-9]|[1-9][0-9])\s+(?=[a-z])""", RegexOption.IGNORE_CASE)
+
+private fun reverseUnconfirmedCount(listing: EbayListing): Boolean =
+  listing.quantityEvidence.count == null ||
+    (listing.quantityEvidence.count == 1 && !listing.quantityEvidence.textConfirmed)
+
+private fun reversePossibleBulkHint(listing: EbayListing): Boolean =
+  !componentPackageRisk(listing.title) && !listing.quantityEvidence.conflict &&
+    (listing.reportedPackHints.any { it > 1 } || reverseBulkHint.containsMatchIn(listing.title) ||
+      reverseQtyHint.containsMatchIn(listing.title) || reverseLeadingNumberHint.containsMatchIn(listing.title))
+
+// Additional detail slots require independent identity evidence. Neither
+// brand alone nor an attractive price justifies an exploratory request.
+private fun reverseCredibleIdentity(listing: EbayListing, product: AmazonProduct,
+  a: ReverseIdentity, b: ReverseIdentity): Boolean {
+  if (manufacturerIdentityConflict(listing, product) || accessoryHostConflict(listing, product) ||
+      primaryModelConflict(listing, product) || reverseSummaryVariantMismatch(listing, product)) return false
+  if (a.brand.isNotBlank() && b.brand.isNotBlank() && a.brand != b.brand) return false
+  val barcode = a.identifiers.intersect(b.identifiers).isNotEmpty()
+  val sameModel = a.models.intersect(b.models).isNotEmpty()
+  val brandVerified = b.brand.isNotBlank() &&
+    (a.brand == b.brand || (a.brand.isBlank() && titleNamesBrand(listing.title, product.brand)))
+  if (barcode && barcodeTitlePlausible(listing, product)) return true
+  if (!brandVerified || !titleCorroboratesIdentity(listing, product)) return false
+  val shared = a.words.intersect(b.words).size
+  val similarity = 2.0 * shared / (a.words.size + b.words.size).coerceAtLeast(1)
+  return (sameModel && shared >= 2) ||
+    (shared >= 3 && similarity >= 0.52 && reverseSummaryOverlap(a, b) >= 0.70)
+}
 
 // This is permission to spend a detail request, NOT a quantity estimate.
 // A count must still be confirmed by full listing data and final matching.
 private fun reverseNeedsBulkDetail(listing: EbayListing, target: ReverseTarget,
   a: ReverseIdentity, b: ReverseIdentity): Boolean {
-  if (listing.quantityEvidence.count != null || listing.quantityEvidence.conflict ||
+  if (!reverseUnconfirmedCount(listing) || listing.quantityEvidence.conflict ||
       knownMixedOrUncertainLot(listing) || mixedLot.containsMatchIn(listing.title) ||
-      !reverseBulkHint.containsMatchIn(listing.title) || !reverseHasPhysicalPack(target.product) ||
-      reverseSummaryVariantMismatch(listing, target.product) ||
-      !reverseRelatedSummary(a, b) || !titleCorroboratesIdentity(listing, target.product)) return false
+      !reversePossibleBulkHint(listing) || !reverseHasPhysicalPack(target.product) ||
+      !reverseCredibleIdentity(listing, target.product, a, b)) return false
   if (b.brand.isBlank() || (a.brand != b.brand &&
       !(a.brand.isBlank() && titleNamesBrand(listing.title, target.product.brand)))) return false
   // Bound speculative reviews to listings that could plausibly reach the
@@ -5175,13 +5221,67 @@ private fun reverseNeedsBulkDetail(listing: EbayListing, target: ReverseTarget,
 private fun reverseIsBulkPlan(estimate: ReverseSummaryEconomics): Boolean =
   estimate.certainQuantity && estimate.sales > 0 && (estimate.sales > 1 || estimate.allocation < 1.0)
 
+// Candidate-only recovery: known item price must fit the purchase ceiling,
+// and a fresh shipping/quantity quote or a small shortfall must plausibly
+// change the outcome. No negative estimate is turned into a profitable deal.
+private fun reverseRecoverableDetail(listing: EbayListing, target: ReverseTarget,
+  quantityMode: Boolean, quantityOnly: Boolean, a: ReverseIdentity, b: ReverseIdentity): Boolean {
+  if (!reverseCredibleIdentity(listing, target.product, a, b)) return false
+  val estimate = reverseSummaryEconomics(listing, target, quantityMode)
+  if (estimate.sales <= 0 || listing.price > estimate.ceiling + 0.005) return false
+  if (quantityOnly && !reverseIsBulkPlan(estimate)) return false
+  if (listing.shipping == null || listing.importCost == null) return true
+  val shortfall = maxOf(0.0, target.economics.requiredProfitPerPack - estimate.net,
+    target.economics.requiredLotProfit - estimate.cash)
+  val allowance = minOf(5.0, maxOf(0.50, estimate.ceiling * 0.10))
+  return shortfall <= allowance
+}
+
+// A different, still-unpriced pack ASIN may fit a confirmed lot that cannot
+// make money on any already-priced related ASIN. This is strictly a bounded
+// exploration candidate: full details, identity, offer and fees are required.
+private fun reverseUnpricedBulkAlternative(listing: EbayListing, candidates: List<AmazonProduct>,
+  a: ReverseIdentity): AmazonProduct? {
+  val units = listing.quantityEvidence.count ?: return null
+  if (units < 2 || !listing.quantityEvidence.textConfirmed || listing.quantityEvidence.conflict ||
+      componentPackageRisk(listing.title) || knownMixedOrUncertainLot(listing)) return null
+  return candidates.asSequence().filter { product ->
+    val pack = product.quantityEvidence.count
+    if (pack == null || pack < 1 || pack >= units || !reverseHasPhysicalPack(product)) return@filter false
+    val b = reverseIdentity(product)
+    if (!reverseCredibleIdentity(listing, product, a, b) ||
+        variantConflict(listing, product, allowQuantityDifference = true)) return@filter false
+    // Strong evidence only: a model/barcode or an equivalent product name.
+    val sameModel = a.models.intersect(b.models).isNotEmpty()
+    val sameBarcode = a.identifiers.intersect(b.identifiers).isNotEmpty()
+    sameModel || sameBarcode || (a.words.size >= 4 && a.words == b.words)
+  }.sortedWith(compareByDescending<AmazonProduct> {
+    val b = reverseIdentity(it)
+    a.models.intersect(b.models).isNotEmpty() || a.identifiers.intersect(b.identifiers).isNotEmpty()
+  }.thenBy { units % (it.quantityEvidence.count ?: units) }
+    .thenBy { it.asin }).firstOrNull()
+}
+
 private data class ReverseCheck(val listing: EbayListing, val target: ReverseTarget,
   val score: Double, val promising: Boolean, val quantityCandidate: Boolean,
-  val needsBulkDetail: Boolean = false)
+  val needsBulkDetail: Boolean = false, val recoveryEligible: Boolean = false,
+  val unpricedAlternative: AmazonProduct? = null) {
+  val comparisonTarget: AmazonProduct get() = unpricedAlternative ?: target.product
+  val selectionPriority: Int get() = when {
+    promising && quantityCandidate -> 5
+    promising -> 4
+    needsBulkDetail -> 3
+    recoveryEligible -> 2
+    unpricedAlternative != null -> 1
+    else -> 0
+  }
+}
 
 private class ReverseDiagnostics {
   val summaryLargerLots = mutableSetOf<String>()
   val summaryUnknownCounts = mutableSetOf<String>()
+  val summaryCountHints = mutableSetOf<String>()
+  val recoveredDetailCounts = mutableSetOf<String>()
   val summaryCountConflicts = mutableSetOf<String>()
   val incompatiblePackSkipped = mutableSetOf<String>()
   val accessoryHostSkipped = mutableSetOf<String>()
@@ -5192,6 +5292,7 @@ private class ReverseDiagnostics {
   val regularReasons = linkedMapOf<String, Int>()
   val quantityReasons = linkedMapOf<String, Int>()
   val examples = mutableListOf<String>()
+  val modelExamples = linkedMapOf<String, String>()
 
   fun count(map: MutableMap<String, Int>, reason: String) {
     map[reason] = (map[reason] ?: 0) + 1
@@ -5203,16 +5304,31 @@ private class ReverseDiagnostics {
       "Amazon ${target.quantityEvidence.count ?: "?"}, ${target.asin}]: $reason")
   }
 
+  fun modelExample(listing: EbayListing, target: AmazonProduct, reason: String) {
+    if (modelExamples.size >= 3 || !reason.contains("model conflict")) return
+    fun modelText(primary: String, references: List<String>, title: String): String {
+      val values = (listOf(primary) + references).filter { modelValue(it).isNotBlank() }.distinct()
+      return values.ifEmpty { modelCodes(stripQuantity(title)).toList() }.joinToString("/").take(60)
+    }
+    val a = modelText(listing.model, listing.models, listing.title)
+    val b = modelText(target.model, target.models, target.title)
+    val key = listingKey(listing)
+    if (key !in modelExamples) modelExamples[key] =
+      "${listing.title.take(60)} [eBay ${a.ifBlank { "?" }} / Amazon ${b.ifBlank { "?" }}, ${target.asin}; $reason]"
+  }
+
   fun summary(): String {
     fun counts(map: Map<String, Int>): String = if (map.isEmpty()) "none" else
       map.entries.sortedByDescending { it.value }.joinToString(" · ") { "${it.key}: ${it.value}" }
     return "Diagnostics (assigned Amazon target; counts are per listing within each stage): " +
-      "summary count unknown ${summaryUnknownCounts.size}, conflicting count ${summaryCountConflicts.size}, " +
+      "summary count unconfirmed ${summaryUnknownCounts.size} (${summaryCountHints.size} with bulk clues), " +
+      "${recoveredDetailCounts.size} multi-unit counts confirmed in detail text, conflicting count ${summaryCountConflicts.size}, " +
       "${summaryLargerLots.size} explicitly larger-lot summaries; ${checkedTargetAsins.size} distinct target ASINs checked. " +
       "Detail outcomes: ${counts(terminal)}. " +
       "Regular identity rejections when no priced match: ${counts(regularReasons)}. " +
       "Quantity evaluation: ${counts(quantityReasons)}." +
-      (if (examples.isNotEmpty()) " Bulk review examples: ${examples.joinToString(" | ")}." else "")
+      (if (examples.isNotEmpty()) " Bulk review examples: ${examples.joinToString(" | ")}." else "") +
+      (if (modelExamples.isNotEmpty()) " Model conflict examples: ${modelExamples.values.joinToString(" | ")}." else "")
   }
 }
 
@@ -5225,8 +5341,12 @@ private fun prioritizedReverseChecks(candidates: Collection<ReverseCheck>, limit
   val quantityCounts = mutableMapOf<String, Int>()
   val explorationCounts = mutableMapOf<String, Int>()
   val promising = ranked.filter { it.promising }
-  val exploration = ranked.filterNot { it.promising }
-  val bulkReview = if (automatic && quantityMode) ranked.filter { it.needsBulkDetail && !it.promising }
+  val exploration = ranked.filterNot { it.promising || it.unpricedAlternative != null }
+  val bulkReview = if (automatic && quantityMode) exploration.filter { it.needsBulkDetail }
+    else emptyList()
+  val recovery = if (automatic) exploration.filter { it.recoveryEligible && !it.needsBulkDetail }
+    else emptyList()
+  val unpricedBulk = if (automatic && quantityMode) ranked.filter { it.unpricedAlternative != null }
     else emptyList()
 
   // An initial per-ASIN soft cap in an automatic scan prevents six near-identical
@@ -5235,7 +5355,7 @@ private fun prioritizedReverseChecks(candidates: Collection<ReverseCheck>, limit
   fun addDiverse(rows: List<ReverseCheck>, count: Int, exploratory: Boolean = false,
     relax: Boolean = false) {
     if (count <= 0) return
-    val groups = rows.groupBy { it.target.product.asin }.values.toList()
+    val groups = rows.groupBy { it.comparisonTarget.asin }.values.toList()
     var added = 0
     for (depth in 0 until (groups.maxOfOrNull { it.size } ?: 0)) {
       for (group in groups) {
@@ -5243,7 +5363,7 @@ private fun prioritizedReverseChecks(candidates: Collection<ReverseCheck>, limit
         val row = group.getOrNull(depth) ?: continue
         val key = listingKey(row.listing)
         if (key in selected) continue
-        val asin = row.target.product.asin
+        val asin = row.comparisonTarget.asin
         val counts = if (exploratory) explorationCounts
           else if (row.quantityCandidate) quantityCounts else normalCounts
         val used = counts[asin] ?: 0
@@ -5262,24 +5382,35 @@ private fun prioritizedReverseChecks(candidates: Collection<ReverseCheck>, limit
   // pack size, clearer title or a better shipping quote in full details.
   val explorationReserve = minOf(limit - selected.size, maxOf(1, limit / (if (automatic) 5 else 3)))
   addDiverse(promising, (limit - selected.size - explorationReserve).coerceAtLeast(0))
-  // Give credible bulk ambiguity priority in half of the exploration
-  // reserve before generic weak summaries. No new network budget.
-  val beforeBulkReview = selected.size
-  addDiverse(bulkReview, minOf(explorationReserve, maxOf(1, explorationReserve / 2)), exploratory = true)
-  addDiverse(exploration, explorationReserve - (selected.size - beforeBulkReview), exploratory = true)
+  // Credible unknown counts and near-ceiling candidates come first.
+  // Generic weak exploration still has the original small reserve.
+  val beforeExploration = selected.size
+  addDiverse(bulkReview, explorationReserve, exploratory = true)
+  addDiverse(recovery, explorationReserve - (selected.size - beforeExploration), exploratory = true)
+  val unusedExplorationReserve = (explorationReserve - (selected.size - beforeExploration)).coerceAtLeast(0)
+  if (!automatic) addDiverse(exploration, unusedExplorationReserve, exploratory = true)
   addDiverse(promising, limit - selected.size)
   // After diverse coverage, use remaining capacity on promising rows rather
   // than ending early solely due to a per-ASIN soft cap. Keep strong bulk
   // opportunities first, then other promising rows; no blind exploration fill.
   if (quantityMode) addDiverse(promising.filter { it.quantityCandidate }, limit - selected.size, relax = true)
   addDiverse(promising, limit - selected.size, relax = true)
-  // If good candidates used fewer slots than requested, allow up to another
-  // 10% of the cap for credible bulk listings with an unconfirmed count.
-  // reverseNeedsBulkDetail already checks variant, brand and title evidence,
-  // as well as plausible unit economics. Never fill with arbitrary weak rows.
-  if (automatic && quantityMode)
-    addDiverse(bulkReview, minOf(limit - selected.size, maxOf(1, limit / 10)),
-      exploratory = true, relax = true)
+  // Spare capacity: use credible unresolved rows, first with diversity and
+  // then with soft caps relaxed. No arbitrary weak rows beyond the reserve.
+  if (automatic) {
+    addDiverse(bulkReview, limit - selected.size, exploratory = true)
+    addDiverse(recovery, limit - selected.size, exploratory = true)
+    addDiverse(bulkReview, limit - selected.size, exploratory = true, relax = true)
+    addDiverse(recovery, limit - selected.size, exploratory = true, relax = true)
+    // An unpriced alternative cannot claim profit before pricing; keep this
+    // experimental class below 10% of the original request budget.
+    addDiverse(unpricedBulk, minOf(limit - selected.size, maxOf(1, limit / 10)),
+      exploratory = true)
+    // Weak exploratory rows are a last resort, and never receive more than
+    // the unused portion of the original exploration reserve.
+    addDiverse(exploration.filterNot { it.needsBulkDetail || it.recoveryEligible },
+      minOf(limit - selected.size, unusedExplorationReserve), exploratory = true)
+  }
   return selected.values.toList()
 }
 
@@ -5449,6 +5580,9 @@ private object ScanRuntime {
     var confirmedPackTargets = 0
     var searchedTargetCount = 0
     var bulkFocusedSearches = 0
+    var packFirstSearches = 0
+    var recoverySelected = 0
+    var alternateSelected = 0
     var largerLotFunnel = ""
     var pilotBenchmark = ""
     val researchedTargets = mutableSetOf<String>()
@@ -5697,6 +5831,9 @@ private object ScanRuntime {
         else -> "not in eligible catalog results"
       }
       val products = groups.flatten().map { it.product }.distinctBy { it.asin }
+      val unsampledPacksByBrand: Map<String, List<AmazonProduct>> = if (config.automatic && config.adaptiveDiscovery && config.quantityMode)
+        products.filter { it.asin !in sampledAsins && reverseHasPhysicalPack(it) && knownValue(it.brand).isNotBlank() }
+          .groupBy { knownValue(it.brand) } else emptyMap()
       // Search first, then spend detail calls on the highest-potential unique
       // listings across families, not a fixed number of weak results per ASIN.
       val userMax = if (criteria != null && criteria.useBuyingPriceRange) criteria.ebayPriceRange.endInclusive.toDouble() else null
@@ -5715,6 +5852,11 @@ private object ScanRuntime {
         }) else targets
       // Give each priced target a primary search as the budget permits before
       // spending the remaining calls on secondary discovery.
+      // Interleave lot-first, pack-first and ordinary variant-first searches
+      // even when the minimum lot profit is zero. Each target gets a primary
+      // search before any secondary requests consume the fixed search budget.
+      val bulkOrder = orderedTargets.filter { reverseHasPhysicalPack(it.product) }
+        .mapIndexed { index, target -> target.product.asin to index }.toMap()
       val quantityHitsByAsin = mutableMapOf<String, Int>()
       val directHitsByAsin = mutableMapOf<String, Int>()
       val lotSearched = mutableSetOf<String>()
@@ -5768,8 +5910,11 @@ private object ScanRuntime {
                   val units = listing.quantityEvidence.count
                   val pack = product.quantityEvidence.count
                   if (listing.quantityEvidence.conflict) diagnostics.summaryCountConflicts.add(key)
-                  else if (units == null) diagnostics.summaryUnknownCounts.add(key)
-                  else if (pack != null && units > pack && product.explicitPhysicalPackCount() == pack)
+                  else if (reverseUnconfirmedCount(listing)) {
+                    diagnostics.summaryUnknownCounts.add(key)
+                    if (reversePossibleBulkHint(listing)) diagnostics.summaryCountHints.add(key)
+                  }
+                  else if (pack != null && units != null && units > pack && product.explicitPhysicalPackCount() == pack)
                     diagnostics.summaryLargerLots.add(key)
                 }
                 if (explicitSaleCountConflict(listing)) {
@@ -5817,10 +5962,26 @@ private object ScanRuntime {
                 val plausible = compatibleRoles.filterNot { reverseClearlyImpossible(listing, it, config.quantityMode) }
                 if (plausible.isEmpty()) {
                   if (key !in queued) {
-                    economicSkippedKeys.add(key)
-                    if (compatibleRoles.all { reverseSummaryEconomics(listing, it, config.quantityMode).sales == 0 })
-                      diagnostics.incompatiblePackSkipped.add(key)
-                    else diagnostics.incompatiblePackSkipped.remove(key)
+                    val brand = identity.brand.ifBlank {
+                      knownValue(product.brand).takeIf { titleNamesBrand(listing.title, product.brand) }.orEmpty()
+                    }
+                    val alternative = unsampledPacksByBrand[brand]?.let {
+                      reverseUnpricedBulkAlternative(listing, it, identity)
+                    }
+                    if (alternative != null) {
+                      val score = 10.0 + listingEvidence(listing, true) +
+                        20.0 * reverseSummaryOverlap(identity, reverseIdentity(alternative))
+                      queued[key] = ReverseCheck(listing, target, score, false, false,
+                        unpricedAlternative = alternative)
+                      economicSkippedKeys.remove(key)
+                      diagnostics.incompatiblePackSkipped.remove(key)
+                      diagnostics.summaryLargerLots.add(key)
+                    } else {
+                      economicSkippedKeys.add(key)
+                      if (compatibleRoles.all { reverseSummaryEconomics(listing, it, config.quantityMode).sales == 0 })
+                        diagnostics.incompatiblePackSkipped.add(key)
+                      else diagnostics.incompatiblePackSkipped.remove(key)
+                    }
                   }
                   continue
                 }
@@ -5831,6 +5992,7 @@ private object ScanRuntime {
                   estimate.room > 0.0 && estimate.net + 0.000001 >= other.economics.requiredProfitPerPack &&
                     estimate.cash + 0.000001 >= other.economics.requiredLotProfit &&
                     !reverseSummaryVariantMismatch(listing, other.product) &&
+                    !primaryModelConflict(listing, other.product) &&
                     reverseRelatedSummary(identity, identities.getValue(other.product.asin)) &&
                     (!quantityOnly || estimate.sales > 1 || estimate.allocation < 1.0)
                 }
@@ -5842,28 +6004,31 @@ private object ScanRuntime {
                 }
                 val bulkViable = if (config.automatic && config.adaptiveDiscovery && config.quantityMode)
                   viable.filter { reverseIsBulkPlan(reverseSummaryEconomics(listing, it, true)) } else emptyList()
-                val uncertainBulk = if (config.automatic && config.adaptiveDiscovery && config.quantityMode && !isPromising)
+                val uncertainBulk = if (config.automatic && config.adaptiveDiscovery && config.quantityMode)
                   plausible.filter { reverseNeedsBulkDetail(listing, it, identity, identities.getValue(it.product.asin)) }
                   else emptyList()
-                val targetPool = bulkViable.ifEmpty { viable.ifEmpty { uncertainBulk.ifEmpty { plausible } } }
+                val recoveryTargets = if (config.automatic && config.adaptiveDiscovery && !isPromising)
+                  plausible.filter { reverseRecoverableDetail(listing, it, config.quantityMode, quantityOnly,
+                    identity, identities.getValue(it.product.asin)) } else emptyList()
+                val targetPool = bulkViable.ifEmpty { viable.ifEmpty {
+                  uncertainBulk.ifEmpty { recoveryTargets.ifEmpty { plausible } }
+                } }
                 val bestTarget = targetPool.maxByOrNull {
                   reverseSummaryScore(listing, it, config.quantityMode, identity, identities.getValue(it.product.asin))
                 } ?: continue
                 val estimate = reverseSummaryEconomics(listing, bestTarget, config.quantityMode)
-                val needsBulkDetail = !isPromising && bestTarget in uncertainBulk
+                val needsBulkDetail = bestTarget in uncertainBulk
+                val recoveryEligible = bestTarget in recoveryTargets
                 val score = reverseSummaryScore(listing, bestTarget, config.quantityMode, identity, identities.getValue(bestTarget.product.asin)) +
                   (if (needsBulkDetail) 12.0 else 0.0)
                 if (score <= -1000.0) continue
                 val quantityCandidate = config.quantityMode && reverseIsBulkPlan(estimate)
                 val old = queued[key]
-                val bulkPreferred = config.automatic && config.adaptiveDiscovery && config.quantityMode
-                if (old == null || (isPromising && !old.promising) ||
-                    (isPromising == old.promising && (
-                      (bulkPreferred && isPromising && quantityCandidate && !old.quantityCandidate) ||
-                      (needsBulkDetail && !old.needsBulkDetail && !isPromising) ||
-                      (score > old.score && !(bulkPreferred && isPromising && old.quantityCandidate && !quantityCandidate) &&
-                       !(old.needsBulkDetail && !needsBulkDetail && !isPromising)))))
-                  queued[key] = ReverseCheck(listing, bestTarget, score, isPromising, quantityCandidate, needsBulkDetail)
+                val row = ReverseCheck(listing, bestTarget, score, isPromising, quantityCandidate,
+                  needsBulkDetail, recoveryEligible)
+                if (old == null || row.selectionPriority > old.selectionPriority ||
+                    (row.selectionPriority == old.selectionPriority && row.score > old.score))
+                  queued[key] = row
                 if (isPromising) promising++
               }
               candidateCount = minOf(limit, queued.size)
@@ -5897,22 +6062,22 @@ private object ScanRuntime {
             if (reason != null) searchBlockedTargets[asin] = reason
           }
           if (bulkEligible) {
-            // With a lot minimum that consumes most of the value of one pack,
-            // an ordinary exact-pack listing is unlikely to be worthwhile.
-            // Lead with a bulk term on automatic scans and use the usual
-            // variant keyword on the next pass. Manual mode remains unchanged.
-            // Keep an unqualified variant search first for roughly one third
-            // of eligible targets, so lots without the word "lot" still surface.
-            val leadWithLot = config.automatic && config.adaptiveDiscovery &&
-              target.economics.requiredLotProfit > 0.0 &&
-              target.economics.requiredLotProfit >= target.economics.beforePurchasePerPack / 2.0 &&
-              (asin.hashCode() and Int.MAX_VALUE) % 3 != 0
+            val focusSlot = bulkOrder[asin] ?: 2
+            val autoBulk = config.automatic && config.adaptiveDiscovery
+            val focus = reverseInitialBulkFocus(focusSlot, autoBulk)
+            val leadWithLot = focus == ReverseBulkFocus.LOT
+            val leadWithPack = focus == ReverseBulkFocus.PACK
             when (pass) {
               0 -> if (leadWithLot && lotSearched.add(asin)) {
                 bulkFocusedSearches++
                 discover("$variant lot", null, userMax, true)
+              } else if (leadWithPack && packSearched.add(asin)) {
+                packFirstSearches++
+                discover("$variant pack", null, userMax, true)
               } else if (broadSearched.add(asin)) discover(variant, null, userMax, true)
-              1 -> if (leadWithLot && broadSearched.add(asin)) discover(variant, null, userMax, true)
+              1 -> if ((leadWithLot || leadWithPack) && broadSearched.add(asin)) discover(variant, null, userMax, true)
+                else if (autoBulk && (quantityHitsByAsin[asin] ?: 0) == 0 && lotSearched.add(asin))
+                  discover("$variant lot", null, userMax, true)
                 else if ((quantityHitsByAsin[asin] ?: 0) == 0 && broad.isNotBlank() && broad != variant &&
                   fallbackSearched.add(asin)) discover(broad, null, userMax, true)
                 else if (lotSearched.add(asin)) discover("$variant lot", null, userMax, true)
@@ -5947,6 +6112,8 @@ private object ScanRuntime {
       promisingQueued = queued.values.count { it.promising }
       promisingSelected = rows.count { it.promising }
       exploratorySelected = rows.size - promisingSelected
+      recoverySelected = rows.count { !it.promising && (it.needsBulkDetail || it.recoveryEligible) }
+      alternateSelected = rows.count { it.unpricedAlternative != null }
       promisingQuantitySummaries = queued.values.count { it.promising && it.quantityCandidate }
       uncertainBulkQueued = queued.values.count { it.needsBulkDetail }
       // The larger-lot diagnostics are based on the originating target and
@@ -5967,9 +6134,9 @@ private object ScanRuntime {
       // Both initial prices and the bounded follow-up use the same verified
       // detail, ASIN-specific fee estimate, full-lot and per-pack checks.
       suspend fun evaluateReverseListing(listing: EbayListing, source: DiscoveryQuery,
-        key: String, matches: List<Match>, pricedTargets: Map<String, ReverseTarget>): Boolean {
-        val shipping = listing.shipping ?: return false
-        val imports = listing.importCost ?: return false
+        key: String, matches: List<Match>, pricedTargets: Map<String, ReverseTarget>): ReverseListingEvaluation {
+        val shipping = listing.shipping ?: return ReverseListingEvaluation("shipping unknown", 0)
+        val imports = listing.importCost ?: return ReverseListingEvaluation("import costs unknown", 0)
         matchedKeys.add(key)
         var profitableMatch = false
         var reviewOnlyMatch = false
@@ -6011,13 +6178,14 @@ private object ScanRuntime {
             }
           }
         }
-        diagnostics.count(diagnostics.terminal, when {
-          profitableMatch -> "passes scan-start profit (medium/high)"
-          reviewOnlyMatch -> "review only (low identity confidence)"
-          positiveMatch -> "positive below requested profit filters"
-          else -> "matched, no positive full-lot profit"
-        })
-        return profitableMatch
+        val evaluation = when {
+          profitableMatch -> ReverseListingEvaluation("passes scan-start profit (medium/high)", 3)
+          reviewOnlyMatch -> ReverseListingEvaluation("review only (low identity confidence)", 2)
+          positiveMatch -> ReverseListingEvaluation("positive below requested profit filters", 1)
+          else -> ReverseListingEvaluation("matched, no positive full-lot profit", 0)
+        }
+        diagnostics.count(diagnostics.terminal, evaluation.outcome)
+        return evaluation
       }
       for (row in rows) {
           if (stopRequested || haltReason.isNotBlank() || checked >= limit) break
@@ -6025,7 +6193,7 @@ private object ScanRuntime {
           val source = row.target.candidate.source
           val key = listingKey(summary)
           if (!checkedKeys.add(key)) continue
-          diagnostics.checkedTargetAsins.add(row.target.product.asin)
+          diagnostics.checkedTargetAsins.add(row.comparisonTarget.asin)
           if (row.quantityCandidate) checkedQuantityCandidates++
           if (row.needsBulkDetail) uncertainBulkChecked++
           searchMessage = "Amazon-first · verifying ${checked + 1}/${rows.size}: ${summary.title}"
@@ -6048,6 +6216,9 @@ private object ScanRuntime {
           }
           checked++
           scannedCount = checked
+          if (reverseUnconfirmedCount(summary) && !listing.quantityEvidence.conflict &&
+              listing.quantityEvidence.textConfirmed && (listing.quantityEvidence.count ?: 0) > 1)
+            diagnostics.recoveredDetailCounts.add(key)
           val unsuitableDetail = when {
             listing.restricted -> "restricted product"
             listing.choiceListing -> "ambiguous variation"
@@ -6082,7 +6253,7 @@ private object ScanRuntime {
           // Include all eligible catalog candidates in identity validation, even
           // unpriced alternatives. Only targets with valid price and fee quotes
           // may become opportunities; unsampled candidates can be deferred.
-          val targetProduct = row.target.product
+          val targetProduct = row.comparisonTarget
           var regularReason = ""
           var quantityReason = ""
           val regular = listOfNotNull(findConfidentMatch(listing, products) { product, reason ->
@@ -6109,6 +6280,8 @@ private object ScanRuntime {
             if (units != null && pack != null && units > pack && quantityOutcome != "valid quantity plan")
               diagnostics.example(listing, targetProduct, quantityOutcome)
           }
+          diagnostics.modelExample(listing, targetProduct, regularReason)
+          diagnostics.modelExample(listing, targetProduct, quantityReason)
           val allMatches = (regular + quantities).distinctBy { it.product.asin }
           val matches = allMatches.filter { it.product.asin in targetByAsin }
           if (matches.isEmpty()) {
@@ -6126,7 +6299,17 @@ private object ScanRuntime {
             learned.add(ScanCandidate(listing, source.category, "reverse|${discoveryKey(source)}"))
             continue
           }
-          evaluateReverseListing(listing, source, key, matches, targetByAsin)
+          val evaluation = evaluateReverseListing(listing, source, key, matches, targetByAsin)
+          // A priced but unprofitable comparison must not suppress a strong
+          // never-priced alternative for the same listing.
+          if (!evaluation.qualifies && config.automatic && config.adaptiveDiscovery) {
+            val unsampledMatches = allMatches.filter {
+              it.product.asin !in sampledAsins && it.confidence != MatchConfidence.LOW
+            }
+            if (unsampledMatches.isNotEmpty())
+              deferredUnpriced.add(ReverseUnpricedCheck(listing, source, key, unsampledMatches,
+                regularReason, evaluation))
+          }
           learned.add(ScanCandidate(listing, source.category, "reverse|${discoveryKey(source)}"))
       }
 
@@ -6184,18 +6367,25 @@ private object ScanRuntime {
               if (stopRequested) throw ScanStoppedException()
               val matches = check.matches.filter { it.product.asin in followUpTargets }
               if (matches.isEmpty()) continue
-              val profitable = evaluateReverseListing(check.listing, check.source, check.key, matches, followUpTargets)
+              val evaluation = evaluateReverseListing(check.listing, check.source, check.key, matches, followUpTargets)
               followUpRecovered++
-              if (profitable) followUpQualified++
-              // Replace the provisional unpriced terminal outcome rather
-              // than counting the same listing twice in scan diagnostics.
-              identityRejected--
+              if (evaluation.qualifies) followUpQualified++
+              // Preserve one terminal outcome per checked listing: replace
+              // the provisional outcome or keep the better priced outcome.
               fun decrement(map: MutableMap<String, Int>, reason: String) {
                 val count = map[reason] ?: return
                 if (count <= 1) map.remove(reason) else map[reason] = count - 1
               }
-              decrement(diagnostics.terminal, "only unpriced catalog match")
-              if (check.regularReason.isNotBlank()) decrement(diagnostics.regularReasons, check.regularReason)
+              val previous = check.previousOutcome
+              if (previous == null) {
+                identityRejected--
+                decrement(diagnostics.terminal, "only unpriced catalog match")
+                if (check.regularReason.isNotBlank()) decrement(diagnostics.regularReasons, check.regularReason)
+              } else if (evaluation.priority > previous.priority) {
+                decrement(diagnostics.terminal, previous.outcome)
+              } else {
+                decrement(diagnostics.terminal, evaluation.outcome)
+              }
             }
           } catch (e: ScanStoppedException) { throw e }
           catch (e: CancellationException) { throw e }
@@ -6248,21 +6438,22 @@ private object ScanRuntime {
       (if (searchBlockedTargets.isNotEmpty()) "Pre-search exclusions: " +
         searchBlockedTargets.values.groupingBy { it }.eachCount().entries.joinToString(" · ") { "${it.key}: ${it.value}" } +
         (if (!config.automatic && ebayQueries == 0) " [${searchBlockedTargets.keys.take(5).joinToString(", ")}]" else "") + ". " else "") +
-      "$ebayQueries eBay searches ($exactSearches exact barcode, $lotSearches bulk/quantity), ${summaryKeys.size} unique eBay summaries, " +
-      "$checked of $candidateCount queued listings checked (cap $limit), $skippedSummary unsuitable summaries skipped, ${diagnostics.accessoryHostSkipped.count { it !in checkedKeys }} accessory/host conflict summaries skipped, ${economicSkippedKeys.count { it !in checkedKeys && it !in diagnostics.incompatiblePackSkipped }} impossible-price summaries skipped, ${diagnostics.incompatiblePackSkipped.count { it !in checkedKeys }} incompatible-pack summaries skipped, ${maxOf(0, queuedSummaryCount - candidateCount)} summaries not selected by score/diversity limits, $reusedSearches searches reused. " +
+      "$ebayQueries eBay searches ($exactSearches exact barcode, $lotSearches quantity-oriented keyword), ${summaryKeys.size} unique eBay summaries, " +
+      "$checked of $candidateCount queued listings checked (cap $limit), $skippedSummary unsuitable summaries skipped, ${diagnostics.accessoryHostSkipped.count { it !in checkedKeys }} accessory/host conflict summaries skipped, ${economicSkippedKeys.count { it !in checkedKeys && it !in diagnostics.incompatiblePackSkipped }} impossible-price summaries skipped, ${diagnostics.incompatiblePackSkipped.count { it !in checkedKeys }} incompatible-pack summaries skipped, ${maxOf(0, queuedSummaryCount - candidateCount)} summaries not selected by recovery/evidence and diversity limits, $reusedSearches searches reused. " +
       "$identityRejected identity/condition or unpriced-match rejections. Shipping to ZIP ${config.deliveryZip}: " +
       "$recoveredShipping quotes recovered in details, $pickupOnly pickup-only, $unknownShipping unresolved. $unknownImports unknown import costs, $originSkipped non-US or unknown origins excluded; $unavailableFees ASINs without FBA fees. " +
       (if (criteria?.useMinimumLotProfit == true) "Scan-start minimum full-lot profit: ${money(criteria.lotProfitThreshold())}. " else "") +
       "Current-price funnel: ${matchedKeys.size} matched unique listings; ${uniquePositive.size} positive after full-lot cost; " +
       "${qualified.size} medium/high listings meet scan-start profit criteria, $qualifiedProducts unique Amazon products; ${reviewOnly.size} additional unique listings are low-confidence review only. " +
       "Discovery coverage: $confirmedPackSampled sampled ASINs with explicit pack counts, $confirmedPackTargets priced with buying room, " +
-      "$searchedTargetCount targets searched, $bulkFocusedSearches lot-first targets. " +
+      "$searchedTargetCount targets searched, $bulkFocusedSearches lot-first and $packFirstSearches pack-first targets. " +
       (if (config.automatic && config.adaptiveDiscovery)
         "Sample diversity: $freshSampledAsins ASINs not recently processed, ${sampled - freshSampledAsins} previously processed; " +
         "$diversePackFamilies families sampled at more than one confirmed pack size" +
         (if (packSampleMix.isNotBlank()) " ($packSampleMix)" else "") + ". " else "") +
       "Detail selection: $promisingSelected of $promisingQueued promising summaries selected; " +
-      "$exploratorySelected exploratory summaries selected; ${(limit - candidateCount).coerceAtLeast(0)} unused detail slots. " +
+      "$exploratorySelected exploratory summaries selected ($recoverySelected credible recovery, $alternateSelected unpriced pack alternatives); " +
+      "${(limit - candidateCount).coerceAtLeast(0)} unused detail slots (no blind fill). " +
       (if (pilotBenchmark.isNotBlank()) "Pilot benchmark B002FYCICW: $pilotBenchmark. " else "") +
       (if (config.automatic && config.adaptiveDiscovery)
         "Follow-up pricing: ${deferredUnpriced.size} identity-matched listings with unsampled ASINs; " +
