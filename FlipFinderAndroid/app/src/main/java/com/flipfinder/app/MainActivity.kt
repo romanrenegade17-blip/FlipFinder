@@ -6098,11 +6098,16 @@ private fun scarcityQueries(sources: List<DiscoveryQuery>): List<DiscoveryQuery>
 private data class EbayQuotaWindow(val resource: String, val limit: Int, var remaining: Int,
   val resetAt: Long, val windowSeconds: Long) {
   fun includes(kind: String): Boolean {
-    val name = resource.lowercase(Locale.US).replace("-", "_")
+    val name = resource.trim().lowercase(Locale.US).replace("-", "_")
+    val route = name.removePrefix("buy.browse.")
     return when {
-      "summary" in name || "search" in name -> kind == "eBay search"
-      name == "item" || name.contains("getitem") || name.contains("get_item") -> kind == "eBay detail"
-      name == "browse" || name == "all" || name == "*" -> true
+      // Production Analytics returns the fully qualified shared Browse quota.
+      // Search and single-item detail consume the SAME window.
+      name == "buy.browse" || name == "browse" || name == "all" || name == "*" -> true
+      // The separate bulk allowance does not authorize regular Search/GetItem.
+      "bulk" in route || route == "getitems" || route == "get_items" -> false
+      "summary" in route || "search" in route -> kind == "eBay search"
+      route == "item" || route.contains("getitem") || route.contains("get_item") -> kind == "eBay detail"
       else -> false
     }
   }
@@ -6124,7 +6129,8 @@ private class EbayQuotaMonitor(private val context: Context) {
     val kinds = listOf("eBay search", "eBay detail")
     val summary = kinds.mapNotNull { kind ->
       val w = observed.filter { it.includes(kind) }.minByOrNull { it.remaining } ?: return@mapNotNull null
-      "${kind.removePrefix("eBay ")} ${w.remaining}/${w.limit} left · reset ${timeLabel(w.resetAt)}"
+      val label = if (w.shared()) "Browse (shared)" else kind.removePrefix("eBay ")
+      "$label ${w.remaining}/${w.limit} left · reset ${timeLabel(w.resetAt)}"
     }
     ScanRuntime.quotaStatus = if (summary.isNotEmpty()) "eBay allowance (estimated after requests): " + summary.distinct().joinToString(" · ")
       else if (supported) "eBay allowance not reported · provider limits still enforced"
@@ -6173,7 +6179,7 @@ private class EbayQuotaMonitor(private val context: Context) {
   suspend fun planSearchBudget(requested: Int, detailReserve: Int): Int {
     while (true) {
       val cap = searchBudget(requested, detailReserve)
-      if (cap >= 8) return cap
+      if (cap >= minOf(requested, 8)) return cap
       val daily = relevant("eBay search").filter { it.windowSeconds >= 3600L }
       val reset = daily.minOfOrNull { it.resetAt } ?: return requested
       // If the entire granted allowance is unusually small, don't wait forever.
