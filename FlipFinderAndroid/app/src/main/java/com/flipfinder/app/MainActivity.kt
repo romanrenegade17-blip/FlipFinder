@@ -4675,7 +4675,21 @@ private object CloudIntelligence {
     private set
   var databaseOnly by mutableStateOf(false)
     private set
-  fun updateDatabaseOnlyMode(value: Boolean) { databaseOnly = value }
+  fun updateDatabaseOnlyMode(value: Boolean) {
+    databaseOnly = value
+    if (!value) replenishmentOnly = false
+  }
+  var replenishmentOnly by mutableStateOf(false)
+    private set
+  fun updateReplenishmentMode(value: Boolean) {
+    replenishmentOnly = value && databaseOnly && databaseVersion >= 2
+  }
+  var databaseVersion by mutableStateOf(0)
+    private set
+  var learningSummary by mutableStateOf("")
+    private set
+  var outcomeSummary by mutableStateOf("")
+    private set
   var status by mutableStateOf("Connect your private Cloudflare database.")
     private set
   var syncStatus by mutableStateOf("")
@@ -4750,6 +4764,23 @@ private object CloudIntelligence {
 
   private fun updateStatus(data: JSONObject) {
     check(data.optInt("personalDatabaseVersion") >= 1)
+    databaseVersion = data.optInt("personalDatabaseVersion")
+    if (databaseVersion < 2) replenishmentOnly = false
+    learningSummary = data.optJSONObject("learning")?.let { learning ->
+      val fresh = learning.optInt("fresh")
+      val active = learning.optInt("active")
+      val due = learning.optInt("due")
+      val tracked = learning.optInt("replenishment")
+      val trackedDue = learning.optInt("replenishment_due")
+      val repeated = learning.optInt("repeated_misses")
+      "$due due now · $fresh never checked · ${(active - due).coerceAtLeast(0)} cooling down\n" +
+        "$tracked prior-match targets · $trackedDue due for replenishment\n" +
+        "$repeated products with consecutive misses"
+    } ?: ""
+    outcomeSummary = data.optJSONObject("byOutcome")?.let { outcomes ->
+      "${outcomes.optInt("no_supply")} no matching supply · ${outcomes.optInt("no_profit")} no profit · " +
+        "${outcomes.optInt("near_miss")} near miss · ${outcomes.optInt("review")} review"
+    } ?: ""
     productCount = data.optInt("products")
     matchedCount = data.optJSONObject("byState")?.optInt("matched") ?: 0
     watchCount = data.optJSONObject("byState")?.optInt("watch") ?: 0
@@ -4808,7 +4839,8 @@ private object CloudIntelligence {
       try {
         network.withLock {
           withContext(Dispatchers.IO) { CloudCredentialStore.forget(context.applicationContext) }
-          token = ""; connected = false; databaseOnly = false; productCount = null; budgetText = ""
+          token = ""; connected = false; databaseOnly = false; replenishmentOnly = false
+          databaseVersion = 0; learningSummary = ""; outcomeSummary = ""; productCount = null; budgetText = ""
           status = "Disconnected. Cloud records are preserved."
         }
       } catch (e: CancellationException) { throw e }
@@ -4853,7 +4885,8 @@ private object CloudIntelligence {
     }
   }
 
-  suspend fun candidates(context: Context, limit: Int, discover: Boolean): List<DueCloudProduct>? {
+  suspend fun candidates(context: Context, limit: Int, discover: Boolean, replenish: Boolean = false): List<DueCloudProduct>? {
+    if (replenish && databaseVersion < 2) return null
     if (!connected || token.isBlank() || limit <= 0) return null
     return network.withLock {
       if (discover && keepaConfigured && !ScanRuntime.stopRequested) {
@@ -4863,7 +4896,10 @@ private object CloudIntelligence {
       }
       if (!connected || ScanRuntime.stopRequested) return@withLock null
       try {
-        val result = cloudRequest("personal/candidates?limit=${limit.coerceIn(1,100)}", token)
+        val mode = if (replenish) "replenishment" else "all"
+        val result = cloudRequest("personal/candidates?limit=${limit.coerceIn(1,100)}&mode=$mode", token)
+        if (replenish && result.optString("mode") != "replenishment")
+          throw IOException("Worker does not support replenishment mode.")
         val rows = result.optJSONArray("candidates") ?: throw IOException("Missing due products.")
         (0 until rows.length()).mapNotNull { i ->
           val row = rows.optJSONObject(i) ?: return@mapNotNull null
@@ -4975,7 +5011,7 @@ private fun CloudIntelligencePanel(scanning: Boolean, compatible: Boolean) {
       CompactHeader("Personal database", expanded, { expanded = !expanded },
         if (cloud.connected) "${cloud.productCount ?: 0} products" else "Not connected")
       if (!expanded && cloud.connected) Text(
-        if (cloud.databaseOnly) "Database-only scan selected" else if (cloud.pendingCount > 0) "${cloud.pendingCount} outcomes pending sync" else "Learns from completed scans",
+        if (cloud.replenishmentOnly) "Replenishment scan selected" else if (cloud.databaseOnly) "Database-only scan selected" else if (cloud.pendingCount > 0) "${cloud.pendingCount} outcomes pending sync" else "Learns from completed scans",
         style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
       if (expanded) {
         Text(cloud.status, style = MaterialTheme.typography.bodySmall)
@@ -4985,12 +5021,25 @@ private fun CloudIntelligencePanel(scanning: Boolean, compatible: Boolean) {
             { cloud.updateDatabaseOnlyMode(it) }, enabled && (compatible || cloud.databaseOnly))
           if (cloud.databaseOnly) Text("Up to 30 due products · 60 eBay searches · 60 listing checks. No category discovery or new Keepa page.",
             style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+          if (cloud.databaseOnly && cloud.databaseVersion >= 2) {
+            CompactCheck("Replenishment only", cloud.replenishmentOnly,
+              { cloud.updateReplenishmentMode(it) }, enabled && compatible)
+            if (cloud.replenishmentOnly) Text("Recheck due products with a previous qualifying match; no new candidate discovery.",
+              style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+          }
           if (cloud.databaseOnly && !compatible) Text("Select Automatic, Amazon-first and all categories, or turn off database-only.",
             style = MaterialTheme.typography.labelSmall)
         }
         if (cloud.connected) {
           Text("${cloud.matchedCount} verified algorithmic matches · ${cloud.watchCount} watch candidates · ${cloud.pendingCount} pending sync",
             style = MaterialTheme.typography.bodySmall)
+          if (cloud.databaseVersion >= 2) {
+            if (cloud.learningSummary.isNotBlank()) Text(cloud.learningSummary,
+              style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+            if (cloud.outcomeSummary.isNotBlank()) Text(cloud.outcomeSummary, style = MaterialTheme.typography.labelSmall)
+            Text("Fresh products prioritized above routine retries. Previous matches and near misses receive faster rechecks.",
+              style = MaterialTheme.typography.labelSmall)
+          }
           Text("Matches are not verified sales. Cloud discovery does not establish profit.",
             style = MaterialTheme.typography.labelSmall)
           if (cloud.budgetText.isNotBlank()) Text(cloud.budgetText, style = MaterialTheme.typography.labelSmall)
@@ -7103,7 +7152,8 @@ private data class ScanConfig(
   val scarcityDiscovery: Boolean = false,
   val cloudCandidates: Boolean = false,
   val cloudDiscovery: Boolean = false,
-  val cloudOnly: Boolean = false
+  val cloudOnly: Boolean = false,
+  val cloudReplenishment: Boolean = false
 )
 
 // One scan per process. UI can be recreated without restarting the scan.
@@ -7322,7 +7372,7 @@ private object ScanRuntime {
     private val hybridEnabled = !config.cloudOnly && config.hybridDiscovery && config.automatic &&
       config.quantityMode && config.adaptiveDiscovery
     private val wide = if (hybridEnabled) wideHybridBudget(limit) else null
-    private val scanDirection = if (config.cloudOnly) "Database-only" else if (wide != null) "Hybrid wide" else if (hybridEnabled) "Hybrid" else "Amazon-first"
+    private val scanDirection = if (config.cloudOnly && config.cloudReplenishment) "Replenishment" else if (config.cloudOnly) "Database-only" else if (wide != null) "Hybrid wide" else if (hybridEnabled) "Hybrid" else "Amazon-first"
     private val hybridDetailCap = wide?.supplyDetails ?: minOf(16, maxOf(1, limit / 5))
     private val hybridLookupCap = wide?.supplyLookups ?: minOf(8, maxOf(1, limit / 10))
     private var deeperSearches = 0
@@ -7634,11 +7684,13 @@ private object ScanRuntime {
       try {
         checkCapabilities()
         if (config.cloudOnly && !stopRequested) {
-          databaseOnlyDue = CloudIntelligence.candidates(context, minOf(30, maxOf(1, limit / 2)), false)
+          databaseOnlyDue = CloudIntelligence.candidates(context, minOf(30, maxOf(1, limit / 2)), false, config.cloudReplenishment)
             ?: throw IllegalStateException("Could not load due database products. No broad search started.")
           if (databaseOnlyDue.isEmpty()) {
             finishSummary()
-            searchMessage += " No database products are due. No eBay searches were made. Discover candidates manually or try again later."
+            searchMessage += if (config.cloudReplenishment)
+              " No replenishment products are due. No eBay searches were made. Try again later."
+            else " No database products are due. No eBay searches were made. Discover candidates manually or try again later."
             return
           }
         }
@@ -11272,7 +11324,8 @@ class MainActivity : ComponentActivity() {
                               CloudIntelligence.connected && (cloudOnly || CloudIntelligence.useCandidates) && mode && amazonFirst &&
                                 selectedCategories.size == productCategories.size,
                               !cloudOnly && CloudIntelligence.connected && CloudIntelligence.useCandidates && CloudIntelligence.autoDiscover &&
-                                mode && amazonFirst && selectedCategories.size == productCategories.size, cloudOnly))) {
+                                mode && amazonFirst && selectedCategories.size == productCategories.size, cloudOnly,
+                              cloudOnly && CloudIntelligence.replenishmentOnly))) {
                             if (Build.VERSION.SDK_INT >= 33 &&
                               context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED &&
                               !prefs.getBoolean("notificationPermissionAsked", false)) {
@@ -11290,6 +11343,7 @@ class MainActivity : ComponentActivity() {
                     Text(when {
                       stopRequested -> "Stopping..."
                       scanning -> "Stop Scanning"
+                      CloudIntelligence.databaseOnly && CloudIntelligence.replenishmentOnly -> "Scan Replenishment"
                       CloudIntelligence.databaseOnly -> "Scan Database"
                       else -> "Start Scanning"
                     })
