@@ -4675,7 +4675,7 @@ private object CloudIntelligence {
     private set
   var databaseOnly by mutableStateOf(false)
     private set
-  fun setDatabaseOnly(value: Boolean) { databaseOnly = value }
+  fun updateDatabaseOnlyMode(value: Boolean) { databaseOnly = value }
   var status by mutableStateOf("Connect your private Cloudflare database.")
     private set
   var syncStatus by mutableStateOf("")
@@ -4982,7 +4982,7 @@ private fun CloudIntelligencePanel(scanning: Boolean, compatible: Boolean) {
         if (cloud.syncStatus.isNotBlank()) Text(cloud.syncStatus, style = MaterialTheme.typography.labelSmall)
         if (cloud.connected || cloud.databaseOnly) {
           CompactCheck("Database-only scan", cloud.databaseOnly,
-            { cloud.setDatabaseOnly(it) }, enabled && (compatible || cloud.databaseOnly))
+            { cloud.updateDatabaseOnlyMode(it) }, enabled && (compatible || cloud.databaseOnly))
           if (cloud.databaseOnly) Text("Up to 30 due products · 60 eBay searches · 60 listing checks. No category discovery or new Keepa page.",
             style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
           if (cloud.databaseOnly && !compatible) Text("Select Automatic, Amazon-first and all categories, or turn off database-only.",
