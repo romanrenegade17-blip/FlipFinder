@@ -3322,6 +3322,7 @@ private fun findConfidentMatch(ebay: EbayListing, products: List<AmazonProduct>,
   if (ebayWords.isEmpty() && ebayIds.isEmpty()) return null
 
   val scored = products.distinctBy { it.asin }.mapNotNull { product ->
+    if (CloudIntelligence.rejects(product.asin, ebay)) return@mapNotNull reject(product, "manual pair rejection")
     if (alternativeListing(product.title, product.brand)) return@mapNotNull reject(product, "alternative product")
     if (manufacturerIdentityConflict(ebay, product)) return@mapNotNull reject(product, "manufacturer/aftermarket conflict")
     if (accessoryHostConflict(ebay, product)) return@mapNotNull reject(product, "accessory/host identity conflict")
@@ -3426,6 +3427,7 @@ private fun findQuantityMatches(ebay: EbayListing, products: List<AmazonProduct>
   val modelsA = ebay.identityFacts.modelKeys
   val sizesA = ebay.identityFacts.measurements
   val candidates = products.distinctBy { it.asin }.mapNotNull { p ->
+    if (CloudIntelligence.rejects(p.asin, ebay)) return@mapNotNull reject(p, "manual pair rejection")
     if (manufacturerIdentityConflict(ebay, p)) return@mapNotNull reject(p, "manufacturer/aftermarket conflict")
     if (accessoryHostConflict(ebay, p)) return@mapNotNull reject(p, "accessory/host identity conflict")
     if ((p.identityFacts.kind != null)) return@mapNotNull reject(p, "retail contents are not sellable pack units")
@@ -4624,21 +4626,31 @@ private suspend fun cloudRequest(path: String, token: String, body: JSONObject? 
   }
 
 private data class CloudObservation(val asin: String, val outcome: String, val observedAt: Long,
-  val targetBuyCents: Long? = null, val verified: Boolean = false) {
+  val targetBuyCents: Long? = null, val verified: Boolean = false, val deferReason: String? = null) {
   fun json(): JSONObject = JSONObject().put("asin", asin).put("outcome", outcome)
     .put("observedAt", observedAt).put("targetBuyCents", targetBuyCents ?: JSONObject.NULL)
     .put("identityVerified", verified).put("packVerified", verified)
     .put("qualifies", verified && outcome == "matched")
+    .put("deferReason", deferReason ?: JSONObject.NULL)
 }
 
 private fun cloudOutcomePriority(outcome: String): Int = when (outcome) {
-  "matched" -> 6
-  "review" -> 5
-  "near_miss" -> 4
-  "no_profit" -> 3
-  "no_supply" -> 2
+  "matched" -> 8
+  "review" -> 7
+  "near_miss" -> 6
+  "no_profit" -> 5
+  "no_supply" -> 4
+  "rejected" -> 3
+  "deferred" -> 2
   else -> 1
 }
+
+private data class CloudPairFeedback(val asin: String, val listingId: String, val verdict: String) {
+  val key: String get() = "$asin|$listingId"
+}
+private val cloudFeedbackIdPattern = Regex("""v1\|[0-9]{1,20}\|[0-9]{1,20}""")
+private fun cloudFeedbackListingId(listing: EbayListing): String? =
+  listing.listingId.takeIf { cloudFeedbackIdPattern.matches(it) }
 
 private fun cloudValidAsin(asin: String): Boolean = asin.matches(Regex("[A-Z0-9]{10}"))
 
@@ -4684,6 +4696,13 @@ private object CloudIntelligence {
   fun updateReplenishmentMode(value: Boolean) {
     replenishmentOnly = value && databaseOnly && databaseVersion >= 2
   }
+  var feedbackRows by mutableStateOf<Map<String, CloudPairFeedback>>(emptyMap())
+    private set
+  var feedbackStatus by mutableStateOf("")
+    private set
+  fun feedbackFor(asin: String, listing: EbayListing): String? =
+    if (feedbackRows.isEmpty()) null else cloudFeedbackListingId(listing)?.let { feedbackRows["$asin|$it"]?.verdict }
+  fun rejects(asin: String, listing: EbayListing): Boolean = feedbackFor(asin, listing) == "reject"
   var databaseVersion by mutableStateOf(0)
     private set
   var learningSummary by mutableStateOf("")
@@ -4773,9 +4792,10 @@ private object CloudIntelligence {
       val tracked = learning.optInt("replenishment")
       val trackedDue = learning.optInt("replenishment_due")
       val repeated = learning.optInt("repeated_misses")
-      "$due due now · $fresh never checked · ${(active - due).coerceAtLeast(0)} cooling down\n" +
+      val waiting = if (databaseVersion >= 3) "\n${learning.optInt("deferred_cooling")} incomplete attempts cooling down · ${learning.optInt("fresh_due")} due without completed cloud check" else ""
+      "$due due now · $fresh without a completed cloud check · ${(active - due).coerceAtLeast(0)} cooling down\n" +
         "$tracked prior-match targets · $trackedDue due for replenishment\n" +
-        "$repeated products with consecutive misses"
+        "$repeated products with consecutive misses" + waiting
     } ?: ""
     outcomeSummary = data.optJSONObject("byOutcome")?.let { outcomes ->
       "${outcomes.optInt("no_supply")} no matching supply · ${outcomes.optInt("no_profit")} no profit · " +
@@ -4791,9 +4811,61 @@ private object CloudIntelligence {
     connected = true
   }
 
+  private suspend fun feedbackLocked() {
+    if (databaseVersion < 3) { feedbackRows = emptyMap(); return }
+    val rows = cloudRequest("personal/feedback", token).optJSONArray("feedback")
+      ?: throw IOException("Missing manual feedback.")
+    val next = linkedMapOf<String, CloudPairFeedback>()
+    for (i in 0 until rows.length()) {
+      val row = rows.optJSONObject(i) ?: throw IOException("Invalid feedback record.")
+      val asin = row.optString("asin")
+      val id = row.optString("listing_key")
+      val verdict = row.optString("verdict")
+      if (!cloudValidAsin(asin) || !cloudFeedbackIdPattern.matches(id) ||
+        verdict !in listOf("approve", "reject")) throw IOException("Invalid feedback record.")
+      val value = CloudPairFeedback(asin, id, verdict)
+      next[value.key] = value
+    }
+    feedbackRows = next.toMap()
+  }
+  suspend fun refreshFeedbackForScan(): Boolean {
+    if (!connected || databaseVersion < 3) return true
+    return network.withLock {
+      try { feedbackLocked(); true }
+      catch (e: CancellationException) { throw e }
+      catch (e: Exception) { checkAuthentication(e); feedbackStatus = errorMessage(e); false }
+    }
+  }
+  fun submitFeedback(asin: String, listingId: String, verdict: String) {
+    if (!connected || databaseVersion < 3 || busy || ScanRuntime.scanning) return
+    busy = true
+    feedbackStatus = "Saving comparison feedback..."
+    scope.launch {
+      try {
+        network.withLock {
+          val data = cloudRequest("personal/feedback", token, JSONObject()
+            .put("asin", asin).put("listingKey", listingId).put("verdict", verdict))
+          check(data.optString("verdict") == verdict)
+          val updated = feedbackRows.toMutableMap()
+          val item = CloudPairFeedback(asin, listingId, verdict)
+          if (verdict == "clear") updated.remove(item.key) else updated[item.key] = item
+          feedbackRows = updated.toMap()
+          feedbackStatus = when (verdict) {
+            "approve" -> "Identity approval saved. Price and matching safeguards still apply."
+            "reject" -> "Rejected exact ASIN/listing variation. Future scans skip this pair."
+            else -> "Comparison feedback cleared."
+          }
+          refreshLocked()
+        }
+      } catch (e: CancellationException) { throw e }
+      catch (e: Exception) { checkAuthentication(e); feedbackStatus = errorMessage(e) }
+      finally { busy = false }
+    }
+  }
   private suspend fun refreshLocked() {
     if (token.isBlank()) return
     updateStatus(cloudRequest("personal/status", token))
+    feedbackLocked()
     status = "Database connected."
   }
 
@@ -4813,7 +4885,9 @@ private object CloudIntelligence {
           check(data.optInt("personalDatabaseVersion") >= 1)
           withContext(Dispatchers.IO) { CloudCredentialStore.write(app, secret) }
           token = secret
+          feedbackRows = emptyMap()
           updateStatus(data)
+          feedbackLocked()
           status = "Database connected."
         }
         flush(app)
@@ -4840,7 +4914,7 @@ private object CloudIntelligence {
         network.withLock {
           withContext(Dispatchers.IO) { CloudCredentialStore.forget(context.applicationContext) }
           token = ""; connected = false; databaseOnly = false; replenishmentOnly = false
-          databaseVersion = 0; learningSummary = ""; outcomeSummary = ""; productCount = null; budgetText = ""
+          databaseVersion = 0; feedbackRows = emptyMap(); feedbackStatus = ""; learningSummary = ""; outcomeSummary = ""; productCount = null; budgetText = ""
           status = "Disconnected. Cloud records are preserved."
         }
       } catch (e: CancellationException) { throw e }
@@ -4916,7 +4990,7 @@ private object CloudIntelligence {
   // same observation timestamp and cannot increment server counts.
   fun record(context: Context, deals: List<ScannerDeal>, criteria: ResultCriteria,
     candidates: Map<String, Long?>, searchedWithoutMatch: Set<String>, observedAt: Long,
-    conclusiveChecks: Map<String, String> = emptyMap()) {
+    conclusiveChecks: Map<String, String> = emptyMap(), deferredChecks: Map<String, String> = emptyMap()) {
     if (!connected || token.isBlank() || observedAt <= 0L) return
     val app = context.applicationContext
     val rows = linkedMapOf<String, CloudObservation>()
@@ -4933,12 +5007,19 @@ private object CloudIntelligence {
       if (outcome in listOf("no_profit", "review", "rejected"))
         add(CloudObservation(asin, outcome, observedAt, candidates[asin]))
     }
+    if (databaseVersion >= 3) deferredChecks.forEach { (asin, reason) ->
+      add(CloudObservation(asin, "deferred", observedAt, deferReason = reason))
+    }
     val qualifying = selectResults(deals, criteria)
       .filter { it.basis == EstimateBasis.CURRENT && it.cashSurplus > 0.0 && it.profitPerSale > 0.0 }
       .map { it.amazon.asin to listingKey(it.ebay) }.toSet()
-    deals.filter { it.matchConfidence != MatchConfidence.LOW && it.ebay.detailed &&
+    deals.filter { it.ebay.detailed && !rejects(it.amazon.asin, it.ebay) &&
       functionalComponentConflict(it.ebay.componentEvidence, it.amazon.title) == null }.forEach { deal ->
       val asin = deal.amazon.asin
+      if (deal.matchConfidence == MatchConfidence.LOW) {
+        add(CloudObservation(asin, "review", observedAt, candidates[asin]))
+        return@forEach
+      }
       val verified = cloudStrictMatch(deal)
       val live = deal.pricing.lowestOffer?.let { deal.atPrice(it.totalPrice, EstimateBasis.CURRENT, it.fulfillment) }
       val qualifies = (asin to listingKey(deal.ebay)) in qualifying
@@ -4976,7 +5057,7 @@ private object CloudIntelligence {
     var sent = 0
     // Limit each sync pass to 10 bounded batches; remaining rows stay on disk.
     repeat(10) {
-      val batch = pending.values.take(50)
+      val batch = pending.values.take(40)
       if (batch.isEmpty()) return@repeat
       val data = cloudRequest("personal/record", token, JSONObject().put("products", JSONArray(batch)))
       check(data.optInt("accepted") == batch.size)
@@ -5003,6 +5084,8 @@ private fun CloudIntelligencePanel(scanning: Boolean, compatible: Boolean) {
   var expanded by remember { mutableStateOf(false) }
   var enterToken by remember { mutableStateOf(false) }
   var input by remember { mutableStateOf("") }
+  var feedbackExpanded by remember { mutableStateOf(false) }
+  var feedbackPage by remember { mutableStateOf(0) }
   LaunchedEffect(Unit) { CloudIntelligence.restore(context) }
   val cloud = CloudIntelligence
   val enabled = !scanning && !cloud.busy
@@ -5039,6 +5122,31 @@ private fun CloudIntelligencePanel(scanning: Boolean, compatible: Boolean) {
             if (cloud.outcomeSummary.isNotBlank()) Text(cloud.outcomeSummary, style = MaterialTheme.typography.labelSmall)
             Text("Fresh products prioritized above routine retries. Previous matches and near misses receive faster rechecks.",
               style = MaterialTheme.typography.labelSmall)
+          }
+          if (cloud.databaseVersion >= 3) {
+            CompactHeader("Match feedback", feedbackExpanded, { feedbackExpanded = !feedbackExpanded },
+              "${cloud.feedbackRows.size} decisions")
+            if (feedbackExpanded) {
+              if (cloud.feedbackStatus.isNotBlank()) Text(cloud.feedbackStatus, style = MaterialTheme.typography.labelSmall)
+              Text("Approve or reject an exact comparison in its match details. Approval is not proof of profit.",
+                style = MaterialTheme.typography.labelSmall)
+              val decisions = cloud.feedbackRows.values.toList()
+              val last = ((decisions.size - 1).coerceAtLeast(0)) / 10
+              val page = feedbackPage.coerceIn(0,last)
+              decisions.drop(page * 10).take(10).forEach { item ->
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                  Text("${item.asin} · ${item.listingId.replace("v1|", "")}\n${item.verdict}",
+                    modifier = Modifier.weight(1f), style = MaterialTheme.typography.labelSmall)
+                  TextButton(onClick = { cloud.submitFeedback(item.asin, item.listingId, "clear") },
+                    enabled = enabled) { Text("Clear") }
+                }
+              }
+              if (last > 0) Row(verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onClick = { feedbackPage = (page - 1).coerceAtLeast(0) }, enabled = page > 0) { Text("Previous") }
+                Text("${page + 1}/${last + 1}", style = MaterialTheme.typography.labelSmall)
+                TextButton(onClick = { feedbackPage = (page + 1).coerceAtMost(last) }, enabled = page < last) { Text("Next") }
+              }
+            }
           }
           Text("Matches are not verified sales. Cloud discovery does not establish profit.",
             style = MaterialTheme.typography.labelSmall)
@@ -5746,6 +5854,9 @@ fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Un
   var offerExpanded by rememberSaveable { mutableStateOf(false) }
   var ranksExpanded by rememberSaveable { mutableStateOf(false) }
   var liveListingWarning by remember(result.ebay) { mutableStateOf("") }
+  val feedbackId = cloudFeedbackListingId(result.ebay)
+  val decision = CloudIntelligence.feedbackFor(result.amazon.asin, result.ebay)
+  var feedbackConfirm by remember(result.ebay, result.amazon.asin) { mutableStateOf("") }
   val plan = result.quantityPlan
   val lowest = result.pricing.lowestOffer
   val confidenceColor = when (result.matchConfidence) {
@@ -5801,6 +5912,20 @@ fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Un
           if (plan != null) Text("Unit identity is a separate check from retail packaging. Confirm the pack form and product number match the Amazon listing before selling; a split lot is not a factory-sealed smaller pack by default. Alternative comparisons for one lot cannot be added together.",
             color = Color(0xFFFBBF24), style = MaterialTheme.typography.bodySmall)
           Text("Full titles, identifiers and variants are in Listing comparison.", style = MaterialTheme.typography.labelSmall)
+          if (CloudIntelligence.connected && CloudIntelligence.databaseVersion >= 3 && feedbackId != null) {
+            Text("Manual identity feedback", style = MaterialTheme.typography.labelMedium)
+            if (decision != null) Text(if (decision == "approve") "Approved by you · verification still required"
+              else "Rejected by you · future scans skip this exact pair", style = MaterialTheme.typography.labelSmall)
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+              TextButton(onClick = { feedbackConfirm = "approve" },
+                enabled = !ScanRuntime.scanning && !CloudIntelligence.busy && decision != "approve") { Text("Approve") }
+              TextButton(onClick = { feedbackConfirm = "reject" },
+                enabled = !ScanRuntime.scanning && !CloudIntelligence.busy && decision != "reject") { Text("Reject") }
+              if (decision != null) TextButton(onClick = { feedbackConfirm = "clear" },
+                enabled = !ScanRuntime.scanning && !CloudIntelligence.busy) { Text("Clear") }
+            }
+            if (CloudIntelligence.feedbackStatus.isNotBlank()) Text(CloudIntelligence.feedbackStatus, style = MaterialTheme.typography.labelSmall)
+          }
         }
       }
       Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -6013,13 +6138,29 @@ fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Un
       HorizontalDivider()
       CompactHeader("Historical Data", priceHistoryExpanded, { priceHistoryExpanded = !priceHistoryExpanded })
       if (priceHistoryExpanded) PriceHistoryPanel(result, defaultPeriod)
-      SaveDealAction(saved, onSave)
-      if (result.hasEstimate && (expanded || breakdownExpanded)) Button(onClick = onUse, modifier = Modifier.fillMaxWidth()) {
+      if (decision == "reject") Text("Comparison rejected. Clear feedback in match details to use or save it.",
+        color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelSmall)
+      else SaveDealAction(saved, onSave)
+      if (decision != "reject" && result.hasEstimate && (expanded || breakdownExpanded)) Button(onClick = onUse, modifier = Modifier.fillMaxWidth()) {
         Text(if (result.basis == EstimateBasis.HISTORICAL) "Use historical estimate in calculator" else if (plan != null)
           "Use per-pack estimate in calculator" else "Use in calculator")
       }
     }
   }
+  if (feedbackConfirm.isNotBlank() && feedbackId != null) AlertDialog(
+    onDismissRequest = { feedbackConfirm = "" },
+    title = { Text("Comparison feedback") },
+    text = { Text(when (feedbackConfirm) {
+      "approve" -> "Confirm that you reviewed the exact Amazon product and eBay listing variation. This does not certify profitability or override matching safeguards."
+      "reject" -> "Reject this ASIN and eBay listing variation only? Other listings and ASINs remain eligible."
+      else -> "Remove your decision and allow the usual automatic checks?"
+    }) },
+    confirmButton = { TextButton(onClick = {
+      CloudIntelligence.submitFeedback(result.amazon.asin, feedbackId, feedbackConfirm)
+      feedbackConfirm = ""
+    }, enabled = !ScanRuntime.scanning && !CloudIntelligence.busy) { Text("Confirm") } },
+    dismissButton = { TextButton(onClick = { feedbackConfirm = "" }) { Text("Cancel") } }
+  )
 }
 
 private data class ResultCriteria(
@@ -6771,6 +6912,7 @@ private fun reverseUnpricedBulkAlternative(listing: EbayListing, candidates: Lis
   if (units < 2 || !listing.quantityEvidence.textConfirmed || listing.quantityEvidence.conflict ||
       (listing.identityFacts.kind != null) || knownMixedOrUncertainLot(listing)) return null
   return candidates.asSequence().filter { product ->
+    if (CloudIntelligence.rejects(product.asin, listing)) return@filter false
     val pack = product.quantityEvidence.count
     if (pack == null || pack < 1 || pack >= units || !reverseHasPhysicalPack(product)) return@filter false
     val b = reverseIdentity(product)
@@ -6804,6 +6946,7 @@ private data class ReverseCheck(val listing: EbayListing, val target: ReverseTar
 }
 
 private class ReverseDiagnostics {
+  val manualFeedbackSkipped = mutableSetOf<String>()
   val summaryLargerLots = mutableSetOf<String>()
   val summaryUnknownCounts = mutableSetOf<String>()
   val summaryCountHints = mutableSetOf<String>()
@@ -6860,7 +7003,7 @@ private class ReverseDiagnostics {
 }
 
 private fun prioritizedReverseChecks(candidates: Collection<ReverseCheck>, limit: Int,
-  automatic: Boolean, quantityMode: Boolean, recent: Set<String> = emptySet()): List<ReverseCheck> {
+  automatic: Boolean, quantityMode: Boolean, recent: Set<String> = emptySet(), databaseRecovery: Boolean = false): List<ReverseCheck> {
   if (limit <= 0) return emptyList()
   val ranked = candidates.sortedWith(compareBy<ReverseCheck> { listingKey(it.listing) in recent }
     .thenByDescending { it.score })
@@ -6938,7 +7081,7 @@ private fun prioritizedReverseChecks(candidates: Collection<ReverseCheck>, limit
     addDiverse(recovery, limit - selected.size, exploratory = true, relax = true)
     // Missing summary text may be recovered when a barcode already agrees.
     val exactRecovery = ranked.filter { it.exactIdentityRecovery }
-    val exactCap = minOf(limit - selected.size, maxOf(1, minOf(60, limit / 10)))
+    val exactCap = minOf(limit - selected.size, maxOf(1, if (databaseRecovery) minOf(12, limit / 5) else minOf(60, limit / 10)))
     addDiverse(exactRecovery, exactCap, exploratory = true)
     // An unpriced alternative cannot claim profit before pricing; keep this
     // experimental class below 10% of the original request budget.
@@ -7188,6 +7331,7 @@ private object ScanRuntime {
   fun rejectionReason(listing: EbayListing): String? =
     rejectionMemory?.reason(listing) ?: hardComponentReason(listing.componentEvidence)
   private var cloudConclusiveChecks = linkedMapOf<String, String>()
+  private var cloudDeferredChecks = linkedMapOf<String, String>()
   private var cloudEconomics = linkedMapOf<String, Long?>()
   private var cloudCheckedDeals = listOf<ScannerDeal>()
   private var cloudSearchedWithoutMatch = emptySet<String>()
@@ -7239,10 +7383,11 @@ private object ScanRuntime {
       runCatching {
         CloudIntelligence.record(context, (scannerResults + cloudCheckedDeals).distinctBy {
           Triple(it.amazon.asin, listingKey(it.ebay), it.quantityPlan)
-        }, archiveCriteria ?: readResultCriteria(context), cloudEconomics, cloudSearchedWithoutMatch, started, cloudConclusiveChecks)
+        }, archiveCriteria ?: readResultCriteria(context), cloudEconomics, cloudSearchedWithoutMatch, started, cloudConclusiveChecks, cloudDeferredChecks)
       }.onFailure { CloudIntelligence.noteRecordingFailure() }
       cloudEconomics.clear()
       cloudConclusiveChecks.clear()
+      cloudDeferredChecks.clear()
       rejectionMemory?.let { memory ->
         runCatching { memory.save() }
         val note = memory.summary()
@@ -7285,6 +7430,7 @@ private object ScanRuntime {
     rejectionMemory = RejectedListingMemory(context.applicationContext)
     cloudEconomics = linkedMapOf()
     cloudConclusiveChecks = linkedMapOf()
+    cloudDeferredChecks = linkedMapOf()
     cloudCheckedDeals = emptyList()
     cloudSearchedWithoutMatch = emptySet()
     activeHistoryStarted = System.currentTimeMillis()
@@ -7457,6 +7603,8 @@ private object ScanRuntime {
     private val researchedTargets = mutableSetOf<String>()
     private val cloudChosen = linkedSetOf<String>()
     private val cloudProductSources = linkedMapOf<String, DueCloudProduct>()
+    private val cloudAttempts = linkedSetOf<String>()
+    private val cloudAttemptReasons = linkedMapOf<String, String>()
     private var databaseOnlyDue: List<DueCloudProduct> = emptyList()
     private fun sourceFor(asin: String, listing: EbayListing): String {
       val due = cloudProductSources[asin]
@@ -7745,12 +7893,23 @@ private object ScanRuntime {
             catalogErrors == 0 && pricingErrors == 0 && ebaySearchErrors == 0 && ebayDetailErrors == 0) {
           val hadEvidence = (matchedRows + scannerResults).map { it.amazon.asin }.toSet()
           cloudSearchedWithoutMatch = cloudChosen.intersect(researchedTargets) - hadEvidence
+          // Only successfully attempted, unresolved due targets are deferred.
+          // Interrupted, throttled or errored scans cannot defer untested work.
+          if (CloudIntelligence.databaseVersion >= 3) {
+            for (asin in cloudAttempts) {
+              if (asin in cloudConclusiveChecks || asin in cloudSearchedWithoutMatch || asin in hadEvidence) continue
+              val reason = cloudAttemptReasons[asin] ?: if (searchBlockedTargets[asin]?.contains("pack unknown") == true)
+                "pack_unknown" else "unsearched"
+              cloudDeferredChecks[asin] = reason
+            }
+          }
         }
       }
       finishSummary()
       if (cloudLookupCount > 0 || config.cloudOnly)
         searchMessage += " Personal database: $cloudLookupCount due ASIN lookups, $cloudPricedCount in price sample, ${cloudChosen.intersect(researchedTargets).size} searched. " +
-          "Keepa-origin due products: ${cloudChosen.count { cloudProductSources[it]?.originalSource == "keepa" }}."
+          "Keepa-origin due products: ${cloudChosen.count { cloudProductSources[it]?.originalSource == "keepa" }}. " +
+          "Incomplete due attempts deferred: ${cloudDeferredChecks.size}."
     }
 
     private fun reverseSearchBudget(): Int = if (config.cloudOnly) minOf(60, maxOf(8, limit * 2)) else wide?.ebaySearches ?: minOf(160, maxOf(8,
@@ -7799,6 +7958,7 @@ private object ScanRuntime {
             amazonCatalogSearches++
             cloudLookupCount++
             val products = catalogLookup("amazon-search?identifier=$asin&identifierType=ASIN&details=1&limit=20", label, supply = false)
+            cloudAttempts.add(asin)
             decodedCatalogAsins.addAll(products.map { it.asin })
             val product = products.firstOrNull { it.asin == asin }
             if (product == null) {
@@ -7809,10 +7969,14 @@ private object ScanRuntime {
             if (reason != null) {
               rejectedCatalog.getOrPut(reason) { mutableSetOf() }.add(asin)
               if (reason != "rank filter") cloudConclusiveChecks[asin] = "rejected"
+              else cloudAttemptReasons[asin] = "rank_filter"
               continue
             }
             val keyword = reverseModelQuery(product) ?: reverseKeyword(product)
-            if (keyword.isBlank() || excludedResearchTitle(keyword)) continue
+            if (keyword.isBlank() || excludedResearchTitle(keyword)) {
+              cloudAttemptReasons[asin] = "identity_unresolved"
+              continue
+            }
             val category = product.mainCategoryRanks.firstOrNull()?.category.orEmpty()
             val source = DiscoveryQuery(keyword, productCategories.firstOrNull { it.equals(category, true) } ?: "Other")
             groups.add(listOf(ReverseCatalogCandidate(product, source)))
@@ -7987,6 +8151,7 @@ private object ScanRuntime {
             }
             pricedAsins++
             if (price.fbaFeeAt(lowestOffer.totalPrice) == null) {
+              if (asin in cloudChosen) cloudAttemptReasons[asin] = "fees_unavailable"
               unavailableFees++; continue
             }
             // Valid offer and fee data were obtained even if this ASIN
@@ -8813,7 +8978,7 @@ private object ScanRuntime {
       searchedTargetCount = researchedTargets.size
       if (config.automatic && benchmarkAsin in researchedTargets) pilotBenchmark = "sampled, priced and eBay searched"
       val rows = prioritizedReverseChecks(queued.values, (limit - checked).coerceAtLeast(0),
-        config.automatic, config.quantityMode, recentReverseListings.keys)
+        config.automatic, config.quantityMode, recentReverseListings.keys, config.cloudOnly)
       queuedSummaryCount = queued.size
       promisingQueued = queued.values.count { it.promising }
       promisingSelected = rows.count { it.promising }
@@ -8945,7 +9110,13 @@ private object ScanRuntime {
               continue
             }
             diagnostics.manufacturerSkipped.remove(key)
-            val compatibleRoles = compatibleManufacturers.filterNot { accessoryHostConflict(listing, it.product) ||
+            val allowedPairs = compatibleManufacturers.filterNot { CloudIntelligence.rejects(it.product.asin, listing) }
+            if (allowedPairs.isEmpty()) {
+              diagnostics.manualFeedbackSkipped.add(key)
+              continue
+            }
+            diagnostics.manualFeedbackSkipped.remove(key)
+            val compatibleRoles = allowedPairs.filterNot { accessoryHostConflict(listing, it.product) ||
               functionalComponentConflict(listing.componentEvidence, it.product.title) != null }
             if (compatibleRoles.isEmpty()) {
               if (key !in queued && key !in economicSkippedKeys) diagnostics.accessoryHostSkipped.add(key)
@@ -9018,16 +9189,25 @@ private object ScanRuntime {
             val recoveryTargets = if (config.automatic && config.adaptiveDiscovery && !isPromising)
               plausible.filter { reverseRecoverableDetail(listing, it, config.quantityMode, quantityOnly,
                 identity, identities.getValue(it.product.asin), estimateFor(it)) } else emptyList()
-            val identityRecovery = if (wide != null && !isPromising && recoveryTargets.isEmpty() &&
+            val identityRecovery = if ((wide != null || config.cloudOnly) && !isPromising && recoveryTargets.isEmpty() &&
                 uncertainBulk.isEmpty() && !listing.quantityEvidence.conflict &&
                 !knownMixedOrUncertainLot(listing))
               economicCandidates.filter { other ->
                 val b = identities.getValue(other.product.asin)
                 val barcode = identity.identifiers.size == 1 &&
                   identity.identifiers.intersect(b.identifiers).isNotEmpty()
-                barcode && !manufacturerIdentityConflict(listing, other.product) &&
+                val confirmedBulk = config.cloudOnly && config.quantityMode &&
+                  listing.quantityEvidence.textConfirmed && reverseHasPhysicalPack(other.product) &&
+                  reverseIsBulkPlan(estimateFor(other)) && !explicitSaleCountConflict(listing)
+                val modelAgreement = identity.models.intersect(b.models).isNotEmpty()
+                val unitEvidence = confirmedBulk && verifiedPackUnitIdentity(listing, other.product)
+                val independentlyCorroborated = confirmedBulk && modelAgreement &&
+                  reverseCredibleIdentity(listing, other.product, identity, b)
+                (barcode || unitEvidence || independentlyCorroborated) &&
+                  !manufacturerIdentityConflict(listing, other.product) &&
                   !accessoryHostConflict(listing, other.product) &&
-                  !primaryModelConflict(listing, other.product) &&
+                  functionalComponentConflict(listing.componentEvidence, other.product.title) == null &&
+                  (!primaryModelConflict(listing, other.product) || unitEvidence) &&
                   !variantConflict(listing, other.product, allowQuantityDifference = reverseIsBulkPlan(estimateFor(other))) &&
                   (identity.brand.isBlank() || b.brand.isBlank() || identity.brand == b.brand)
               } else emptyList()
@@ -9445,7 +9625,8 @@ private object ScanRuntime {
         "Discovery coverage: $confirmedPackSampled sampled ASINs with explicit pack counts, $confirmedPackTargets priced with buying room, " +
         "$searchedTargetCount targets searched, $bulkFocusedSearches lot-first and $packFirstSearches pack-first targets. " +
         (if (config.automatic && config.adaptiveDiscovery)
-          "Sample diversity: $freshSampledAsins ASINs not recently processed, ${sampled - freshSampledAsins} previously processed; " +
+          "Local history: $freshSampledAsins ASINs not recently processed, ${sampled - freshSampledAsins} previously processed; " +
+          (if (config.cloudOnly) "Cloud history: ${cloudChosen.count { cloudProductSources[it]?.previouslyChecked == false }} due ASINs without completed cloud checks. " else "") +
           "$diversePackFamilies families sampled at more than one confirmed pack size" +
           (if (packSampleMix.isNotBlank()) " ($packSampleMix)" else "") + ". " else "") +
         "Detail selection: $promisingSelected of $promisingQueued promising summaries selected; " +
@@ -9460,9 +9641,10 @@ private object ScanRuntime {
           "$followUpRecovered listings evaluated, $followUpQualified additional qualifying listings; " +
           "${deferredUnpriced.size - followUpRecovered} deferred listings not evaluated with usable pricing. " else "") +
         "Matching safeguards: ${diagnostics.manufacturerSkipped.count { it !in checkedKeys }} manufacturer/aftermarket summary rejections, " +
-        "${diagnostics.quantityConflictSkipped.count { it !in checkedKeys }} sale-quantity summary conflicts. " +
+        "${diagnostics.quantityConflictSkipped.count { it !in checkedKeys }} sale-quantity summary conflicts; ${diagnostics.manualFeedbackSkipped.count { it !in checkedKeys }} manually rejected pairs screened. " +
         "Quantity discovery: $promisingQuantitySummaries promising bulk summaries queued, $checkedQuantityCandidates likely bulk comparisons checked; " +
         "$uncertainBulkQueued uncertain bulk summaries queued, $uncertainBulkChecked checked for missing counts" +
+        (if (config.cloudOnly) "; $exactRecoverySelected independent-identity recovery checks selected" else "") +
         (if (config.automatic && config.quantityMode) " ($exploratoryUnknownChecked exploratory; unknown-count probe cap ${minOf(8, maxOf(1, (limit - supplyCheckedKeys.size) / 10))})" else "") + ". " +
         largerLotFunnel +
         "Quantity comparisons: ${quantityMatched.size} matched, $quantityPositive positive after full-lot cost, " +
@@ -9484,6 +9666,10 @@ private object ScanRuntime {
   }
 
   suspend fun run(context: Context, config: ScanConfig) {
+    if (!CloudIntelligence.refreshFeedbackForScan()) {
+      searchMessage = "Could not verify saved comparison feedback. No marketplace search started. Refresh database and retry."
+      return
+    }
     if (config.amazonFirst) { runAmazonFirst(context, config); return }
     val (_, limit, quantityMode, feeRate, extraCosts) = config
     val queries = if (config.scarcityDiscovery)
@@ -11336,7 +11522,7 @@ class MainActivity : ComponentActivity() {
                         }
                       }
                     },
-                    enabled = if (scanning) !stopRequested else !amazonSearching && !amazonPriceLoading && !priceDataBusy,
+                    enabled = if (scanning) !stopRequested else !amazonSearching && !amazonPriceLoading && !priceDataBusy && !CloudIntelligence.busy,
                     colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary, contentColor = MaterialTheme.colorScheme.onPrimary),
                     modifier = Modifier.fillMaxWidth()
                   ) {
