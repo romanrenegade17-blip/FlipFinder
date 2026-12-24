@@ -4327,6 +4327,535 @@ private object KeepaCredentialStore {
   }
 }
 
+private object CloudCredentialStore {
+  private const val ALIAS = "FlipFinder.Cloud.Credential.v1"
+  private const val FILE_NAME = "cloud_credential_v1.enc"
+  private const val IV_LENGTH = 12
+  private const val FORMAT = 1
+  private fun store(): java.security.KeyStore =
+    java.security.KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+  private fun file(context: Context): android.util.AtomicFile =
+    android.util.AtomicFile(context.noBackupFilesDir.resolve(FILE_NAME))
+
+  private fun createKey(): javax.crypto.SecretKey {
+    val generator = javax.crypto.KeyGenerator.getInstance("AES", "AndroidKeyStore")
+    generator.init(android.security.keystore.KeyGenParameterSpec.Builder(
+      ALIAS, android.security.keystore.KeyProperties.PURPOSE_ENCRYPT or
+        android.security.keystore.KeyProperties.PURPOSE_DECRYPT)
+      .setKeySize(256)
+      .setBlockModes(android.security.keystore.KeyProperties.BLOCK_MODE_GCM)
+      .setEncryptionPaddings(android.security.keystore.KeyProperties.ENCRYPTION_PADDING_NONE)
+      .setRandomizedEncryptionRequired(true)
+      .build())
+    return generator.generateKey()
+  }
+
+  fun read(context: Context): String? {
+    val encrypted = try { file(context).readFully() }
+      catch (e: java.io.FileNotFoundException) { return null }
+    require(encrypted.size in (1 + IV_LENGTH + 16)..4096 &&
+      encrypted[0].toInt() == FORMAT)
+    val key = store().getKey(ALIAS, null) as? javax.crypto.SecretKey
+      ?: throw IllegalStateException("Credential encryption key unavailable")
+    val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+    cipher.init(javax.crypto.Cipher.DECRYPT_MODE, key,
+      javax.crypto.spec.GCMParameterSpec(128, encrypted.copyOfRange(1, 1 + IV_LENGTH)))
+    val plain = cipher.doFinal(encrypted, 1 + IV_LENGTH, encrypted.size - 1 - IV_LENGTH)
+    return try { plain.toString(Charsets.UTF_8).takeIf { it.isNotBlank() } }
+      finally { plain.fill(0) }
+  }
+
+  fun write(context: Context, value: String) {
+    require(value.isNotBlank() && value.length <= 512)
+    val keyStore = store()
+    val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+    try {
+      val key = (keyStore.getKey(ALIAS, null) as? javax.crypto.SecretKey) ?: createKey()
+      cipher.init(javax.crypto.Cipher.ENCRYPT_MODE, key)
+    } catch (e: java.security.InvalidKeyException) {
+      // The user has explicitly provided a replacement credential; recover
+      // from an invalidated Keystore key by creating a new encryption key.
+      keyStore.deleteEntry(ALIAS)
+      cipher.init(javax.crypto.Cipher.ENCRYPT_MODE, createKey())
+    } catch (e: java.security.UnrecoverableKeyException) {
+      keyStore.deleteEntry(ALIAS)
+      cipher.init(javax.crypto.Cipher.ENCRYPT_MODE, createKey())
+    }
+    val iv = cipher.iv
+    require(iv.size == IV_LENGTH)
+    val plain = value.toByteArray(Charsets.UTF_8)
+    val encrypted = try { cipher.doFinal(plain) } finally { plain.fill(0) }
+    val payload = byteArrayOf(FORMAT.toByte()) + iv + encrypted
+    val target = file(context)
+    val stream = target.startWrite()
+    try {
+      stream.write(payload)
+      target.finishWrite(stream)
+    } catch (e: Exception) {
+      target.failWrite(stream)
+      throw e
+    }
+    // An atomic write may report an I/O problem without throwing. Verify that
+    // the stored ciphertext actually decrypts before claiming the key is saved.
+    check(read(context) == value) { "Credential save could not be verified" }
+  }
+
+  fun forget(context: Context) {
+    val target = file(context)
+    target.delete()
+    val base = target.baseFile
+    val filesRemain = listOf(base, java.io.File(base.path + ".bak"),
+      java.io.File(base.path + ".new")).any { it.exists() }
+    // Remove the Keystore key too, rendering any leftover ciphertext useless.
+    val keyRemoved = runCatching {
+      val keyStore = store()
+      keyStore.deleteEntry(ALIAS)
+      !keyStore.containsAlias(ALIAS)
+    }.getOrDefault(false)
+    check(!filesRemain || keyRemoved) { "Credential could not be removed" }
+  }
+}
+
+// Private personal catalog. No provider keys or raw provider responses are
+// stored in this client-side queue. Cloudflare authenticates every request.
+private class CloudRequestFailure(val status: Int, message: String) : IOException(message)
+
+private suspend fun cloudRequest(path: String, token: String, body: JSONObject? = null): JSONObject =
+  withContext(Dispatchers.IO) {
+    val connection = URL(WORKER_URL + path).openConnection() as HttpURLConnection
+    try {
+      connection.instanceFollowRedirects = false
+      connection.connectTimeout = 10000
+      connection.readTimeout = 30000
+      connection.setRequestProperty("Authorization", "Bearer $token")
+      connection.setRequestProperty("Accept", "application/json")
+      if (body != null) {
+        connection.requestMethod = "POST"
+        connection.doOutput = true
+        connection.setRequestProperty("Content-Type", "application/json")
+        val bytes = body.toString().toByteArray(Charsets.UTF_8)
+        connection.setFixedLengthStreamingMode(bytes.size)
+        connection.outputStream.use { it.write(bytes) }
+      } else connection.requestMethod = "GET"
+      val code = connection.responseCode
+      val stream = if (code in 200..299) connection.inputStream else connection.errorStream
+      val output = java.io.ByteArrayOutputStream()
+      stream?.use {
+        val buffer = ByteArray(4096)
+        while (true) {
+          val n = it.read(buffer)
+          if (n < 0) break
+          if (output.size() + n > 256000) throw IOException("Database response too large.")
+          output.write(buffer, 0, n)
+        }
+      }
+      val data = runCatching { JSONObject(output.toString("UTF-8")) }.getOrNull()
+      if (code !in 200..299) {
+        val safe = when (code) {
+          401, 403 -> "Database access token rejected."
+          429 -> when (data?.optString("error")) {
+            "Initial daily Keepa discovery budget reached." -> "Daily discovery budget reached. Try after the UTC reset."
+            else -> "Waiting for Keepa allowance. Existing candidates remain usable."
+          }
+          502 -> "Keepa discovery failed. No automatic retry."
+          503 -> "Database or Keepa allowance unavailable."
+          else -> "Database request failed (HTTP $code)."
+        }
+        throw CloudRequestFailure(code, safe)
+      }
+      data ?: throw IOException("Invalid database response.")
+    } finally { connection.disconnect() }
+  }
+
+private data class CloudObservation(val asin: String, val outcome: String, val observedAt: Long,
+  val targetBuyCents: Long? = null, val verified: Boolean = false) {
+  fun json(): JSONObject = JSONObject().put("asin", asin).put("outcome", outcome)
+    .put("observedAt", observedAt).put("targetBuyCents", targetBuyCents ?: JSONObject.NULL)
+    .put("identityVerified", verified).put("packVerified", verified)
+    .put("qualifies", verified && outcome == "matched")
+}
+
+private fun cloudOutcomePriority(outcome: String): Int = when (outcome) {
+  "matched" -> 6
+  "review" -> 5
+  "near_miss" -> 4
+  "no_profit" -> 3
+  "no_supply" -> 2
+  else -> 1
+}
+
+private fun cloudValidAsin(asin: String): Boolean = asin.matches(Regex("[A-Z0-9]{10}"))
+
+private fun cloudStrictMatch(deal: ScannerDeal): Boolean {
+  val e = deal.ebay.quantityEvidence
+  val a = deal.amazon.quantityEvidence
+  return deal.matchConfidence == MatchConfidence.HIGH && deal.ebay.detailed &&
+    deal.quantityPlan == null && e.textConfirmed && a.textConfirmed &&
+    !e.conflict && !a.conflict && e.count != null && e.count == a.count &&
+    !deal.ebay.ambiguousLot && !deal.ebay.choiceListing && !deal.ebay.alternativeListing &&
+    !componentPackageRisk(deal.ebay.title) && !componentPackageRisk(deal.amazon.title) &&
+    deal.ebay.identityFacts.idKeys.intersect(deal.amazon.identityFacts.idKeys).isNotEmpty() &&
+    !manufacturerIdentityConflict(deal.ebay, deal.amazon) &&
+    !accessoryHostConflict(deal.ebay, deal.amazon) &&
+    !primaryModelConflict(deal.ebay, deal.amazon) &&
+    explicitProductVariantReason(deal.ebay, deal.amazon) == null &&
+    !explicitSaleCountConflict(deal.ebay, e.count)
+}
+
+private object CloudIntelligence {
+  private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+  private val network = Mutex()
+  private var token = ""
+  private var loaded = false
+  private val pending = linkedMapOf<String, JSONObject>()
+  private val retentionMs = 6L * 24 * 60 * 60 * 1000
+  var connected by mutableStateOf(false)
+    private set
+  var busy by mutableStateOf(false)
+    private set
+  var useCandidates by mutableStateOf(true)
+    private set
+  var autoDiscover by mutableStateOf(false)
+    private set
+  var status by mutableStateOf("Connect your private Cloudflare database.")
+    private set
+  var syncStatus by mutableStateOf("")
+    private set
+  var productCount by mutableStateOf<Int?>(null)
+    private set
+  var matchedCount by mutableStateOf(0)
+    private set
+  var watchCount by mutableStateOf(0)
+    private set
+  var keepaConfigured by mutableStateOf(false)
+    private set
+  var budgetText by mutableStateOf("")
+    private set
+  var pendingCount by mutableStateOf(0)
+    private set
+
+  private fun prefs(context: Context) = context.getSharedPreferences("FlipFinderPersonalCatalog", Context.MODE_PRIVATE)
+  private fun errorMessage(e: Exception): String =
+    if (e is CloudRequestFailure) e.message ?: "Database request failed."
+    else "Database connection unavailable. Try Refresh."
+
+  private fun checkAuthentication(e: Exception) {
+    if (e is CloudRequestFailure && e.status in listOf(401, 403)) {
+      connected = false
+      status = "Database access token rejected. Reconnect."
+    }
+  }
+  private fun discardExpired() {
+    val oldest = System.currentTimeMillis() - retentionMs
+    pending.entries.removeAll { it.value.optLong("observedAt") < oldest }
+    pendingCount = pending.size
+  }
+  private fun loadQueue(context: Context) {
+    val saved = runCatching { JSONArray(prefs(context).getString("outbox", "[]") ?: "[]") }.getOrNull() ?: JSONArray()
+    for (i in 0 until minOf(saved.length(), 5000)) {
+      val row = saved.optJSONObject(i) ?: continue
+      val asin = row.optString("asin")
+      if (cloudValidAsin(asin)) pending[asin] = row
+    }
+    discardExpired()
+  }
+  // A successful commit persists the outbox before attempting remote writes.
+  private fun saveQueue(context: Context): Boolean {
+    discardExpired()
+    while (pending.size > 5000) pending.remove(pending.keys.first())
+    pendingCount = pending.size
+    return prefs(context).edit().putString("outbox", JSONArray(pending.values.toList()).toString()).commit()
+  }
+
+  fun restore(context: Context) {
+    if (loaded) return
+    loaded = true
+    val app = context.applicationContext
+    val settings = prefs(app)
+    useCandidates = settings.getBoolean("useCandidates", true)
+    autoDiscover = settings.getBoolean("autoDiscover", false)
+    loadQueue(app)
+    busy = true
+    scope.launch {
+      try {
+        token = withContext(Dispatchers.IO) { CloudCredentialStore.read(app) }.orEmpty()
+        if (token.isNotBlank()) {
+          network.withLock { refreshLocked() }
+          flush(app)
+        }
+      } catch (e: CancellationException) { throw e }
+      catch (e: Exception) { checkAuthentication(e); status = errorMessage(e) }
+      finally { busy = false }
+    }
+  }
+
+  private fun updateStatus(data: JSONObject) {
+    check(data.optInt("personalDatabaseVersion") >= 1)
+    productCount = data.optInt("products")
+    matchedCount = data.optJSONObject("byState")?.optInt("matched") ?: 0
+    watchCount = data.optJSONObject("byState")?.optInt("watch") ?: 0
+    keepaConfigured = data.optBoolean("keepaConfigured")
+    data.optJSONObject("keepaFinderBudget")?.let {
+      budgetText = "Keepa discovery budget: ${it.optInt("reserved")}/${it.optInt("limit")} tokens reserved today"
+    }
+    connected = true
+  }
+
+  private suspend fun refreshLocked() {
+    if (token.isBlank()) return
+    updateStatus(cloudRequest("personal/status", token))
+    status = "Database connected."
+  }
+
+  fun connect(context: Context, value: String) {
+    if (busy) return
+    val secret = value.trim()
+    if (secret.length !in 20..512 || secret.any { it.code !in 33..126 }) {
+      status = "Enter the private FLIPFINDER_ACCESS_TOKEN value."
+      return
+    }
+    val app = context.applicationContext
+    busy = true
+    scope.launch {
+      try {
+        network.withLock {
+          val data = cloudRequest("personal/status", secret)
+          check(data.optInt("personalDatabaseVersion") >= 1)
+          withContext(Dispatchers.IO) { CloudCredentialStore.write(app, secret) }
+          token = secret
+          updateStatus(data)
+          status = "Database connected."
+        }
+        flush(app)
+      } catch (e: CancellationException) { throw e }
+      catch (e: Exception) { status = errorMessage(e) }
+      finally { busy = false }
+    }
+  }
+  fun refresh(context: Context) {
+    if (busy || token.isBlank()) return
+    busy = true
+    scope.launch {
+      try { network.withLock { refreshLocked() }; flush(context.applicationContext) }
+      catch (e: CancellationException) { throw e }
+      catch (e: Exception) { checkAuthentication(e); status = errorMessage(e) }
+      finally { busy = false }
+    }
+  }
+  fun disconnect(context: Context) {
+    if (busy) return
+    busy = true
+    scope.launch {
+      try {
+        network.withLock {
+          withContext(Dispatchers.IO) { CloudCredentialStore.forget(context.applicationContext) }
+          token = ""; connected = false; productCount = null; budgetText = ""
+          status = "Disconnected. Cloud records are preserved."
+        }
+      } catch (e: CancellationException) { throw e }
+      catch (e: Exception) { status = "Could not remove the stored token. Try again." }
+      finally { busy = false }
+    }
+  }
+  fun setUse(context: Context, value: Boolean) {
+    useCandidates = value
+    prefs(context).edit().putBoolean("useCandidates", value).apply()
+  }
+  fun setAuto(context: Context, value: Boolean) {
+    autoDiscover = value
+    prefs(context).edit().putBoolean("autoDiscover", value).apply()
+  }
+
+  private suspend fun discoverLocked(context: Context) {
+    val page = prefs(context).getInt("finderPage", 0).coerceIn(0, 199)
+    val body = JSONObject().put("minPriceCents", 4000).put("maxPriceCents", 20000)
+      .put("minHistoricalPriceCents", 4000).put("minMonthlySold", 10).put("page", page)
+    val data = cloudRequest("personal/discover", token, body)
+    val count = data.optJSONArray("asins")?.length() ?: 0
+    val total = data.optInt("totalResults", -1)
+    val next = if (count < 50 || page == 199 || (total >= 0 && (page + 1) * 50 >= total)) 0 else page + 1
+    prefs(context).edit().putInt("finderPage", next).apply()
+    val result = "Keepa: $count candidates · ${data.optInt("newProducts")} new"
+    budgetText = "Keepa discovery budget: ${data.optInt("budgetReserved")}/${data.optInt("budgetLimit")} tokens reserved today"
+    try { refreshLocked() }
+    catch (e: CancellationException) { throw e }
+    catch (e: Exception) { checkAuthentication(e) }
+    status = result + if (data.isNull("tokensLeft")) "" else " · ${data.optInt("tokensLeft")} tokens left"
+  }
+
+  fun discover(context: Context) {
+    if (busy || !connected || !keepaConfigured) return
+    busy = true
+    scope.launch {
+      try { network.withLock { discoverLocked(context.applicationContext) } }
+      catch (e: CancellationException) { throw e }
+      catch (e: Exception) { checkAuthentication(e); status = errorMessage(e) }
+      finally { busy = false }
+    }
+  }
+
+  suspend fun candidates(context: Context, limit: Int, discover: Boolean): List<String> {
+    if (!connected || token.isBlank() || limit <= 0) return emptyList()
+    return network.withLock {
+      if (discover && keepaConfigured && !ScanRuntime.stopRequested) {
+        try { discoverLocked(context) }
+        catch (e: CancellationException) { throw e }
+        catch (e: Exception) { checkAuthentication(e); status = errorMessage(e) }
+      }
+      if (!connected || ScanRuntime.stopRequested) return@withLock emptyList()
+      try {
+        val result = cloudRequest("personal/candidates?limit=${limit.coerceIn(1,100)}", token)
+        val rows = result.optJSONArray("candidates") ?: JSONArray()
+        (0 until rows.length()).mapNotNull { rows.optJSONObject(it)?.optString("asin") }
+          .filter(::cloudValidAsin).distinct().take(limit)
+      } catch (e: CancellationException) { throw e }
+      catch (e: Exception) { checkAuthentication(e); status = errorMessage(e); emptyList() }
+    }
+  }
+
+  // Called once at completion/stop, not every checkpoint. A replay uses the
+  // same observation timestamp and cannot increment server counts.
+  fun record(context: Context, deals: List<ScannerDeal>, criteria: ResultCriteria,
+    candidates: Map<String, Long?>, searchedWithoutMatch: Set<String>, observedAt: Long) {
+    if (!connected || token.isBlank() || observedAt <= 0L) return
+    val app = context.applicationContext
+    val rows = linkedMapOf<String, CloudObservation>()
+    fun add(row: CloudObservation) {
+      if (!cloudValidAsin(row.asin)) return
+      val prior = rows[row.asin]
+      if (prior == null || cloudOutcomePriority(row.outcome) > cloudOutcomePriority(prior.outcome))
+        rows[row.asin] = row
+    }
+    candidates.forEach { (asin, ceiling) ->
+      add(CloudObservation(asin, if (asin in searchedWithoutMatch) "no_supply" else "candidate", observedAt, ceiling))
+    }
+    val qualifying = selectResults(deals, criteria)
+      .filter { it.basis == EstimateBasis.CURRENT && it.cashSurplus > 0.0 && it.profitPerSale > 0.0 }
+      .map { it.amazon.asin to listingKey(it.ebay) }.toSet()
+    deals.filter { it.matchConfidence != MatchConfidence.LOW && it.ebay.detailed }.forEach { deal ->
+      val asin = deal.amazon.asin
+      val verified = cloudStrictMatch(deal)
+      val live = deal.pricing.lowestOffer?.let { deal.atPrice(it.totalPrice, EstimateBasis.CURRENT, it.fulfillment) }
+      val qualifies = (asin to listingKey(deal.ebay)) in qualifying
+      val outcome = when {
+        qualifies && verified -> "matched"
+        qualifies || !verified || live == null || !live.hasEstimate -> "review"
+        live.cashSurplus > 0.0 -> "near_miss"
+        else -> "no_profit"
+      }
+      add(CloudObservation(asin, outcome, observedAt, candidates[asin], verified && qualifies))
+    }
+    for (row in rows.values) {
+      val old = pending[row.asin]
+      val oldAt = old?.optLong("observedAt") ?: 0L
+      if (oldAt < row.observedAt || (oldAt == row.observedAt &&
+          cloudOutcomePriority(row.outcome) > cloudOutcomePriority(old?.optString("outcome").orEmpty())))
+        pending[row.asin] = row.json()
+    }
+    if (rows.isNotEmpty()) {
+      if (!saveQueue(app)) syncStatus = "Local database queue could not be saved."
+      else syncStatus = "${pending.size} product outcomes queued."
+      scope.launch {
+        try { flush(app) }
+        catch (e: CancellationException) { throw e }
+        catch (e: Exception) { checkAuthentication(e); syncStatus = "Sync pending · ${errorMessage(e)}" }
+      }
+    }
+  }
+
+  fun noteRecordingFailure() { syncStatus = "Some scan outcomes could not be queued. Existing cloud records are preserved." }
+
+  private suspend fun flush(context: Context): Unit = network.withLock {
+    if (!connected || token.isBlank()) return@withLock
+    discardExpired()
+    var sent = 0
+    // Limit each sync pass to 10 bounded batches; remaining rows stay on disk.
+    repeat(10) {
+      val batch = pending.values.take(50)
+      if (batch.isEmpty()) return@repeat
+      val data = cloudRequest("personal/record", token, JSONObject().put("products", JSONArray(batch)))
+      check(data.optInt("accepted") == batch.size)
+      for (row in batch) {
+        val asin = row.optString("asin")
+        if (pending[asin] === row) pending.remove(asin)
+      }
+      sent += batch.size
+      if (!saveQueue(context)) {
+        syncStatus = "Cloud received records; local queue cleanup failed."
+        return@withLock
+      }
+    }
+    if (sent > 0) {
+      syncStatus = "$sent outcomes synced · ${pending.size} pending"
+      refreshLocked()
+    }
+  }
+}
+
+@Composable
+private fun CloudIntelligencePanel(scanning: Boolean, compatible: Boolean) {
+  val context = LocalContext.current
+  var expanded by remember { mutableStateOf(false) }
+  var enterToken by remember { mutableStateOf(false) }
+  var input by remember { mutableStateOf("") }
+  LaunchedEffect(Unit) { CloudIntelligence.restore(context) }
+  val cloud = CloudIntelligence
+  val enabled = !scanning && !cloud.busy
+  FinderCard(Modifier.fillMaxWidth()) {
+    Column(Modifier.padding(horizontal = 10.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+      CompactHeader("Personal database", expanded, { expanded = !expanded },
+        if (cloud.connected) "${cloud.productCount ?: 0} products" else "Not connected")
+      if (!expanded && cloud.connected) Text(
+        if (cloud.pendingCount > 0) "${cloud.pendingCount} outcomes pending sync" else "Learns from completed scans",
+        style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+      if (expanded) {
+        Text(cloud.status, style = MaterialTheme.typography.bodySmall)
+        if (cloud.syncStatus.isNotBlank()) Text(cloud.syncStatus, style = MaterialTheme.typography.labelSmall)
+        if (cloud.connected) {
+          Text("${cloud.matchedCount} verified algorithmic matches · ${cloud.watchCount} watch candidates · ${cloud.pendingCount} pending sync",
+            style = MaterialTheme.typography.bodySmall)
+          Text("Matches are not verified sales. Cloud discovery does not establish profit.",
+            style = MaterialTheme.typography.labelSmall)
+          if (cloud.budgetText.isNotBlank()) Text(cloud.budgetText, style = MaterialTheme.typography.labelSmall)
+          CompactCheck("Prioritize due database products", cloud.useCandidates,
+            { cloud.setUse(context, it) }, enabled)
+          if (!compatible) Text("Database targets are used in automatic Amazon-first searches with all categories selected. Other searches still record results.",
+            style = MaterialTheme.typography.labelSmall)
+          CompactCheck("Discover one Keepa page at scan start", cloud.autoDiscover,
+            { cloud.setAuto(context, it) }, enabled && cloud.useCandidates && cloud.keepaConfigured)
+          Text("Keepa discovery: up to 50 ASINs; current price \$40–\$200, 90-day average new price at least \$40, estimated monthly sales 10+. Finder budget and token reserve enforced by Worker.",
+            style = MaterialTheme.typography.labelSmall)
+          OutlinedButton(onClick = { cloud.discover(context) }, enabled = enabled && cloud.keepaConfigured,
+            modifier = Modifier.fillMaxWidth()) { Text("Discover candidates") }
+          Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            TextButton(onClick = { cloud.refresh(context) }, enabled = enabled) { Text("Refresh & sync") }
+            TextButton(onClick = { cloud.disconnect(context) }, enabled = enabled) { Text("Disconnect") }
+          }
+          Text("Unattended cloud scanning is not enabled in this version.", style = MaterialTheme.typography.labelSmall)
+        } else {
+          OutlinedButton(onClick = { input = ""; enterToken = true }, enabled = enabled,
+            modifier = Modifier.fillMaxWidth()) { Text("Connect database") }
+          if (cloud.pendingCount > 0) Text("${cloud.pendingCount} outcomes retained locally.", style = MaterialTheme.typography.labelSmall)
+        }
+      }
+    }
+  }
+  if (enterToken) AlertDialog(
+    onDismissRequest = { input = ""; enterToken = false },
+    title = { Text("Connect personal database") },
+    text = { Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+      Text("Enter the FLIPFINDER_ACCESS_TOKEN you created in Cloudflare. Not your Keepa API key.")
+      OutlinedTextField(value = input, onValueChange = { input = it }, singleLine = true,
+        label = { Text("Private access token") },
+        visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
+    } },
+    confirmButton = { TextButton(onClick = { cloud.connect(context, input); input = ""; enterToken = false },
+      enabled = input.trim().length in 20..512) { Text("Connect") } },
+    dismissButton = { TextButton(onClick = { input = ""; enterToken = false }) { Text("Cancel") } }
+  )
+}
+
 // Finish a manually started request if the panel is collapsed. Reopening it
 // or changing the period uses the same session result, without another charge.
 private object KeepaHistorySession {
@@ -6392,7 +6921,9 @@ private data class ScanConfig(
   val dealTarget: Int = 0, val targetCriteria: ResultCriteria? = null, val amazonFirst: Boolean = false,
   val deliveryZip: String = DEFAULT_DELIVERY_ZIP, val usOriginOnly: Boolean = false,
   val hybridDiscovery: Boolean = false,
-  val scarcityDiscovery: Boolean = false
+  val scarcityDiscovery: Boolean = false,
+  val cloudCandidates: Boolean = false,
+  val cloudDiscovery: Boolean = false
 )
 
 // One scan per process. UI can be recreated without restarting the scan.
@@ -6423,6 +6954,9 @@ private object ScanRuntime {
     private set
   fun previouslySeen(key: String): Boolean =
     discoveryListingIdentity(key)?.let { it in knownAtScanStart } == true
+  private var cloudEconomics = linkedMapOf<String, Long?>()
+  private var cloudCheckedDeals = listOf<ScannerDeal>()
+  private var cloudSearchedWithoutMatch = emptySet<String>()
   private var activeHistoryStarted = 0L
   private var archiveCriteria: ResultCriteria? = null
   private var lastCheckpointAt = 0L
@@ -6463,7 +6997,20 @@ private object ScanRuntime {
   fun archive(context: Context, complete: Boolean = true) {
     if (activeHistoryStarted == 0L) return
     ensureHistory(context)
-    if (complete) activeHistoryStarted = 0L
+    if (complete) {
+      val started = activeHistoryStarted
+      activeHistoryStarted = 0L
+      // A normal stop, successful finish or service timeout can preserve
+      // completed evidence without claiming unsearched products failed.
+      runCatching {
+        CloudIntelligence.record(context, (scannerResults + cloudCheckedDeals).distinctBy {
+          Triple(it.amazon.asin, listingKey(it.ebay), it.quantityPlan)
+        }, archiveCriteria ?: readResultCriteria(context), cloudEconomics, cloudSearchedWithoutMatch, started)
+      }.onFailure { CloudIntelligence.noteRecordingFailure() }
+      cloudEconomics.clear()
+      cloudCheckedDeals = emptyList()
+      cloudSearchedWithoutMatch = emptySet()
+    }
     val at = System.currentTimeMillis()
     val entries = selectResults(scannerResults, archiveCriteria ?: readResultCriteria(context))
       .asReversed().mapNotNull { archiveEntry(it, at) }
@@ -6493,6 +7040,9 @@ private object ScanRuntime {
     generation++
     pending = config
     ensureHistory(context)
+    cloudEconomics = linkedMapOf()
+    cloudCheckedDeals = emptyList()
+    cloudSearchedWithoutMatch = emptySet()
     activeHistoryStarted = System.currentTimeMillis()
     knownAtScanStart = runCatching { loadKnownListingHistory(context, activeHistoryStarted) }
       .getOrDefault(emptyMap())
@@ -6661,6 +7211,9 @@ private object ScanRuntime {
     private var largerLotFunnel = ""
     private var pilotBenchmark = ""
     private val researchedTargets = mutableSetOf<String>()
+    private val cloudChosen = linkedSetOf<String>()
+    private var cloudLookupCount = 0
+    private var cloudPricedCount = 0
     private var rateRetries = 0
     private var ratePauses = 0
     private var unknownShipping = 0
@@ -6914,7 +7467,19 @@ private object ScanRuntime {
         runCatching { priceStore.close() }
         if (generation == runGeneration) { networkPaused = false; pricingStage = false }
       }
+      if (CloudIntelligence.connected && generation == runGeneration) {
+        cloudCheckedDeals = matchedRows.toList()
+        // Only a due database target with successful search coverage can be
+        // cooled down. A stopped or errored scan never marks missed supply.
+        if (!stopRequested && haltReason.isBlank() && pricingNotice.isBlank() &&
+            catalogErrors == 0 && pricingErrors == 0 && ebaySearchErrors == 0 && ebayDetailErrors == 0) {
+          val hadEvidence = (matchedRows + scannerResults).map { it.amazon.asin }.toSet()
+          cloudSearchedWithoutMatch = cloudChosen.intersect(researchedTargets) - hadEvidence
+        }
+      }
       finishSummary()
+      if (cloudLookupCount > 0)
+        searchMessage += " Personal database: $cloudLookupCount due ASIN lookups, $cloudPricedCount in price sample, ${cloudChosen.intersect(researchedTargets).size} searched."
     }
 
     private fun reverseSearchBudget(): Int = wide?.ebaySearches ?: minOf(160, maxOf(8,
@@ -6945,7 +7510,46 @@ private object ScanRuntime {
       // Distinct product families are sampled first; do not assume a product's
       // search rank or high list price is evidence of demand or profit.
       val allCatalogAsins = mutableSetOf<String>()
-      for ((index, query) in config.queries.withIndex()) {
+      // Trade at most one quarter of existing catalog lookup slots for
+      // exact due ASINs. Keep ordinary family discovery and all user filters.
+      if (config.cloudCandidates && CloudIntelligence.connected && config.queries.size > 1 &&
+          !stopRequested && haltReason.isBlank()) {
+        val slots = minOf(32, maxOf(1, config.queries.size / 4), config.queries.size - 1)
+        searchMessage = "Personal database · loading due products..."
+        val due = CloudIntelligence.candidates(context, slots, config.cloudDiscovery)
+        for (asin in due) {
+          if (stopRequested || haltReason.isNotBlank()) break
+          val label = "Personal database · exact ASIN $asin"
+          searchMessage = label
+          try {
+            amazonCatalogSearches++
+            cloudLookupCount++
+            val products = catalogLookup("amazon-search?identifier=$asin&identifierType=ASIN&details=1&limit=20", label, supply = false)
+            decodedCatalogAsins.addAll(products.map { it.asin })
+            val product = products.firstOrNull { it.asin == asin } ?: continue
+            val reason = reverseCatalogRejection(product, criteria)
+            if (reason != null) {
+              rejectedCatalog.getOrPut(reason) { mutableSetOf() }.add(asin)
+              continue
+            }
+            val keyword = reverseModelQuery(product) ?: reverseKeyword(product)
+            if (keyword.isBlank() || excludedResearchTitle(keyword)) continue
+            val category = product.mainCategoryRanks.firstOrNull()?.category.orEmpty()
+            val source = DiscoveryQuery(keyword, productCategories.firstOrNull { it.equals(category, true) } ?: "Other")
+            groups.add(listOf(ReverseCatalogCandidate(product, source)))
+            cloudChosen.add(asin)
+            allCatalogAsins.add(asin)
+          } catch (e: ScanStoppedException) { throw e }
+          catch (e: CancellationException) { throw e }
+          catch (e: Exception) {
+            catalogErrors++
+            lastError = e.message.orEmpty().take(180)
+            if (e is WorkerRequestException && e.throttled) haltReason = "Amazon catalog request allowance reached."
+          }
+        }
+      }
+      val exploratoryQueries = config.queries.take(config.queries.size - cloudLookupCount)
+      for ((index, query) in exploratoryQueries.withIndex()) {
         if (stopRequested || haltReason.isNotBlank()) break
         val label = "Amazon-first · catalog ${index + 1}/${config.queries.size}: ${query.keyword}"
         searchMessage = label
@@ -7041,7 +7645,7 @@ private object ScanRuntime {
       val supplyPreferred = (supplyRows.mapNotNull { it.relatedAsins.firstOrNull() } +
         supplyRows.mapNotNull { it.relatedAsins.getOrNull(1) }).distinct()
         .mapNotNull { candidateByAsin[it] }.take(if (wide != null) amazonCap / 3 else minOf(10, amazonCap / 4))
-      val sample = if (wide != null) {
+      val normalSample = if (wide != null) {
         val familiesFirst = balancedReverseCatalog(groups, minOf(groups.count { it.isNotEmpty() }, amazonCap))
         val occupied = (familiesFirst + supplyPreferred).map { it.product.asin }.toSet()
         val productive = groups.filter { group ->
@@ -7056,6 +7660,9 @@ private object ScanRuntime {
         learnedPriceSlots = chosen.count { it.product.asin in learnedAsins }
         chosen
       } else (supplyPreferred + baseline).distinctBy { it.product.asin }.take(amazonCap)
+      val dueSample = cloudChosen.mapNotNull { candidateByAsin[it] }.take(maxOf(1, amazonCap / 3))
+      val sample = (dueSample + normalSample).distinctBy { it.product.asin }.take(amazonCap)
+      cloudPricedCount = sample.count { it.product.asin in cloudChosen }
       val sampledAsins = sample.map { it.product.asin }.toSet()
       supplyInformedAsins = supplyPreferred.count { it.product.asin in sampledAsins }
       sampled = sample.size
@@ -7107,6 +7714,11 @@ private object ScanRuntime {
             val economics = reverseEconomics(row.product, price, config)
             if (economics == null) { noBuyingRoom++; continue }
             targets.add(ReverseTarget(row, price, economics))
+            if (CloudIntelligence.connected) {
+              val ceiling = economics.fullLotCeiling(1, 1.0)
+              cloudEconomics[asin] = if (ceiling.isFinite() && ceiling > 0.0)
+                kotlin.math.floor(ceiling * 100.0).toLong().coerceIn(0L, 100000000L) else null
+            }
           }
           if (targets.size > beforeBatch) onPricedBatch(targets.subList(beforeBatch, targets.size).toList())
           if (result.throttled) pricingNotice = "Amazon pricing throttled; only already priced ASINs were searched."
@@ -7742,6 +8354,7 @@ private object ScanRuntime {
           // bounded score so expensive products do not crowd out smaller lots.
           reverseCatalogPriority(it.product) + minOf(8.0, it.economics.ceilingPerPack / 5.0) +
             (if (config.scarcityDiscovery && it.pricing.offerCount in 1..2) 7.0 else 0.0) +
+            (if (it.product.asin in cloudChosen) 12.0 else 0.0) +
             (if (config.quantityMode && reverseHasPhysicalPack(it.product)) 3.0 else 0.0) -
             (if (it.product.asin in recentAsins) 8.0 else 0.0)
         }) else targets
@@ -10345,6 +10958,9 @@ class MainActivity : ComponentActivity() {
                     }
                   }
 
+                  CloudIntelligencePanel(scanning, automaticMode && amazonFirst &&
+                    selectedCategories.size == productCategories.size)
+
                   Button(
                     onClick = {
                       if (scanning) {
@@ -10382,7 +10998,11 @@ class MainActivity : ComponentActivity() {
                         } else {
                           if (ScanRuntime.start(context, ScanConfig(queries, limit, quantityMode, feeRate, extraCosts,
                               mode, recordHistory, if (retainLifetime) null else 365, fbaExtra, fbmExtra, autoReferralFees, adaptiveDiscovery,
-                              if (continuousTarget) targetDealCount else 0, currentCriteria, amazonFirst, deliveryZip, usOriginOnly, amazonFirst && hybridDiscovery, scarcityDiscovery))) {
+                              if (continuousTarget) targetDealCount else 0, currentCriteria, amazonFirst, deliveryZip, usOriginOnly, amazonFirst && hybridDiscovery, scarcityDiscovery,
+                              CloudIntelligence.connected && CloudIntelligence.useCandidates && mode && amazonFirst &&
+                                selectedCategories.size == productCategories.size,
+                              CloudIntelligence.connected && CloudIntelligence.useCandidates && CloudIntelligence.autoDiscover &&
+                                mode && amazonFirst && selectedCategories.size == productCategories.size))) {
                             if (Build.VERSION.SDK_INT >= 33 &&
                               context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED &&
                               !prefs.getBoolean("notificationPermissionAsked", false)) {
