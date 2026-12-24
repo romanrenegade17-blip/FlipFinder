@@ -1221,6 +1221,9 @@ private fun ScannerDeal.toSavedDeal(): Deal {
     scarcityAtScan = scarcitySignal(this))
 }
 
+private fun Deal.compositeEstimateNeedsRecheck(): Boolean =
+  quantityLabel.isNotBlank() && componentPackageRisk(name)
+
 private fun sameSavedDeal(a: Deal, b: Deal): Boolean {
   if (a.sourceKey.isNotBlank() && b.sourceKey.isNotBlank()) return a.sourceKey == b.sourceKey
   if (a.ebayUrl.isNotBlank() && b.ebayUrl.isNotBlank() && a.amazonUrl.isNotBlank() && b.amazonUrl.isNotBlank() &&
@@ -1388,6 +1391,18 @@ private fun listingKey(listing: EbayListing): String =
       normalized(listing.title) + "|" + listing.price + "|" + listing.shipping
     }
   }
+
+// Durable identity keys are separate from the short search rotation window.
+private val savedBrowseIdentity = Regex("""^v1\|([0-9]+)\|([0-9]+)(?:\|[A-Z0-9]{10})?$""")
+private val ebayIdentityUrl = Regex("""^https?://(?:[a-z0-9-]+\.)?ebay\.com/itm/(?:[^/?#]+/)?([0-9]+)(?:[/?#]|$)""", RegexOption.IGNORE_CASE)
+private val ebayVariationParam = Regex("""[?&]var=([0-9]+)(?:[&#]|$)""")
+private fun discoveryListingIdentity(key: String, url: String = ""): String? {
+  savedBrowseIdentity.matchEntire(key)?.let { return "v1|${it.groupValues[1]}|${it.groupValues[2]}" }
+  val link = url.ifBlank { key }
+  val item = ebayIdentityUrl.find(link)?.groupValues?.get(1) ?: return null
+  val variation = ebayVariationParam.find(link)?.groupValues?.get(1) ?: "0"
+  return "v1|$item|$variation"
+}
 
 // Report the original upstream status instead of hiding it behind HTTP 502.
 private class WorkerRequestException(
@@ -2154,7 +2169,30 @@ private fun dimensionedSetSizes(title: String): List<Pair<Double, Double>> =
     minOf(a, b) to maxOf(a, b)
   }.sortedWith(compareBy<Pair<Double, Double>> { it.first }.thenBy { it.second }).toList()
 
+// Named printer-ink colours identify distinct components of a retail set,
+// not interchangeable cartridges. CMY/CMYK abbreviations describe the same
+// compositions. Do not classify ordinary single-colour twin packs as kits.
+private val cartridgeKindWord = Regex("""\b(?:ink|toner|cartridges?)\b""", RegexOption.IGNORE_CASE)
+private val cartridgeColourWord = Regex("""\b(?:cyan|magenta|yellow|black|cmyk|cymk|kcmy|cmy)\b""", RegexOption.IGNORE_CASE)
+private val unknownCartridgeCombo = Regex(
+  """\b(?:multi[ -]?colou?r|colou?r|tri[ -]?colou?r)\b.{0,25}\b(?:combo|kit|bundle|set)\b|\b(?:combo|kit|bundle|set)\b.{0,25}\b(?:multi[ -]?colou?r|colou?r|tri[ -]?colou?r)\b""",
+  RegexOption.IGNORE_CASE)
+private val cartridgeOuterLot = Regex(
+  """\b(?:lots?|bulk|wholesale|cartons?|cases?)\b|\b(?:[2-9]|[1-9][0-9]+|two|three|four|five|six|seven|eight|nine|ten)\s*(?:[x×](?=\s|[0-9])\s*|[- ]\s*(?:packs|boxes|sets|kits|bundles)\b)|\b(?:packs|boxes|sets|kits|bundles)\s+of\s+(?:[2-9]|[1-9][0-9]+)\b""",
+  RegexOption.IGNORE_CASE)
+private fun cartridgeComponentColors(title: String): Set<String> =
+  cartridgeColourWord.findAll(title).flatMap { match ->
+    when (val colour = match.value.lowercase(Locale.US)) {
+      "cmy" -> sequenceOf("cyan", "magenta", "yellow")
+      "cmyk", "cymk", "kcmy" -> sequenceOf("cyan", "magenta", "yellow", "black")
+      else -> sequenceOf(colour)
+    }
+  }.toSet()
+private fun compositeCartridge(title: String): Boolean =
+  cartridgeKindWord.containsMatchIn(title) &&
+    (cartridgeComponentColors(title).size >= 2 || unknownCartridgeCombo.containsMatchIn(title))
 private fun componentKind(title: String): String? = when {
+  compositeCartridge(title) -> "composite cartridge set"
   dimensionedComponentSet(title) -> "dimensioned set"
   labelProduct.containsMatchIn(title) && !labelMachine.containsMatchIn(title) -> "labels"
   pieceSet.containsMatchIn(title) ||
@@ -2164,7 +2202,30 @@ private fun componentKind(title: String): String? = when {
 }
 private fun componentPackageRisk(title: String): Boolean = componentKind(title) != null
 private fun componentRetailLotAmbiguous(title: String): Boolean =
-  componentPackageRisk(title) && componentLotMarker.containsMatchIn(title)
+  if (compositeCartridge(title)) {
+    val colorCount = cartridgeComponentColors(title).size
+    colorCount < 2 || cartridgeOuterLot.containsMatchIn(title) ||
+      ambiguousQuantityText(title) || explicitCounts(title, includeLeading = false)
+        .any { it != 1 && it != colorCount }
+  } else componentPackageRisk(title) && componentLotMarker.containsMatchIn(title)
+
+private fun compositeCartridgeQuantity(title: String, fields: List<Int>,
+  size: String = "", description: String = ""): QuantityEvidence {
+  val colorCount = cartridgeComponentColors(title).size
+  val (described, describedConflict) = soldDescriptionCounts(description)
+  val describedOuterLot = soldQuantityPrefix.findAll(description).any { marker ->
+    cartridgeOuterLot.containsMatchIn(description.substring(marker.range.last + 1)
+      .trimStart().take(100).substringBefore(';').substringBefore('\n'))
+  }
+  val counts = fields + explicitCounts(size, includeLeading = false) + described
+  val conflict = componentRetailLotAmbiguous(title) || ambiguousQuantityText(size) ||
+    cartridgeOuterLot.containsMatchIn(size) || describedConflict || describedOuterLot ||
+    counts.any { it != 1 && it != colorCount }
+  // One retail kit, never N interchangeable cartridges. Explicit outer
+  // multi-kit lots stay blocked pending independent package-level evidence.
+  return if (conflict) QuantityEvidence(null, true)
+    else QuantityEvidence(1, textConfirmed = false)
+}
 private fun componentContentCounts(title: String): Set<Int> {
   val pattern = when (componentKind(title)) {
     "labels" -> labelContents
@@ -2393,6 +2454,13 @@ private fun explicitProductVariantReason(ebay: EbayListing, product: AmazonProdu
     if (a.kind != b.kind || dimensionedSetSizes(ebay.title) != dimensionedSetSizes(product.title))
       return "dimensioned retail set conflict"
   }
+  if (a.kind == "composite cartridge set" || b.kind == "composite cartridge set") {
+    val colorsA = cartridgeComponentColors(ebay.title)
+    val colorsB = cartridgeComponentColors(product.title)
+    if (a.kind != b.kind || colorsA.size < 2 || colorsA != colorsB ||
+        componentRetailLotAmbiguous(ebay.title) || componentRetailLotAmbiguous(product.title))
+      return "cartridge set composition or outer quantity conflict"
+  }
   if (a.kind != null && a.kind == b.kind) {
     val countA = a.contents
     val countB = b.contents
@@ -2576,6 +2644,7 @@ private fun explicitCounts(title: String, includeLeading: Boolean = true): Set<I
 }
 private fun resolveQuantityEvidence(title: String, structured: List<Int>,
   size: String = ""): QuantityEvidence {
+  if (compositeCartridge(title)) return compositeCartridgeQuantity(title, structured, size)
   if (componentPackageRisk(title))
     return QuantityEvidence(null, componentRetailLotAmbiguous(title))
   if (ambiguousQuantityText(title) || ambiguousQuantityText(size))
@@ -2614,6 +2683,7 @@ private fun normalizedAmazonCountText(text: String): String =
   }
 private fun resolveAmazonQuantityEvidence(title: String, structured: List<Int>,
   size: String = ""): QuantityEvidence {
+  if (compositeCartridge(title)) return compositeCartridgeQuantity(title, structured, size)
   if (amazonRetailCountAmbiguous(title) || amazonRetailCountAmbiguous(size))
     return QuantityEvidence(null, true)
   return resolveQuantityEvidence(normalizedAmazonCountText(title), structured,
@@ -2646,6 +2716,7 @@ private fun soldDescriptionCounts(description: String): Pair<Set<Int>, Boolean> 
 
 private fun resolveEbayQuantityEvidence(title: String, structured: List<Int>,
   size: String = "", description: String = ""): QuantityEvidence {
+  if (compositeCartridge(title)) return compositeCartridgeQuantity(title, structured, size, description)
   if (componentPackageRisk(title))
     return QuantityEvidence(null, componentRetailLotAmbiguous(title))
   if (ambiguousQuantityText(title) || ambiguousQuantityText(size))
@@ -4993,6 +5064,9 @@ fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Un
         }
       }
 
+      if (ScanRuntime.previouslySeen(listingKey(result.ebay)))
+        Text("Previously seen · listing checked again", style = MaterialTheme.typography.labelSmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant)
       val scarcity = scarcitySignal(result)
       if (scarcity.isNotBlank()) Text(scarcity, style = MaterialTheme.typography.labelSmall,
         color = Color(0xFFFBBF24))
@@ -5357,6 +5431,49 @@ private fun archiveEntry(row: ScannerDeal, timestamp: Long): ScanHistoryEntry? {
     row.amazon.rank, row.category, row.quantityPlan?.let { "${it.ebayUnits} units → ${it.sellablePacks} × ${it.amazonUnits}-pack · ${it.leftovers} leftover" }.orEmpty(),
     row.cashSurplus.takeIf { priced }, row.matchReason, row.toSavedDeal())
 }
+// Keep bounded source identities independently of the 50 visible archive rows.
+private const val KNOWN_LISTING_KEY = "knownListingHistoryV1"
+private const val KNOWN_LISTING_DAYS = 90L
+private const val KNOWN_LISTING_LIMIT = 30_000
+private fun loadKnownListingHistory(context: Context, now: Long): Map<String, Long> {
+  val known = mutableMapOf<String, Long>()
+  fun keep(key: String, url: String, at: Long) {
+    if (at !in (now - KNOWN_LISTING_DAYS * DAY_MS)..now) return
+    val identity = discoveryListingIdentity(key, url) ?: return
+    known[identity] = maxOf(known[identity] ?: 0L, at)
+  }
+  for (memory in listOf(KNOWN_LISTING_KEY, "reverseRecentListings", "recent")) {
+    val raw = discoveryPrefs(context).getString(memory, "{}") ?: "{}"
+    val data = runCatching { JSONObject(raw) }.getOrDefault(JSONObject())
+    val keys = data.keys()
+    while (keys.hasNext()) {
+      val key = keys.next()
+      keep(key, "", data.optLong(key, 0))
+    }
+  }
+  // Retained archives can predate the freshness feature. A saved deal has
+  // no reliable creation date; its presence is evidence of previous discovery,
+  // not evidence that it was checked within the last 24 hours.
+  runCatching { loadScanHistory(context) }.getOrDefault(emptyList()).forEach {
+    keep(it.key, it.ebayUrl, it.timestamp)
+  }
+  runCatching { loadDeals(context) }.getOrDefault(mutableListOf()).forEach {
+    val identity = discoveryListingIdentity(it.sourceKey, it.ebayUrl)
+    if (identity != null && identity !in known) known[identity] = now - 2 * DAY_MS
+  }
+  return known.entries.sortedByDescending { it.value }.take(KNOWN_LISTING_LIMIT)
+    .associate { it.key to it.value }
+}
+private fun persistKnownListingHistory(context: Context, checked: Collection<String>) {
+  val now = System.currentTimeMillis()
+  val history = loadKnownListingHistory(context, now).toMutableMap()
+  for (key in checked) discoveryListingIdentity(key)?.let { history[it] = now }
+  val json = JSONObject()
+  history.entries.sortedByDescending { it.value }.take(KNOWN_LISTING_LIMIT)
+    .forEach { json.put(it.key, it.value) }
+  discoveryPrefs(context).edit().putString(KNOWN_LISTING_KEY, json.toString()).apply()
+}
+
 // Older history records contain landed cost, per-pack profit and the quantity label,
 // but not the original shipping/fee split. Preserve the archived arithmetic without
 // fabricating a referral percentage. New history records keep the exact deal snapshot.
@@ -5397,6 +5514,8 @@ private fun SaveDealAction(saved: Boolean, onSave: () -> Unit) {
 @Composable
 private fun ArchivedProductCard(entry: ScanHistoryEntry, expanded: Boolean, toggle: () -> Unit,
   saved: Boolean, onSave: () -> Unit) {
+  val invalidCompositeEstimate = entry.quantity.isNotBlank() &&
+    (componentPackageRisk(entry.title) || componentPackageRisk(entry.ebayTitle))
   FinderCard(Modifier.fillMaxWidth()) {
     Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
       Row(Modifier.fillMaxWidth().clickable(onClick = toggle), verticalAlignment = Alignment.CenterVertically,
@@ -5405,8 +5524,9 @@ private fun ArchivedProductCard(entry: ScanHistoryEntry, expanded: Boolean, togg
         Column(Modifier.weight(1f)) {
           Text(entry.title, style = MaterialTheme.typography.titleSmall, maxLines = if (expanded) 5 else 2, overflow = TextOverflow.Ellipsis)
           Text("${entry.confidence} · ${entry.basis}", style = MaterialTheme.typography.labelSmall)
-          val profit = entry.profitPerPack
-          Text(profit?.let { "${money(it)} / pack" } ?: "Unpriced · no current offer",
+          val profit = entry.profitPerPack.takeUnless { invalidCompositeEstimate }
+          Text(if (invalidCompositeEstimate) "Quantity estimate needs recheck"
+            else profit?.let { "${money(it)} / pack" } ?: "Unpriced · no current offer",
             color = when { profit == null -> Color(0xFFFBBF24); profit >= 0 -> Color(0xFF4ADE80); else -> MaterialTheme.colorScheme.error },
             style = MaterialTheme.typography.titleMedium)
         }
@@ -5417,13 +5537,13 @@ private fun ArchivedProductCard(entry: ScanHistoryEntry, expanded: Boolean, togg
         HorizontalDivider()
         MetricLine("eBay with shipping", money(entry.buyingTotal))
         MetricLine("Amazon per pack", entry.sellingPerPack?.let { money(it) } ?: "Unavailable")
-        MetricLine("Margin / ROI", if (entry.margin != null && entry.roi != null) "${percent(entry.margin)} / ${percent(entry.roi)}" else "Unavailable")
+        MetricLine("Margin / ROI", if (!invalidCompositeEstimate && entry.margin != null && entry.roi != null) "${percent(entry.margin)} / ${percent(entry.roi)}" else "Unavailable")
         MetricLine("Main rank", entry.rank?.let { "#$it" } ?: "Unavailable")
         Text("ASIN: ${entry.asin} · ${entry.category}", style = MaterialTheme.typography.bodySmall)
         Text(entry.ebayTitle, style = MaterialTheme.typography.bodySmall)
         if (entry.quantity.isNotBlank()) {
           Text(entry.quantity, style = MaterialTheme.typography.bodySmall)
-          MetricLine("Cash after lot", entry.cash?.let { money(it) } ?: "Unavailable")
+          MetricLine("Cash after lot", entry.cash?.takeUnless { invalidCompositeEstimate }?.let { money(it) } ?: "Unavailable")
         }
         Text(entry.reason, style = MaterialTheme.typography.bodySmall)
         Text(if (entry.profitPerPack == null) "Archived match; no reliable price was available at scan."
@@ -5431,7 +5551,9 @@ private fun ArchivedProductCard(entry: ScanHistoryEntry, expanded: Boolean, togg
         ProductLink("Open eBay listing", entry.ebayUrl)
         ProductLink("Open Amazon product", entry.amazonUrl)
       }
-      SaveDealAction(saved, onSave)
+      if (invalidCompositeEstimate) Text("Archived composite-pack estimate may be incorrect. Rescan the exact listing before using or saving this estimate.",
+        style = MaterialTheme.typography.labelSmall, color = Color(0xFFFBBF24))
+      else SaveDealAction(saved, onSave)
     }
   }
 }
@@ -6297,6 +6419,10 @@ private object ScanRuntime {
   var history by mutableStateOf(listOf<ScanHistoryEntry>())
     private set
   private var historyLoaded = false
+  var knownAtScanStart by mutableStateOf(emptyMap<String, Long>())
+    private set
+  fun previouslySeen(key: String): Boolean =
+    discoveryListingIdentity(key)?.let { it in knownAtScanStart } == true
   private var activeHistoryStarted = 0L
   private var archiveCriteria: ResultCriteria? = null
   private var lastCheckpointAt = 0L
@@ -6346,6 +6472,7 @@ private object ScanRuntime {
       runCatching { persistScanHistory(context, history) }.onFailure {
         searchMessage += " Product history could not be saved."
       }
+      runCatching { persistKnownListingHistory(context, entries.map { it.key }) }
     }
     MarketUi.revision++
   }
@@ -6367,6 +6494,8 @@ private object ScanRuntime {
     pending = config
     ensureHistory(context)
     activeHistoryStarted = System.currentTimeMillis()
+    knownAtScanStart = runCatching { loadKnownListingHistory(context, activeHistoryStarted) }
+      .getOrDefault(emptyMap())
     archiveCriteria = config.targetCriteria
     lastCheckpointAt = 0L
     compactReverseSummary = ""
@@ -6564,13 +6693,17 @@ private object ScanRuntime {
     private val diagnostics = ReverseDiagnostics()
     private val summaryKeys = mutableSetOf<String>()
     private val checkedKeys = mutableSetOf<String>()
+    private val verifiedListingKeys = mutableSetOf<String>()
     private val skippedKeys = mutableSetOf<String>()
     private val economicSkippedKeys = mutableSetOf<String>()
     private val processedAsins = mutableSetOf<String>()
     private val recentAsins = if (config.automatic && config.adaptiveDiscovery)
       reverseRecentAsins(context, System.currentTimeMillis()) else mutableMapOf<String, Long>()
-    private val recentReverseListings = if (wide != null)
-      reverseRecentAsins(context, System.currentTimeMillis(), "reverseRecentListings") else emptyMap<String, Long>()
+    private val recentReverseListings = if (wide != null) {
+      val now = System.currentTimeMillis()
+      reverseRecentAsins(context, now, "reverseRecentListings") +
+        ScanRuntime.knownAtScanStart.filterValues { it in (now - DAY_MS)..now }
+    } else emptyMap<String, Long>()
     private val matchedKeys = mutableSetOf<String>()
     private val matchedRows = mutableListOf<ScannerDeal>()
     private val learned = mutableListOf<ScanCandidate>()
@@ -6777,6 +6910,7 @@ private object ScanRuntime {
             saveReverseRecentAsins(context, recentReverseListings, checkedKeys, "reverseRecentListings")
           }
         }
+        runCatching { persistKnownListingHistory(context, verifiedListingKeys) }
         runCatching { priceStore.close() }
         if (generation == runGeneration) { networkPaused = false; pricingStage = false }
       }
@@ -7535,6 +7669,7 @@ private object ScanRuntime {
       }
       checked++
       scannedCount = checked
+      verifiedListingKeys.add(key)
       if (reverseUnconfirmedCount(summary) && !listing.quantityEvidence.conflict &&
           listing.quantityEvidence.textConfirmed && (listing.quantityEvidence.count ?: 0) > 1)
         diagnostics.recoveredDetailCounts.add(key)
@@ -8357,12 +8492,12 @@ private object ScanRuntime {
         (if (pricingNotice.isNotBlank()) "$pricingNotice\n" else "") +
         "${quantityMatched.size} quantity matches · ${uniquePositive.size} positive full-lot matches" +
         (if (hybridEnabled) "\nHybrid supply: $supplySearches searches · $supplyIdentityHits medium/high identity hits · $supplyQualified qualifying" else "") +
-        (wide?.let { "\nWide coverage: $amazonCatalogSearches/${it.catalogFamilies} families · $ebayQueries/${it.ebaySearches} searches · $searchedTargetCount Amazon targets searched\nExact identity: $identityLaneSearches searches · $identityLanePromising promising summary hits\nNewly checked qualifying: ${qualified.count { it !in recentReverseListings }} · previously checked: ${qualified.count { it in recentReverseListings }}\nOverlap: $prefetchedReused primary pages reused · $learnedPriceSlots learned ASIN slots" } ?: "")
+        (wide?.let { "\nWide coverage: $amazonCatalogSearches/${it.catalogFamilies} families · $ebayQueries/${it.ebaySearches} searches · $searchedTargetCount Amazon targets searched\nExact identity: $identityLaneSearches searches · $identityLanePromising promising summary hits\nFirst seen in retained history: ${qualified.count { !ScanRuntime.previouslySeen(it) }} qualifying · previously seen: ${qualified.count { ScanRuntime.previouslySeen(it) }}\nOverlap: $prefetchedReused primary pages reused · $learnedPriceSlots learned ASIN slots" } ?: "")
       searchMessage = (if (stopRequested) "Scan stopped." else if (haltReason.isNotBlank()) "Scan ended early: $haltReason" else "Scan finished.") +
         " $scanDirection · $amazonCatalogSearches initial catalog searches, $eligibleCatalog eligible unique ASINs, $sampled sampled ($priceBatches pricing batches), " +
         "$pricedAsins live offers, $withoutOffer without a current offer, $noBuyingRoom without buying room. " +
         hybridSummary + scarcitySummary +
-        (wide?.let { "Wide budget: ${it.catalogFamilies} catalog families, ${it.initialPrices} initial ASINs ($initialRequested requested), ${it.ebaySearches} eBay search pages, ${it.supplySearches} supply pages, ${it.supplyDetails} supply checks, ${it.supplyLookups} targeted catalog lookups, ${it.followUpPrices} follow-up ASINs. Additional pages: $deeperSearches/${it.additionalPages}, $deeperPromising promising summary hits (pages selected from profit evidence or multiple credible recovery candidates). Exact identity lane: $identityLaneSearches searches ($identityLaneBarcodeSearches barcode, $identityLaneModelSearches model), $identityLanePromising promising summary hits, $exactRecoverySelected exact-ID detail recovery checks selected. Freshness: ${checkedKeys.count { it !in recentReverseListings }} newly checked listings, ${qualified.count { it !in recentReverseListings }} newly checked qualifying, ${qualified.count { it in recentReverseListings }} previously checked qualifying (24h, builds history from this version). Overlap: $prefetchedSearches primary pages prefetched, $prefetchedReused consumed during complete-catalog screening (${prefetchMs / 1000}s lane duration); $learnedPriceSlots ASINs from learned profitable families. " } ?: "") +
+        (wide?.let { "Wide budget: ${it.catalogFamilies} catalog families, ${it.initialPrices} initial ASINs ($initialRequested requested), ${it.ebaySearches} eBay search pages, ${it.supplySearches} supply pages, ${it.supplyDetails} supply checks, ${it.supplyLookups} targeted catalog lookups, ${it.followUpPrices} follow-up ASINs. Additional pages: $deeperSearches/${it.additionalPages}, $deeperPromising promising summary hits (pages selected from profit evidence or multiple credible recovery candidates). Exact identity lane: $identityLaneSearches searches ($identityLaneBarcodeSearches barcode, $identityLaneModelSearches model), $identityLanePromising promising summary hits, $exactRecoverySelected exact-ID detail recovery checks selected. Freshness: ${verifiedListingKeys.count { !ScanRuntime.previouslySeen(it) }} verified listings first seen in retained history, ${qualified.count { !ScanRuntime.previouslySeen(it) }} qualifying first seen, ${qualified.count { ScanRuntime.previouslySeen(it) }} previously seen qualifying (90-day bounded history plus saved/archived listings; 24h search rotation). Overlap: $prefetchedSearches primary pages prefetched, $prefetchedReused consumed during complete-catalog screening (${prefetchMs / 1000}s lane duration); $learnedPriceSlots ASINs from learned profitable families. " } ?: "") +
         (if (!stopRequested && haltReason.isBlank()) "Stage time (s): catalog/pricing ${catalogStageMs / 1000}, " +
           (if (hybridEnabled) "supply ${supplyStageMs / 1000} (parallel stages overlap), " else "") +
           "reverse search ${reverseSearchMs / 1000}, verification ${reverseVerifyMs / 1000}, follow-up ${followUpMs / 1000}" +
@@ -8443,6 +8578,7 @@ private object ScanRuntime {
       if (targetMode) config.targetCriteria?.let { targetQualified = qualifyingTargetCount(scannerResults, it) }
     }
     val priceStore = PriceObservationStore(context)
+    val verifiedListingKeys = mutableSetOf<String>()
     val recentListings = if (config.automatic) readRecentListings(context, System.currentTimeMillis()) else mutableMapOf<String, Long>()
     val discoveredPages = mutableListOf<DiscoveredPage>()
     val coverage = linkedMapOf<String, Int>()
@@ -8691,6 +8827,7 @@ private object ScanRuntime {
               quotaEbayRequest(quota, "eBay detail") { fetchEbayDetails(listing, config.deliveryZip) }
             }
             detailSuccesses++
+            verifiedListingKeys.add(candidateKey)
           } catch (e: ScanStoppedException) {
             break
           } catch (e: CancellationException) {
@@ -8964,6 +9101,7 @@ private object ScanRuntime {
     } finally {
       runCatching { refreshTarget() }
       if (config.automatic) runCatching { saveDiscoveryMemory(context, discoveredPages, recentListings) }
+      runCatching { persistKnownListingHistory(context, verifiedListingKeys) }
       runCatching { priceStore.close() }
       if (generation == runGeneration) {
         networkPaused = false
@@ -10798,14 +10936,14 @@ class MainActivity : ComponentActivity() {
                   // -----------------------------------------------------
                   CompactHeader("Dashboard", dashboardExpanded, { dashboardExpanded = !dashboardExpanded }, "${savedDeals.size} deals")
                   if (dashboardExpanded) {
-                  val pricedDeals = savedDeals.filter { it.estimateAvailable }
+                  val pricedDeals = savedDeals.filter { it.estimateAvailable && !it.compositeEstimateNeedsRecheck() }
                   val totalProfit = pricedDeals.sumOf { it.profit }
                   val averageProfit = if (pricedDeals.isNotEmpty()) totalProfit / pricedDeals.size else 0.0
                   val bestDeal = pricedDeals.maxByOrNull { it.profit }
                   Card {
                     Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                       Text("Saved deals: ${savedDeals.size}")
-                      if (pricedDeals.size < savedDeals.size) Text("${savedDeals.size - pricedDeals.size} unpriced watching deals excluded from profit estimates.")
+                      if (pricedDeals.size < savedDeals.size) Text("${savedDeals.size - pricedDeals.size} unpriced or quantity-review deals excluded from profit estimates.")
                       Text("Average estimated profit: ${money(averageProfit)}")
                       Text("Potential total profit: ${money(totalProfit)}")
                       Text("Best deal: ${bestDeal?.name ?: "None"}")
@@ -10824,11 +10962,12 @@ class MainActivity : ComponentActivity() {
                       "Score", "Status", "eBay URL", "Amazon URL", "Notes")
                       .joinToString(",") { csvCell(it) }
                     val rows = savedDeals.joinToString("\n") { d ->
-                      listOf(d.name, d.category, d.ebayPrice.toString(), if (d.estimateAvailable) d.amazonPrice.toString() else "",
-                        d.shipping.toString(), if (d.estimateAvailable) d.feePercent.toString() else "", if (d.estimateAvailable) d.otherCosts.toString() else "",
-                        if (d.estimateAvailable) "%.2f".format(Locale.US, d.profit) else "", if (d.estimateAvailable) "%.2f".format(Locale.US, d.margin) else "",
-                        if (d.estimateAvailable) "%.2f".format(Locale.US, d.roi) else "", if (d.estimateAvailable) d.score.toString() else "", d.status,
-                        d.ebayUrl, d.amazonUrl, d.notes).joinToString(",") { csvCell(it) }
+                      val usableEstimate = d.estimateAvailable && !d.compositeEstimateNeedsRecheck()
+                      listOf(d.name, d.category, d.ebayPrice.toString(), if (usableEstimate) d.amazonPrice.toString() else "",
+                        d.shipping.toString(), if (usableEstimate) d.feePercent.toString() else "", if (usableEstimate) d.otherCosts.toString() else "",
+                        if (usableEstimate) "%.2f".format(Locale.US, d.profit) else "", if (usableEstimate) "%.2f".format(Locale.US, d.margin) else "",
+                        if (usableEstimate) "%.2f".format(Locale.US, d.roi) else "", if (usableEstimate) d.score.toString() else "", d.status,
+                        d.ebayUrl, d.amazonUrl, d.notes + if (d.compositeEstimateNeedsRecheck()) "\nComposite quantity estimate requires recheck." else "").joinToString(",") { csvCell(it) }
                     }
                     csvContent = header + "\n" + rows
                     csvLauncher.launch("FlipFinder_Deals.csv")
@@ -10875,7 +11014,9 @@ class MainActivity : ComponentActivity() {
                           }
                         }
                         if (deal.scarcityAtScan.isNotBlank()) Text(deal.scarcityAtScan + " · at scan", color = Color(0xFFFBBF24), style = MaterialTheme.typography.labelSmall)
-                        if (deal.estimateAvailable) {
+                        if (deal.compositeEstimateNeedsRecheck())
+                          Text("Old composite quantity estimate · recheck exact listing", color = Color(0xFFFBBF24))
+                        else if (deal.estimateAvailable) {
                           DetailLine(if (deal.quantityLabel.isNotBlank()) "Net / Amazon pack" else "Estimated net profit", money(deal.profit), true,
                             if (deal.profit > 0) Color(0xFF4ADE80) else MaterialTheme.colorScheme.error)
                           Text("Margin ${percent(deal.margin)} · ROI ${percent(deal.roi)}", style = MaterialTheme.typography.bodySmall)
@@ -10887,13 +11028,14 @@ class MainActivity : ComponentActivity() {
                           }
                           Column(Modifier.weight(1f).background(MaterialTheme.colorScheme.surfaceContainerLowest, MaterialTheme.shapes.small).padding(9.dp)) {
                             Text("Amazon · saved price", style = MaterialTheme.typography.labelMedium)
-                            Text(if (deal.estimateAvailable) money(deal.amazonPrice) else "Unavailable", style = MaterialTheme.typography.titleMedium)
+                            Text(if (deal.estimateAvailable && !deal.compositeEstimateNeedsRecheck()) money(deal.amazonPrice) else "Unavailable", style = MaterialTheme.typography.titleMedium)
                           }
                         }
                         if (deal.quantityLabel.isNotBlank()) {
                           Text(deal.quantityLabel, style = MaterialTheme.typography.labelSmall)
                           deal.lotCostAtScan?.let { DetailLine("Full lot cost at scan", money(it)) }
-                          deal.lotCashAtScan?.let { DetailLine("Full lot cash at scan", money(it), color = if (it > 0) Color(0xFF4ADE80) else MaterialTheme.colorScheme.error) }
+                          if (!deal.compositeEstimateNeedsRecheck())
+                            deal.lotCashAtScan?.let { DetailLine("Full lot cash at scan", money(it), color = if (it > 0) Color(0xFF4ADE80) else MaterialTheme.colorScheme.error) }
                           Text("Packaging review required", style = MaterialTheme.typography.labelSmall, color = Color(0xFFFBBF24))
                         }
                         CompactHeader("Deal details", detailsOpen, { detailsOpen = !detailsOpen })
@@ -11112,7 +11254,7 @@ class MainActivity : ComponentActivity() {
             "results" -> "Current results will be removed. Saved deals, search history and discovery memory will be kept."
             "history" -> "Archived product results will be removed. Current results, price observations, saved deals and discovery memory will be kept."
             "amazonSearch" -> "The search keywords and current Amazon product results will be cleared. Your calculator, saved deals, search history and Keepa connection will be kept."
-            "discovery" -> "Keyword rotation, exploration pages and recent listing memory will reset. Existing results, price history and saved deals will be kept."
+            "discovery" -> "Keyword rotation, exploration pages and discovery memory will reset. Retained search history and saved deals can still identify previously seen listings. Existing results and price history will be kept."
             else -> "All locally recorded or imported price and rank observations will be erased. Saved deals and search history will be kept. Historical opportunities will be removed from current results."
           }
           AlertDialog(onDismissRequest = {
