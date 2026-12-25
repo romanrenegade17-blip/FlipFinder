@@ -711,6 +711,14 @@ data class QuantityPlan(val ebayUnits: Int, val amazonUnits: Int) {
   val leftovers: Int get() = ebayUnits % amazonUnits
 }
 
+data class ListingDetailEvidence(
+  val sellerDescriptionPresent: Boolean = false,
+  val statedLotCount: Int? = null,
+  val individuallyBoxedClaim: Boolean = false,
+  val capacitiesMl: Set<Double> = emptySet(),
+  val spf: Set<String> = emptySet()
+)
+
 data class EbayListing(
   val title: String,
   val price: Double,
@@ -744,7 +752,8 @@ data class EbayListing(
   val availability: String = "",
   val material: String = "",
   val reportedPackHints: List<Int> = emptyList(),
-  val capturedComponentAbsence: Set<String> = emptySet()
+  val capturedComponentAbsence: Set<String> = emptySet(),
+  val sellerDetail: ListingDetailEvidence = ListingDetailEvidence()
 ) {
   internal val identityFacts by lazy { IdentityFacts(title, brand, model, models, identifiers, size) }
   internal val titleCounts by lazy { explicitCounts(title) }
@@ -1777,10 +1786,23 @@ private fun ebayReportedPackCounts(item: JSONObject): List<Int> {
     listOfNotNull(item.optInt("lotSize", 0).takeIf { it > 0 })
 }
 
-private fun ebayQuantityEvidence(item: JSONObject, title: String): QuantityEvidence {
+// Browse getItem can return the full HTML seller description. Convert it to
+// bounded plain text without loading links, styles, images or scripts.
+private fun ebaySellerDescription(item: JSONObject): String {
+  val raw = item.optString("description", "").takeUnless { it.equals("null", true) }.orEmpty()
+  if (raw.isBlank()) return ""
+  val cleaned = raw.take(64_000).replace(Regex("""(?is)<(?:script|style)\b[^>]*>.*?</(?:script|style)>"""), " ")
+  return if (Regex("""<[/!]?[a-zA-Z][^>]*>|&(?:nbsp|amp|lt|gt|quot|#\d+);""").containsMatchIn(cleaned))
+    android.text.Html.fromHtml(cleaned, android.text.Html.FROM_HTML_MODE_LEGACY).toString().take(48_000)
+  else cleaned.take(48_000)
+}
+private fun ebayDetailText(item: JSONObject, full: String): String =
+  listOf(item.optString("shortDescription", "").take(4000), full).filter { it.isNotBlank() }.distinct().joinToString("\n")
+
+private fun ebayQuantityEvidence(item: JSONObject, title: String,
+  description: String = item.optString("shortDescription", "")): QuantityEvidence {
   // Structured fields alone remain only a clue, never confirmation of a lot.
-  return resolveEbayQuantityEvidence(title, ebayReportedPackCounts(item), firstAspect(item, "Size"),
-    item.optString("shortDescription", ""))
+  return resolveEbayQuantityEvidence(title, ebayReportedPackCounts(item), firstAspect(item, "Size"), description)
 }
 
 private suspend fun fetchEbayDetails(listing: EbayListing,
@@ -1830,7 +1852,12 @@ private suspend fun fetchEbayDetails(listing: EbayListing,
   val brand = root.optString("brand", "").takeIf { knownValue(it).isNotBlank() }
     ?: firstAspect(root, "Brand").ifBlank { listing.brand }
   val ids = (ebayIdentifiers(root) + listing.identifiers).distinct()
-  val freshQuantity = ebayQuantityEvidence(root, title)
+  val completeSellerText = ebaySellerDescription(root)
+  val detailText = ebayDetailText(root, completeSellerText)
+  val freshQuantity = ebayQuantityEvidence(root, title, detailText)
+  val sellerEvidence = parseListingDetailEvidence(completeSellerText).let {
+    if (root.optString("description", "").length > 48_000) it.copy(individuallyBoxedClaim = false) else it
+  }
   val mergedQuantity = if (strictFresh) freshQuantity
     else mergeQuantityEvidence(listing.quantityEvidence, freshQuantity)
   // A summary can be stale. A multi-unit estimate must still be supported
@@ -1861,21 +1888,23 @@ private suspend fun fetchEbayDetails(listing: EbayListing,
     size = firstAspect(root, "Size").ifBlank { listing.size },
     material = firstAspect(root, "Material").ifBlank { listing.material },
     reportedPackHints = ebayReportedPackCounts(root).filter { it in 2..999 }.distinct(),
-    capturedComponentAbsence = componentAbsenceEvidence(title, root.optString("shortDescription", "")) +
+    sellerDetail = sellerEvidence,
+    capturedComponentAbsence = componentAbsenceEvidence(title, detailText) +
       (if (strictFresh) emptySet() else listing.capturedComponentAbsence + listing.componentEvidence),
     choiceListing = listing.choiceListing || choiceListing(title) ||
-      choiceListing(root.optString("shortDescription", "")) || modelConflict ||
+      choiceListing(detailText) || modelConflict ||
       (root.optString("itemGroupType", "").equals("SELLER_DEFINED_VARIATIONS", true) &&
         listing.listingId.endsWith("|0")) ||
       (knownValue(brand).isNotBlank() && listing.identityFacts.brandKey.isNotBlank() &&
         knownValue(brand) != listing.identityFacts.brandKey),
     alternativeListing = listing.alternativeListing || alternativeListing(title, brand) ||
-      alternativeListing(root.optString("shortDescription", ""), brand, evaluateReference = false),
+      alternativeListing(detailText, brand, evaluateReference = false),
     detailed = true,
     restricted = listing.restricted || root.optBoolean("adultOnly", false) || excludedResearchTitle(title),
     quantityEvidence = verifiedQuantity,
     ambiguousLot = listing.ambiguousLot || mixedLot.containsMatchIn(title) ||
-      mixedLot.containsMatchIn(root.optString("shortDescription", ""))
+      mixedLot.containsMatchIn(root.optString("shortDescription", "")) ||
+      explicitMixedDescription.containsMatchIn(completeSellerText)
   )
 }
 
@@ -2331,6 +2360,22 @@ private fun explicitVariantMeasures(text: String): Map<String, Set<Double>> {
 private fun equivalentVariantMeasure(a: Double, b: Double): Boolean =
   kotlin.math.abs(a - b) <= maxOf(a, b) * 0.01 + 0.000001
 
+private fun matchingCapacitySets(a: Set<Double>, b: Set<Double>): Boolean =
+  a.isNotEmpty() && b.isNotEmpty() &&
+    a.all { x -> b.any { y -> equivalentVariantMeasure(x, y) } } &&
+    b.all { y -> a.any { x -> equivalentVariantMeasure(x, y) } }
+
+private fun equivalentPureCapacitySize(first: String, second: String): Boolean {
+  fun pure(text: String): Set<Double> {
+    val clean = normalizedMeasurementText(text)
+    val remainder = variantMeasurement.replace(clean, "").replace(Regex("""[\s,./()\-]+"""), "")
+    if (remainder.isNotEmpty()) return emptySet()
+    val measures = explicitVariantMeasures(text)
+    return if (measures.keys == setOf("capacity")) measures["capacity"].orEmpty() else emptySet()
+  }
+  return matchingCapacitySets(pure(first), pure(second))
+}
+
 private fun measurementConflictReason(first: Map<String, Set<Double>>, second: Map<String, Set<Double>>): String? {
   for (kind in first.keys.intersect(second.keys)) {
     val left = first.getValue(kind)
@@ -2596,6 +2641,9 @@ private fun explicitProductVariantReason(ebay: EbayListing, product: AmazonProdu
   measurementConflictReason(a.titleMeasures, b.titleMeasures)?.let { return it }
   measurementConflictReason(a.sizeMeasures, b.sizeMeasures)?.let { return it }
   measurementConflictReason(a.combinedMeasures, b.combinedMeasures)?.let { return it }
+  val spfA = explicitSpf(ebay.title + " " + ebay.size) + ebay.sellerDetail.spf
+  val spfB = explicitSpf(product.title + " " + product.size)
+  if (spfA.isNotEmpty() && spfB.isNotEmpty() && spfA != spfB) return "SPF specification conflict"
   if (materialConflict(ebay.title, product.title, ebay.material, product.material)) return "material conflict"
   if (a.roles.isNotEmpty() && b.roles.isNotEmpty() && a.roles.intersect(b.roles).isEmpty())
     return "product type conflict"
@@ -2847,9 +2895,37 @@ private val soldQuantityPrefix = Regex(
 
 // A description can mention another pack size or a printer model. Only an
 // explicit statement of what the buyer receives supplies quantity evidence.
+private val descriptionLotStatement = Regex(
+  """(?:^|[\n.!?]\s*|\bdescription\s*:\s*)\s*(?:this\s+is\s+a\s+)?((?:lot|pack|bundle|set|case|box)\s+of\s+(?:$QUANTITY_TOKEN)\b[^\n.!?;]{0,100})""",
+  RegexOption.IGNORE_CASE)
+private val descriptionCountChoice = Regex(
+  """\b(?:lot|pack|bundle|set)\s+of\s+(?:$QUANTITY_TOKEN)\s*(?:[-–—]|to\s+|or\s+|/|and\s+)(?:$QUANTITY_TOKEN)\b""",
+  RegexOption.IGNORE_CASE)
+private val explicitMixedDescription = Regex(
+  """\b(?:mixed\s+lots?|assorted\s+(?:shades?|colors?|colours?|scents?|sizes?|flavou?rs?|models?)|different\s+(?:shades?|colors?|colours?|scents?|sizes?|flavou?rs?|models?)|not\s+identical)\b""",
+  RegexOption.IGNORE_CASE)
+private val sellerBoxClaim = Regex(
+  """\b(?:each\s+(?:item|unit|bottle|jar|tube)?\s*(?:is\s+)?(?:factory[- ]?)?sealed\s+(?:in\s+)?(?:its\s+own\s+)?original\s+(?:retail\s+)?(?:box|packaging)|(?:individually|separately)\s+(?:factory[- ]?)?sealed\s+in\s+(?:their\s+)?(?:original|retail)\s+(?:boxes|packaging)|sealed[, ]+in\s+(?:their\s+)?original\s+(?:retail\s+)?boxes|all\s+(?:$QUANTITY_TOKEN\s+)?(?:are\s+)?(?:factory[- ]?)?sealed\s+in\s+(?:their\s+)?original\s+boxes)\b""",
+  RegexOption.IGNORE_CASE)
+private val sellerBoxDisqualifier = Regex(
+  """\b(?:unsealed|opened|open[- ]box|used|tester|sample\s+size|travel\s+size|refill\s+only|repackaged|not\s+(?:factory[- ]?)?sealed|no\s+(?:original\s+)?boxes?|without\s+(?:original\s+)?(?:box|packaging)|expired|only\s+(?:one|1|two|2)\s+(?:item|unit|bottle|box)s?)\b""",
+  RegexOption.IGNORE_CASE)
+private val perUnitStatement = Regex(
+  """\b(?:each|per\s+(?:unit|bottle|jar|tube|item))\b""", RegexOption.IGNORE_CASE)
+private val spfForward = Regex("""\bspf\s*([1-9][0-9]{0,2})(\+)?(?![0-9])""", RegexOption.IGNORE_CASE)
+private val spfReverse = Regex("""\b([1-9][0-9]{0,2})(\+)?\s+spf\b""", RegexOption.IGNORE_CASE)
+private fun explicitSpf(text: String): Set<String> =
+  (spfForward.findAll(text) + spfReverse.findAll(text)).map { it.groupValues[1] + it.groupValues[2] }.toSet()
+
 private fun soldDescriptionCounts(description: String): Pair<Set<Int>, Boolean> {
   val found = mutableSetOf<Int>()
-  var ambiguous = false
+  var ambiguous = descriptionCountChoice.containsMatchIn(description)
+  for (m in descriptionLotStatement.findAll(description)) {
+    val clause = m.groupValues[1]
+    if (ambiguousQuantityText(clause)) ambiguous = true
+    val explicit = explicitCounts(clause, includeLeading = false)
+    found.addAll(explicit)
+  }
   for (marker in soldQuantityPrefix.findAll(description)) {
     val tail = description.substring(marker.range.last + 1).trimStart().take(100)
       .substringBefore(';').substringBefore('\n')
@@ -2863,6 +2939,20 @@ private fun soldDescriptionCounts(description: String): Pair<Set<Int>, Boolean> 
     }
   }
   return found to ambiguous
+}
+
+private fun parseListingDetailEvidence(fullDescription: String): ListingDetailEvidence {
+  if (fullDescription.isBlank()) return ListingDetailEvidence()
+  val (counts, ambiguous) = soldDescriptionCounts(fullDescription)
+  val lot = counts.singleOrNull()?.takeUnless { ambiguous }
+  val capacities = explicitVariantMeasures(fullDescription)["capacity"].orEmpty()
+  // Seller wording is corroboration, not authentication. Require an actual
+  // sale count, per-unit measurement, and explicit individual retail packaging.
+  val boxed = lot != null && lot > 1 && perUnitStatement.containsMatchIn(fullDescription) &&
+    capacities.isNotEmpty() && sellerBoxClaim.containsMatchIn(fullDescription) &&
+    !sellerBoxDisqualifier.containsMatchIn(fullDescription) && !mixedLot.containsMatchIn(fullDescription) &&
+    !explicitMixedDescription.containsMatchIn(fullDescription)
+  return ListingDetailEvidence(true, lot, boxed, capacities, explicitSpf(fullDescription))
 }
 
 private fun resolveEbayQuantityEvidence(title: String, structured: List<Int>,
@@ -3227,7 +3317,8 @@ private fun variantConflict(ebay: EbayListing, product: AmazonProduct,
       knownValue(a) != knownValue(b)
   val sizeA = if (allowQuantityDifference) stripQuantity(ebay.size, removeLeading = false) else ebay.size
   val sizeB = if (allowQuantityDifference) stripQuantity(product.size, removeLeading = false) else product.size
-  if (conflict(ebay.color, product.color) || conflict(sizeA, sizeB)) return true
+  if (conflict(ebay.color, product.color) ||
+      (conflict(sizeA, sizeB) && !equivalentPureCapacitySize(sizeA, sizeB))) return true
   val a = if (allowQuantityDifference) ebay.identityFacts.neutral else ebay.title
   val b = if (allowQuantityDifference) product.identityFacts.neutral else product.title
   val ignoredPackaging = if (allowQuantityDifference) setOf("lot") else emptySet()
@@ -3409,7 +3500,29 @@ private fun findConfidentMatch(ebay: EbayListing, products: List<AmazonProduct>,
   return best
 }
 
-// A distinct, review-only match path: never weaken normal barcode/variant matching.
+// A narrow corroboration path: never weaken normal barcode/variant matching.
+private fun corroboratedBoxedCosmeticLot(ebay: EbayListing, product: AmazonProduct, units: Int): Boolean {
+  val detail = ebay.sellerDetail
+  if (!detail.individuallyBoxedClaim || detail.statedLotCount != units ||
+      explicitCounts(ebay.title, includeLeading = false) != setOf(units) ||
+      product.explicitPhysicalPackCount() != 1 || !isFactoryNew(ebay)) return false
+  val brandA = ebay.identityFacts.brandKey
+  if (brandA.isBlank() || brandA != product.identityFacts.brandKey ||
+      !titleNamesBrand(ebay.title, ebay.brand) || !titleNamesBrand(product.title, product.brand)) return false
+  val kind = Regex("""\b(?:foundation|moisturi[sz]er|sunscreen|face\s+cream|skin\s+cream)\b""", RegexOption.IGNORE_CASE)
+  if (!kind.containsMatchIn(ebay.title) || !kind.containsMatchIn(product.title)) return false
+  val a = ebay.identityFacts.titleMeasures["capacity"].orEmpty()
+  val b = product.identityFacts.titleMeasures["capacity"].orEmpty()
+  if (!matchingCapacitySets(a, b) || !matchingCapacitySets(detail.capacitiesMl, b)) return false
+  val spfA = explicitSpf(ebay.title)
+  val spfB = explicitSpf(product.title)
+  if (spfA.size != 1 || spfA != spfB || detail.spf != spfB) return false
+  // Seller description must not override contradictory single-unit barcodes.
+  if (ebay.identifiers.isNotEmpty() && product.identifiers.isNotEmpty() &&
+      ebay.identifiers.intersect(product.identifiers.toSet()).isEmpty()) return false
+  return true
+}
+
 private fun findQuantityMatches(ebay: EbayListing, products: List<AmazonProduct>,
   onReject: ((AmazonProduct, String) -> Unit)? = null): List<Match> {
   fun reject(product: AmazonProduct, reason: String): Match? {
@@ -3469,7 +3582,10 @@ private fun findQuantityMatches(ebay: EbayListing, products: List<AmazonProduct>
     // Similar (but unequal) titles remain low; packaging still needs review.
     val strongTitle = exactBrand && wordsA == wordsB && shared >= 4 &&
       sizesA == sizesB && (ebay.identifiers.isEmpty() || p.identifiers.isEmpty() || sameBarcode)
+    val corroboratedBoxedLot = !suffixReview && titleIdentity && exactBrand &&
+      corroboratedBoxedCosmeticLot(ebay, p, units)
     val explanation = when {
+      corroboratedBoxedLot -> "Brand, unit volume, SPF and seller-stated individually boxed lot agree; verify original packaging and authenticity"
       catalogUnit -> "Catalog-backed pack identifiers match individual unit; Amazon retail packaging not verified"
       suffixReview -> "Possible pack-size SKU suffix; unverified model difference (review only)"
       strongIdentity -> "Brand and model/barcode evidence match"
@@ -3477,7 +3593,7 @@ private fun findQuantityMatches(ebay: EbayListing, products: List<AmazonProduct>
       else -> "Similar quantity-neutral title and brand"
     }
     Match(p, "$explanation; verify identical units and retail packaging",
-      if (suffixReview) MatchConfidence.LOW else if (catalogUnit || strongIdentity || strongTitle) MatchConfidence.MEDIUM else MatchConfidence.LOW,
+      if (suffixReview) MatchConfidence.LOW else if (catalogUnit || strongIdentity || strongTitle || corroboratedBoxedLot) MatchConfidence.MEDIUM else MatchConfidence.LOW,
       similarity + coverage + (if (catalogUnit || strongIdentity) 3.0 else 0.0), QuantityPlan(units, pack))
   }.sortedWith(compareByDescending<Match> { it.confidence.priority }.thenByDescending { it.score })
   // Price distinct ASINs even if they share a pack size. Prefer diversity first,
@@ -4087,6 +4203,12 @@ private fun ebayRecheckProblem(original: EbayListing, fresh: EbayListing): Strin
       (original.quantityEvidence.textConfirmed && !fresh.quantityEvidence.textConfirmed) ||
       !original.condition.equals(fresh.condition, true))
     return "Listing details changed since the scan. Rescan before relying on this estimate."
+  if (original.sellerDetail.individuallyBoxedClaim &&
+      (!fresh.sellerDetail.individuallyBoxedClaim ||
+       original.sellerDetail.statedLotCount != fresh.sellerDetail.statedLotCount ||
+       original.sellerDetail.spf != fresh.sellerDetail.spf ||
+       !matchingCapacitySets(original.sellerDetail.capacitiesMl, fresh.sellerDetail.capacitiesMl)))
+    return "Seller retail packaging or unit evidence changed. Rescan before relying on this estimate."
   if (original.shipping == null || original.importCost == null ||
       feeCents(original.price) != feeCents(fresh.price) ||
       feeCents(original.shipping) != feeCents(fresh.shipping) ||
@@ -4274,12 +4396,34 @@ private fun observedDrops(events: List<MarketEvent>): Int =
 
 // Read-only historical market data. The credential is encrypted in private
 // local storage; returned series stay in memory, with no automatic recording.
+private data class KeepaMarketplaceOffer(
+  val sellerId: String,
+  val channel: String,
+  val condition: Int,
+  val price: Double?,
+  val shipping: Double?,
+  val listedAtSnapshot: Boolean,
+  val firstRecorded: Long?,
+  val lastSeen: Long?,
+  val stock: Int?,
+  val stockObservedAt: Long?,
+  val purchaseLimit: Boolean,
+  val shippable: Boolean?,
+  val preorder: Boolean
+) {
+  val total: Double? get() = if (price != null && shipping != null) price + shipping else null
+}
 private data class KeepaHistory(
   val events: List<MarketEvent>,
   val updatedAt: Long?,
   val offersUpdatedAt: Long?,
   val tokensLeft: Int?,
-  val categoryKnown: Boolean
+  val categoryKnown: Boolean,
+  val marketplaceOffers: List<KeepaMarketplaceOffer>,
+  val offerSnapshotKnown: Boolean,
+  val offerRefreshSuccessful: Boolean?,
+  val stockRequested: Boolean,
+  val monthlyBought: Int?
 )
 private class KeepaReadFailure(val publicMessage: String, val tokens: Int? = null,
   val retryMs: Long = 0L) : Exception(publicMessage)
@@ -4292,7 +4436,52 @@ private fun keepaTimestamp(minutes: Long, now: Long): Long? {
 
 // A product request returns change points, not daily snapshots. US prices are
 // cents; merchant-fulfilled prices are triples with shipping in cents.
-private fun decodeKeepaHistory(root: JSONObject, asin: String, now: Long): KeepaHistory {
+private fun decodeKeepaMarketplaceOffers(product: JSONObject, now: Long): List<KeepaMarketplaceOffer> {
+  val offers = product.optJSONArray("offers") ?: return emptyList()
+  val order = product.optJSONArray("liveOffersOrder")
+  val activeIndices = if (order == null) emptyList() else
+    (0 until order.length()).map { order.optInt(it, -1) }.filter { it in 0 until offers.length() }.distinct()
+  val active = activeIndices.toSet()
+  // First the recorded active snapshot, then past observations by the latest
+  // provider lastSeen. Never label historical entries current by price alone.
+  val past = (0 until offers.length()).filterNot { it in active }
+    .sortedByDescending { offers.optJSONObject(it)?.optLong("lastSeen", -1L) ?: -1L }
+  return (activeIndices + past.take(100)).mapNotNull { index ->
+    val offer = offers.optJSONObject(index) ?: return@mapNotNull null
+    val prices = offer.optJSONArray("offerCSV")
+    val validPrices = prices?.takeIf { it.length() >= 3 && it.length() % 3 == 0 }
+    val lastPriceTime = validPrices?.let { keepaTimestamp(it.optLong(it.length()-3,-1L), now) }
+    val price = if (lastPriceTime != null) validPrices?.let { it.optLong(it.length()-2,-2L) }
+      ?.takeIf { it > 0 }?.div(100.0) else null
+    val shipping = if (lastPriceTime != null) validPrices?.let { it.optLong(it.length()-1,-2L) }
+      ?.takeIf { it >= 0 }?.div(100.0) else null
+    val first = validPrices?.let { csv ->
+      (0 until csv.length() step 3).mapNotNull { i -> keepaTimestamp(csv.optLong(i,-1L),now) }.minOrNull()
+    }
+    val stockCsv = offer.optJSONArray("stockCSV")?.takeIf { it.length() >= 2 && it.length() % 2 == 0 }
+    val stockPoint = stockCsv?.let { keepaTimestamp(it.optLong(it.length()-2,-1L),now) }
+    val stock = if (stockPoint != null) stockCsv?.let { it.optInt(it.length()-1,-1) }?.takeIf { it >= 0 } else null
+    val stockObserved = stockPoint
+    val limits = offer.optJSONArray("stockLimit")
+    val limit = if (limits != null && limits.length() % 2 == 0 && stockObserved != null)
+      (0 until limits.length() step 2).mapNotNull { i ->
+        keepaTimestamp(limits.optLong(i,-1L),now)?.takeIf { it <= stockObserved }?.let { it to limits.optInt(i+1,-1) }
+      }.maxByOrNull { it.first }?.second == 1 else false
+    val channel = when {
+      offer.optBoolean("isAmazon") -> "Amazon"
+      !offer.has("isFBA") || offer.isNull("isFBA") -> "Unknown"
+      offer.optBoolean("isFBA") -> "FBA"
+      else -> "FBM"
+    }
+    val seller = offer.optString("sellerId","").takeUnless { it == "null" }.orEmpty()
+    KeepaMarketplaceOffer(seller,channel,offer.optInt("condition",0),price,shipping,index in active,
+      first,keepaTimestamp(offer.optLong("lastSeen",-1L),now),stock,stockObserved,limit,
+      if (offer.has("isShippable") && !offer.isNull("isShippable")) offer.optBoolean("isShippable") else null,
+      offer.optBoolean("isPreorder"))
+  }
+}
+
+private fun decodeKeepaHistory(root: JSONObject, asin: String, now: Long, stockRequested: Boolean = false): KeepaHistory {
   val products = root.optJSONArray("products") ?: JSONArray()
   val product = (0 until products.length()).asSequence().mapNotNull { products.optJSONObject(it) }
     .firstOrNull { it.optString("asin").equals(asin, true) && it.optInt("domainId", 1) == 1 }
@@ -4351,20 +4540,30 @@ private fun decodeKeepaHistory(root: JSONObject, asin: String, now: Long): Keepa
     if (through != null && through > last.timestamp) result.add(last.copy(timestamp = through))
   }
   return KeepaHistory(result, updated, offersUpdated, root.optInt("tokensLeft", -1).takeIf { it >= 0 },
-    categories.any { it.second.isNotBlank() } || latestCategory.isNotBlank())
+    categories.any { it.second.isNotBlank() } || latestCategory.isNotBlank(),
+    decodeKeepaMarketplaceOffers(product,now),
+    product.optJSONArray("liveOffersOrder")?.let { order ->
+      val returned = product.optJSONArray("offers")
+      (0 until order.length()).all { i ->
+        returned?.optJSONObject(order.optInt(i,-1)) != null
+      }
+    } ?: (product.optBoolean("offersSuccessful") && product.has("liveOffersOrder") && product.isNull("liveOffersOrder")),
+    if (product.has("offersSuccessful") && !product.isNull("offersSuccessful")) product.optBoolean("offersSuccessful") else null,
+    stockRequested,product.optInt("monthlySold",-1).takeIf { it > 0 })
 }
 
-private suspend fun requestKeepaHistory(asin: String, key: String): KeepaHistory =
+private suspend fun requestKeepaHistory(asin: String, key: String, stock: Boolean = false,
+  refresh: Boolean = false): KeepaHistory =
   withContext(Dispatchers.IO) {
     val encodedKey = URLEncoder.encode(key, "UTF-8")
     val address = URL("https://api.keepa.com/product?key=$encodedKey&domain=1&asin=$asin" +
-      "&history=1&offers=20&update=168")
+      "&history=1&offers=20&update=${if (refresh) 1 else 168}" + (if (stock) "&stock=1" else ""))
     val connection = address.openConnection() as HttpURLConnection
     try {
       connection.instanceFollowRedirects = false
       connection.requestMethod = "GET"
       connection.connectTimeout = 15_000
-      connection.readTimeout = 45_000
+      connection.readTimeout = if (stock) 75_000 else 45_000
       connection.setRequestProperty("Accept-Encoding", "gzip")
       val status = connection.responseCode
       val input = if (status == 200) connection.inputStream else connection.errorStream
@@ -4389,7 +4588,7 @@ private suspend fun requestKeepaHistory(asin: String, key: String): KeepaHistory
       if (status == 401 || status == 403) throw KeepaReadFailure("Keepa did not authorize this key.", tokens)
       if (status != 200 || root.has("error") && !root.isNull("error"))
         throw KeepaReadFailure("Keepa history unavailable (HTTP $status).", tokens)
-      decodeKeepaHistory(root, asin, System.currentTimeMillis())
+      decodeKeepaHistory(root, asin, System.currentTimeMillis(), stock)
     } finally { connection.disconnect() }
   }
 
@@ -5343,11 +5542,12 @@ private object KeepaHistorySession {
     credential = value.trim()
     connected = credential.isNotBlank()
   }
-  fun load(rawAsin: String, force: Boolean = false) {
+  fun load(rawAsin: String, force: Boolean = false, stock: Boolean = false) {
     val asin = rawAsin.uppercase(Locale.US)
     if (!connected || !asin.matches(Regex("[A-Z0-9]{10}")) ||
       loading[asin] == true || !force && (histories.containsKey(asin) || errors.containsKey(asin))) return
     val key = credential
+    val includeStock = stock
     val generation = version
     if (SystemClock.elapsedRealtime() < retryAfter) {
       errors[asin] = "Keepa is refilling its token allowance. Try again shortly."
@@ -5361,7 +5561,7 @@ private object KeepaHistorySession {
         val history = lock.withLock {
           if (SystemClock.elapsedRealtime() < retryAfter)
             throw KeepaReadFailure("Keepa is refilling its token allowance. Try again shortly.")
-          requestKeepaHistory(asin, key)
+          requestKeepaHistory(asin, key, includeStock, refresh = force)
         }
         if (version == generation) {
           histories[asin] = history
@@ -5748,16 +5948,7 @@ private fun ReturnedOfferCards(pricing: AmazonPriceResult) {
         val rating = offer.feedbackPercent?.let { "${percent(it)} positive" +
           (offer.feedbackCount?.let { n -> " ($n ratings)" } ?: "") } ?: "rating unavailable"
         Text("New · $rating",style=MaterialTheme.typography.labelSmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
-        HorizontalDivider()
-        Row(Modifier.fillMaxWidth(), horizontalArrangement=Arrangement.spacedBy(6.dp)) {
-          for (label in listOf("Stock","Lifetime sold","30D sold")) {
-            Column(Modifier.weight(1f)) {
-              Text(label,style=MaterialTheme.typography.labelSmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
-              Text("—",style=MaterialTheme.typography.titleMedium)
-            }
-          }
-        }
-        Text("First seen: — · Observed: ${timeLabel(pricing.observedAt)}",
+        Text("Observed: ${timeLabel(pricing.observedAt)}",
           style=MaterialTheme.typography.labelSmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
       }
     }
@@ -5766,7 +5957,7 @@ private fun ReturnedOfferCards(pricing: AmazonPriceResult) {
 
 @Composable
 private fun ReturnedOfferNotice() {
-  Text("— = unavailable. This feed returns selected offers, not every seller; stock and sales are not supplied.",
+  Text("Amazon pricing snapshot returns selected offers, not every seller. It does not supply seller stock or sales.",
     style=MaterialTheme.typography.labelSmall)
 }
 
@@ -5824,6 +6015,145 @@ private fun ManualHistory(product: AmazonProduct, defaultPeriod: HistoryPeriod) 
   KeepaHistoryPanel(product, period)
 }
 
+private fun keepaOfferCondition(code: Int): String = when (code) {
+  1 -> "New"
+  2 -> "Used · Like new"
+  3 -> "Used · Very good"
+  4 -> "Used · Good"
+  5 -> "Used · Acceptable"
+  6 -> "Refurbished"
+  7, 8, 9, 10 -> "Collectible"
+  11 -> "Rental"
+  else -> "Condition unknown"
+}
+
+@Composable
+private fun KeepaMarketplaceCard(offer: KeepaMarketplaceOffer) {
+  val color = MarketKind.values().firstOrNull { it.label == offer.channel }?.color
+    ?: MaterialTheme.colorScheme.onSurfaceVariant
+  Surface(color = MaterialTheme.colorScheme.surface, shape = MaterialTheme.shapes.medium,
+    modifier = Modifier.fillMaxWidth()) {
+    Column(Modifier.padding(9.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+      Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(if (offer.channel == "Amazon") "Amazon" else offer.sellerId.ifBlank { "Seller unavailable" },
+          modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleSmall,
+          maxLines = 2, overflow = TextOverflow.Ellipsis)
+        Surface(color = color.copy(alpha = 0.13f), shape = MaterialTheme.shapes.small) {
+          Text(offer.channel, color = color, style = MaterialTheme.typography.labelMedium,
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp))
+        }
+        Text(offer.total?.let { money(it) } ?: offer.price?.let { money(it) + " + ship?" } ?: "Price unavailable",
+          color = color, style = MaterialTheme.typography.titleMedium)
+      }
+      val availability = when {
+        offer.preorder -> " · preorder"
+        offer.shippable == false -> " · shipping unavailable"
+        else -> ""
+      }
+      Text(keepaOfferCondition(offer.condition) + availability, style = MaterialTheme.typography.labelSmall)
+      if (offer.stock != null) {
+        DetailLine(if (offer.purchaseLimit) "Purchase limit" else "Stock estimate", offer.stock.toString())
+        offer.stockObservedAt?.let { Text("Stock observed: ${timeLabel(it)}", style = MaterialTheme.typography.labelSmall) }
+      }
+      offer.firstRecorded?.let { Text("First recorded: ${timeLabel(it)}", style = MaterialTheme.typography.labelSmall) }
+      Text("Last seen: " + (offer.lastSeen?.let { timeLabel(it) } ?: "Unavailable"),
+        style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+  }
+}
+
+@Composable
+private fun HistoricalOffersPanel(result: ScannerDeal) {
+  val asin = result.amazon.asin.uppercase(Locale.US)
+  val context = LocalContext.current
+  val generation = KeepaHistorySession.version
+  val history = KeepaHistorySession.histories[asin]
+  val loading = KeepaHistorySession.loading[asin] == true
+  val error = KeepaHistorySession.errors[asin]
+  var keyDialog by remember { mutableStateOf(false) }
+  var showPast by rememberSaveable(asin) { mutableStateOf(false) }
+  LaunchedEffect(Unit) { KeepaHistorySession.restore(context) }
+  LaunchedEffect(asin, generation) { KeepaHistorySession.load(asin) }
+
+  if (!KeepaHistorySession.storageInitialized || KeepaHistorySession.storageBusy) {
+    LinearProgressIndicator(Modifier.fillMaxWidth())
+    Text("Checking saved Keepa key…", style = MaterialTheme.typography.labelSmall)
+  } else if (!KeepaHistorySession.connected) {
+    Text("Connect Keepa for marketplace sellers and offer history.", style = MaterialTheme.typography.bodySmall)
+    if (KeepaHistorySession.storageMessage.isNotBlank()) Text(KeepaHistorySession.storageMessage,
+      color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelSmall)
+    OutlinedButton(onClick = { keyDialog = true }) { Text("Connect Keepa") }
+  } else {
+    Text("Keepa · Amazon US" + (KeepaHistorySession.tokensLeft?.let { " · $it tokens left" } ?: ""),
+      style = MaterialTheme.typography.labelMedium)
+    if (loading) {
+      LinearProgressIndicator(Modifier.fillMaxWidth())
+      Text("Loading marketplace offers…", style = MaterialTheme.typography.labelSmall)
+    }
+    if (error != null) Text(error, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+    if (history != null) {
+      val current = history.marketplaceOffers.filter { it.listedAtSnapshot }
+      val past = history.marketplaceOffers.filterNot { it.listedAtSnapshot }
+      val snapshotLabel = if (history.offerSnapshotKnown) "${current.size} last recorded offers"
+        else "Current offer snapshot unavailable"
+      Text(snapshotLabel + (history.offersUpdatedAt?.let { " · ${timeLabel(it)}" } ?: ""),
+        style = MaterialTheme.typography.labelMedium)
+      if (history.offerRefreshSuccessful == false)
+        Text("Keepa could not refresh offers. Entries may be historical.", color = Color(0xFFFBBF24),
+          style = MaterialTheme.typography.labelSmall)
+      history.monthlyBought?.let { Text("Amazon monthly bought: $it+ · product-level",
+        style = MaterialTheme.typography.labelSmall) }
+      if (history.offerSnapshotKnown && current.isNotEmpty()) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+          for (kind in listOf(MarketKind.AMAZON, MarketKind.FBA, MarketKind.FBM))
+            Text("${kind.label} (${current.count { it.channel == kind.label }})", color = kind.color,
+              style = MaterialTheme.typography.labelMedium)
+        }
+      }
+      if (past.isNotEmpty())
+        CompactCheck("Show earlier recorded offers (${past.size})", showPast, { showPast = it })
+      val displayed = if (showPast) current + past else current
+      if (displayed.isNotEmpty()) {
+        // Header and controls stay visible; only the seller cards scroll.
+        key(asin, showPast) {
+          OfferScrollViewport(300.dp) {
+            current.forEach { KeepaMarketplaceCard(it) }
+            if (showPast && past.isNotEmpty()) {
+              Text("Earlier records · not confirmed active", style = MaterialTheme.typography.labelMedium,
+                color = Color(0xFFFBBF24))
+              past.forEach { KeepaMarketplaceCard(it) }
+            }
+          }
+        }
+      } else Text(if (history.offerSnapshotKnown) "No offers in Keepa's last recorded snapshot."
+        else "Keepa did not return a current offer list.", style = MaterialTheme.typography.bodySmall)
+      if (history.stockRequested && current.none { it.stock != null })
+        Text("No stock estimates were returned for these offers.", style = MaterialTheme.typography.labelSmall)
+      Text("Offer observations may be cached; Keepa may omit sellers. Stock is estimated and seller sales are not supplied.",
+        style = MaterialTheme.typography.labelSmall)
+    }
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+      OutlinedButton(onClick = { KeepaHistorySession.load(asin, true) },
+        enabled = !loading, modifier = Modifier.weight(1f)) { Text("Refresh offers") }
+      OutlinedButton(onClick = { KeepaHistorySession.load(asin, true, stock = true) },
+        enabled = !loading, modifier = Modifier.weight(1f)) {
+        Text(if (history?.stockRequested == true) "Refresh stock" else "Load stock")
+      }
+    }
+    Text("Graph and Offers share one cached request. Refresh may use tokens; stock can cost up to 2 extra tokens.",
+      style = MaterialTheme.typography.labelSmall)
+  }
+  // Always preserve a separately labelled scan snapshot if Keepa has no
+  // recorded active list. Do not merge unrelated observations as live data.
+  if (history == null || !history.offerSnapshotKnown || history.marketplaceOffers.none { it.listedAtSnapshot } ||
+      history.offerRefreshSuccessful == false) {
+    HorizontalDivider()
+    Text("Amazon scan snapshot", style = MaterialTheme.typography.titleSmall)
+    ReturnedOffers(result.pricing, compact = false)
+  }
+  if (keyDialog) KeepaKeyDialog { keyDialog = false }
+}
+
 @Composable
 private fun PriceHistoryPanel(result: ScannerDeal, defaultPeriod: HistoryPeriod) {
   var selectedTab by rememberSaveable(result.amazon.asin) { mutableStateOf(0) }
@@ -5833,7 +6163,7 @@ private fun PriceHistoryPanel(result: ScannerDeal, defaultPeriod: HistoryPeriod)
       Tab(selected = selectedTab == 0, onClick = { selectedTab = 0 },
         text = { Text("Graph") })
       Tab(selected = selectedTab == 1, onClick = { selectedTab = 1 },
-        text = { Text("Offers (${result.pricing.offerCount})") })
+        text = { Text("Offers") })
     }
   }
   when (selectedTab) {
@@ -5841,7 +6171,7 @@ private fun PriceHistoryPanel(result: ScannerDeal, defaultPeriod: HistoryPeriod)
       ManualHistory(result.amazon, defaultPeriod)
     }
     1 -> tabState.SaveableStateProvider("offers") {
-      ReturnedOffers(result.pricing, compact = true)
+      HistoricalOffersPanel(result)
     }
   }
 }
@@ -6054,7 +6384,10 @@ fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Un
         Text("${plan.ebayUnits} units → ${plan.sellablePacks} potential Amazon packs" +
           (if (plan.leftovers > 0) " · ${plan.leftovers} leftover" else ""),
           style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Medium)
-        Text("Retail packaging not verified · may require repackaging",
+        Text(if (result.ebay.sellerDetail.individuallyBoxedClaim &&
+            result.ebay.sellerDetail.statedLotCount == plan.ebayUnits && plan.amazonUnits == 1)
+          "Seller claims sealed original boxes · verify before resale" else
+          "Retail packaging not verified · may require repackaging",
           color = Color(0xFFFBBF24), style = MaterialTheme.typography.labelSmall)
         if (result.hasEstimate) DetailLine("Cash after full lot cost", money(result.cashSurplus),
           color = if (result.cashSurplus < 0) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface)
@@ -7008,6 +7341,8 @@ private class ReverseDiagnostics {
   val summaryUnknownCounts = mutableSetOf<String>()
   val summaryCountHints = mutableSetOf<String>()
   val recoveredDetailCounts = mutableSetOf<String>()
+  val sellerDescriptionDetails = mutableSetOf<String>()
+  val sellerCorroboratedLots = mutableSetOf<String>()
   val summaryCountConflicts = mutableSetOf<String>()
   val weakPromisingIdentity = mutableSetOf<String>()
   val incompatiblePackSkipped = mutableSetOf<String>()
@@ -7049,7 +7384,8 @@ private class ReverseDiagnostics {
       map.entries.sortedByDescending { it.value }.joinToString(" · ") { "${it.key}: ${it.value}" }
     return "Diagnostics (assigned Amazon target; counts are per listing within each stage): " +
       "summary count unconfirmed ${summaryUnknownCounts.size} (${summaryCountHints.size} with bulk clues), " +
-      "${recoveredDetailCounts.size} multi-unit counts confirmed in detail text, conflicting count ${summaryCountConflicts.size}, " +
+      "${recoveredDetailCounts.size} previously unknown multi-unit counts recovered, ${sellerDescriptionDetails.size} full seller descriptions read, " +
+      "${sellerCorroboratedLots.size} seller-described multi-unit lots corroborated; conflicting count ${summaryCountConflicts.size}, " +
       "${summaryLargerLots.size} explicitly larger-lot summaries; ${weakPromisingIdentity.size} economically plausible summaries demoted by identity screen; ${checkedTargetAsins.size} distinct target ASINs checked. " +
       "Detail outcomes: ${counts(terminal)}. " +
       "Regular identity rejections when no priced match: ${counts(regularReasons)}. " +
@@ -8800,6 +9136,10 @@ private object ScanRuntime {
       if (reverseUnconfirmedCount(summary) && !listing.quantityEvidence.conflict &&
           listing.quantityEvidence.textConfirmed && (listing.quantityEvidence.count ?: 0) > 1)
         diagnostics.recoveredDetailCounts.add(key)
+      if (listing.sellerDetail.sellerDescriptionPresent) diagnostics.sellerDescriptionDetails.add(key)
+      if (!listing.quantityEvidence.conflict && (listing.quantityEvidence.count ?: 0) > 1 &&
+          listing.sellerDetail.statedLotCount == listing.quantityEvidence.count)
+        diagnostics.sellerCorroboratedLots.add(key)
       rejectionMemory?.rememberDetail(summary, listing)
       val unsuitableDetail = when {
         hardComponentReason(listing.componentEvidence) != null -> hardComponentReason(listing.componentEvidence)
