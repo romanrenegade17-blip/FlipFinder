@@ -4670,6 +4670,22 @@ private fun cloudStrictMatch(deal: ScannerDeal): Boolean {
     !explicitSaleCountConflict(deal.ebay, e.count)
 }
 
+private val cloudDiscoveryLabels = linkedMapOf(
+  "auto" to "Auto mix (recommended)",
+  "low_competition" to "Low competition",
+  "balanced" to "Balanced demand",
+  "scarcity" to "Scarcity",
+  "multipack" to "Multi-pack signals"
+)
+private val cloudDiscoveryRotation = listOf("low_competition", "balanced", "scarcity", "multipack")
+private fun cloudDiscoveryDescription(key: String): String = when (key) {
+  "low_competition" -> "New price \$40–\$250; 90-day average at least \$40; estimated monthly sales 10+; 1–5 new offers; 90-day average offers at most 8; Amazon out of stock at least 50% of 90 days."
+  "balanced" -> "New price \$40–\$200; 90-day average at least \$40; estimated monthly sales 20+; 1–12 new offers; 90-day average offers at most 15."
+  "scarcity" -> "New price \$40–\$300; 90-day average at least \$35; estimated monthly sales 5+; 1–3 new offers; new-offer stock gaps at least 20% of 90 days."
+  "multipack" -> "New price \$25–\$200; 90-day average at least \$25; estimated monthly sales 10+; 1–12 new offers; 90-day average offers at most 15; catalog package quantity 2+. Not proof of sellable pack size."
+  else -> "Rotates low competition, balanced demand, scarcity and multi-pack signals, one page per discovery. Each strategy has its own page cursor."
+}
+
 private object CloudIntelligence {
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
   private val network = Mutex()
@@ -4685,6 +4701,15 @@ private object CloudIntelligence {
     private set
   var autoDiscover by mutableStateOf(false)
     private set
+  var discoveryStrategy by mutableStateOf("auto")
+    private set
+  var discoverySummary by mutableStateOf("")
+    private set
+  fun updateDiscoveryStrategy(context: Context, value: String) {
+    if (value !in cloudDiscoveryLabels) return
+    discoveryStrategy = value
+    prefs(context).edit().putString("discoveryStrategy", value).apply()
+  }
   var databaseOnly by mutableStateOf(false)
     private set
   fun updateDatabaseOnlyMode(value: Boolean) {
@@ -4766,6 +4791,7 @@ private object CloudIntelligence {
     val settings = prefs(app)
     useCandidates = settings.getBoolean("useCandidates", true)
     autoDiscover = settings.getBoolean("autoDiscover", false)
+    discoveryStrategy = settings.getString("discoveryStrategy", "auto")?.takeIf { it in cloudDiscoveryLabels } ?: "auto"
     loadQueue(app)
     busy = true
     scope.launch {
@@ -4797,6 +4823,12 @@ private object CloudIntelligence {
         "$tracked prior-match targets · $trackedDue due for replenishment\n" +
         "$repeated products with consecutive misses" + waiting
     } ?: ""
+    discoverySummary = if (databaseVersion >= 4) data.optJSONObject("discoveryProfiles")?.let { profiles ->
+      val due = data.optJSONObject("learning")?.optInt("guided_due") ?: 0
+      "$due guided candidates due · " + cloudDiscoveryRotation.joinToString(" · ") { key ->
+        "${cloudDiscoveryLabels[key]} ${profiles.optInt(key)}"
+      }
+    }.orEmpty() else ""
     outcomeSummary = data.optJSONObject("byOutcome")?.let { outcomes ->
       "${outcomes.optInt("no_supply")} no matching supply · ${outcomes.optInt("no_profit")} no profit · " +
         "${outcomes.optInt("near_miss")} near miss · ${outcomes.optInt("review")} review"
@@ -4932,15 +4964,28 @@ private object CloudIntelligence {
   }
 
   private suspend fun discoverLocked(context: Context) {
-    val page = prefs(context).getInt("finderPage", 0).coerceIn(0, 199)
-    val body = JSONObject().put("minPriceCents", 4000).put("maxPriceCents", 20000)
-      .put("minHistoricalPriceCents", 4000).put("minMonthlySold", 10).put("page", page)
+    val settings = prefs(context)
+    val guided = databaseVersion >= 4
+    val auto = guided && discoveryStrategy == "auto"
+    val rotation = settings.getInt("finderStrategyIndex", 0).coerceIn(0, cloudDiscoveryRotation.lastIndex)
+    val key = if (!guided) "legacy" else if (auto) cloudDiscoveryRotation[rotation] else discoveryStrategy
+    val pageKey = if (guided) "finderPage_$key" else "finderPage"
+    val page = settings.getInt(pageKey, 0).coerceIn(0, 199)
+    val body = JSONObject().put("page", page)
+    if (guided) body.put("strategy", key)
+    else body.put("minPriceCents", 4000).put("maxPriceCents", 20000)
+      .put("minHistoricalPriceCents", 4000).put("minMonthlySold", 10)
     val data = cloudRequest("personal/discover", token, body)
     val count = data.optJSONArray("asins")?.length() ?: 0
     val total = data.optInt("totalResults", -1)
-    val next = if (count < 50 || page == 199 || (total >= 0 && (page + 1) * 50 >= total)) 0 else page + 1
-    prefs(context).edit().putInt("finderPage", next).apply()
-    val result = "Keepa: $count candidates · ${data.optInt("newProducts")} new"
+    val fallback = if (count < 50 || page == 199 || (total >= 0 && (page + 1) * 50 >= total)) 0 else page + 1
+    val next = data.optInt("nextPage", fallback).coerceIn(0, 199)
+    if (guided) check(data.optString("strategy") == key) { "Discovery strategy response did not match." }
+    val edit = settings.edit().putInt(pageKey, next)
+    if (auto) edit.putInt("finderStrategyIndex", (rotation + 1) % cloudDiscoveryRotation.size)
+    edit.apply()
+    val profile = if (guided) " · ${cloudDiscoveryLabels[key]}" else ""
+    val result = "Keepa$profile: $count candidates · ${data.optInt("newProducts")} new"
     budgetText = "Keepa discovery budget: ${data.optInt("budgetReserved")}/${data.optInt("budgetLimit")} tokens reserved today"
     try { refreshLocked() }
     catch (e: CancellationException) { throw e }
@@ -5157,8 +5202,20 @@ private fun CloudIntelligencePanel(scanning: Boolean, compatible: Boolean) {
             style = MaterialTheme.typography.labelSmall)
           CompactCheck("Discover one Keepa page at scan start", cloud.autoDiscover,
             { cloud.setAuto(context, it) }, enabled && cloud.useCandidates && cloud.keepaConfigured && !cloud.databaseOnly)
+          if (cloud.databaseVersion >= 4) {
+            Text("Discovery strategy", style = MaterialTheme.typography.labelMedium)
+            CompactDropdown(cloud.discoveryStrategy, cloudDiscoveryLabels.keys.toList(),
+              { cloud.updateDiscoveryStrategy(context, it) }, label = { cloudDiscoveryLabels[it] ?: it },
+              enabled = enabled && cloud.keepaConfigured)
+            Text(cloudDiscoveryDescription(cloud.discoveryStrategy), style = MaterialTheme.typography.labelSmall)
+            if (cloud.discoverySummary.isNotBlank()) Text(cloud.discoverySummary,
+              style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+            Text("Up to 50 candidates per page. Profile counts can overlap; all matches still require live verification.",
+              style = MaterialTheme.typography.labelSmall)
+          } else {
           Text("Keepa discovery: up to 50 ASINs; current price \$40–\$200, 90-day average new price at least \$40, estimated monthly sales 10+. Finder budget and token reserve enforced by Worker.",
             style = MaterialTheme.typography.labelSmall)
+          }
           OutlinedButton(onClick = { cloud.discover(context) }, enabled = enabled && cloud.keepaConfigured,
             modifier = Modifier.fillMaxWidth()) { Text("Discover candidates") }
           Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
