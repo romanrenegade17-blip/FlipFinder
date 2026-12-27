@@ -781,7 +781,8 @@ data class AmazonProduct(
   val size: String = "",
   val isParent: Boolean = false,
   val quantityEvidence: QuantityEvidence = QuantityEvidence(null),
-  val material: String = ""
+  val material: String = "",
+  val countAttributes: String = ""
 ) {
   // Rank sorting uses the primary broad category rank, never a niche subcategory.
   val rank: Int? get() = mainCategoryRanks.firstOrNull()?.rank
@@ -1895,8 +1896,8 @@ private suspend fun fetchEbayDetails(listing: EbayListing,
       choiceListing(detailText) || modelConflict ||
       (root.optString("itemGroupType", "").equals("SELLER_DEFINED_VARIATIONS", true) &&
         listing.listingId.endsWith("|0")) ||
-      (knownValue(brand).isNotBlank() && listing.identityFacts.brandKey.isNotBlank() &&
-        knownValue(brand) != listing.identityFacts.brandKey),
+      (canonicalBrandKey(brand).isNotBlank() && listing.identityFacts.brandKey.isNotBlank() &&
+        canonicalBrandKey(brand) != listing.identityFacts.brandKey),
     alternativeListing = listing.alternativeListing || alternativeListing(title, brand) ||
       alternativeListing(detailText, brand, evaluateReference = false),
     detailed = true,
@@ -1998,9 +1999,12 @@ private suspend fun searchAmazonPath(
       .filter { modelValue(it).isNotBlank() }.distinctBy { modelValue(it) }
     val model = models.firstOrNull().orEmpty()
     val size = attributeValues(item, "size").firstOrNull().orEmpty()
+    val numberOfItems = attributeValues(item, "number_of_items")
+    val packageQuantity = attributeValues(item, "item_package_quantity")
     val quantityEvidence = resolveAmazonQuantityEvidence(title,
-      attributeValues(item, "number_of_items", "item_package_quantity")
-        .mapNotNull { positiveInteger(it) }, size)
+      (numberOfItems + packageQuantity).mapNotNull { positiveInteger(it) }, size)
+    val countAttributes = "number_of_items=${numberOfItems.joinToString("/").ifBlank { "?" }}; " +
+      "item_package_quantity=${packageQuantity.joinToString("/").ifBlank { "?" }}"
     val quantity = quantityEvidence.count
     val pieces = attributeValues(item, "number_of_pieces", "piece_count")
       .mapNotNull { positiveInteger(it) }.firstOrNull()
@@ -2031,7 +2035,7 @@ private suspend fun searchAmazonPath(
         imageUrl, jsonIdentifiers(item), model, mainRanks, subRanks, models,
         quantity, pieces, attributeValues(item, "color").firstOrNull().orEmpty(),
         size, amazonParent(item), quantityEvidence,
-        attributeValues(item, "material").joinToString(" "))
+        attributeValues(item, "material").joinToString(" "), countAttributes)
     )
   }
   return products.distinctBy { it.asin }
@@ -2365,15 +2369,46 @@ private fun matchingCapacitySets(a: Set<Double>, b: Set<Double>): Boolean =
     a.all { x -> b.any { y -> equivalentVariantMeasure(x, y) } } &&
     b.all { y -> a.any { x -> equivalentVariantMeasure(x, y) } }
 
+private val statedEachMeasure = Regex("""^\s*(?:each|per\s+(?:unit|bottle|jar|tube|bar|can|item))\b""", RegexOption.IGNORE_CASE)
+private val statedTotalMeasure = Regex("""(?:\btotal(?:\s+(?:net|weight|volume|contents?))?\s*[:=]?\s*)$""", RegexOption.IGNORE_CASE)
+private val statedTimesMeasure = Regex("""(?<![a-z0-9./])([0-9]{1,3})\s*[x×]\s*$""", RegexOption.IGNORE_CASE)
+private fun unitAwareVariantMeasures(text: String, count: Int?, original: Map<String, Set<Double>>): Map<String, Set<Double>> {
+  if (count == null || count < 2 || !text.contains("total", ignoreCase = true)) return original
+  val clean = normalizedMeasurementText(text)
+  val matches = variantMeasurement.findAll(clean).toList()
+  val each = matches.mapNotNull { m ->
+    val prefix = clean.substring(0, m.range.first)
+    val suffix = clean.substring(m.range.last + 1)
+    val times = statedTimesMeasure.find(prefix)?.groupValues?.getOrNull(1)?.toIntOrNull()
+    if (statedEachMeasure.containsMatchIn(suffix) || times == count)
+      variantMeasure(m.groupValues[1], m.groupValues[2]) else null
+  }
+  val removed = matches.filter { m ->
+    val prefix = clean.substring(0, m.range.first)
+    if (!statedTotalMeasure.containsMatchIn(prefix)) return@filter false
+    val total = variantMeasure(m.groupValues[1], m.groupValues[2]) ?: return@filter false
+    val perUnit = each.filter { it.kind == total.kind }.map { it.value }.distinct()
+    total.kind in setOf("weight", "capacity") && perUnit.size == 1 &&
+      equivalentVariantMeasure(total.value, perUnit.single() * count)
+  }
+  if (removed.isEmpty()) return original
+  var remaining = clean
+  for (m in removed.sortedByDescending { it.range.first })
+    remaining = remaining.replaceRange(m.range, " ")
+  return explicitVariantMeasures(remaining)
+}
+
 private fun equivalentPureCapacitySize(first: String, second: String): Boolean {
-  fun pure(text: String): Set<Double> {
+  fun pure(text: String): Map<String, Set<Double>> {
     val clean = normalizedMeasurementText(text)
     val remainder = variantMeasurement.replace(clean, "").replace(Regex("""[\s,./()\-]+"""), "")
-    if (remainder.isNotEmpty()) return emptySet()
+    if (remainder.isNotEmpty()) return emptyMap()
     val measures = explicitVariantMeasures(text)
-    return if (measures.keys == setOf("capacity")) measures["capacity"].orEmpty() else emptySet()
+    return if (measures.size == 1 && measures.keys.single() in setOf("capacity", "weight")) measures else emptyMap()
   }
-  return matchingCapacitySets(pure(first), pure(second))
+  val a = pure(first)
+  val b = pure(second)
+  return a.size == 1 && a.keys == b.keys && matchingCapacitySets(a.values.single(), b.values.single())
 }
 
 private fun measurementConflictReason(first: Map<String, Set<Double>>, second: Map<String, Set<Double>>): String? {
@@ -2638,9 +2673,14 @@ private fun explicitProductVariantReason(ebay: EbayListing, product: AmazonProdu
   val a = ebay.identityFacts
   val b = product.identityFacts
   apparelVariantReason(a.apparel, b.apparel)?.let { return it }
-  measurementConflictReason(a.titleMeasures, b.titleMeasures)?.let { return it }
-  measurementConflictReason(a.sizeMeasures, b.sizeMeasures)?.let { return it }
-  measurementConflictReason(a.combinedMeasures, b.combinedMeasures)?.let { return it }
+  val countA = ebay.quantityEvidence.count.takeIf { ebay.quantityEvidence.textConfirmed && !ebay.quantityEvidence.conflict }
+  val countB = product.quantityEvidence.count.takeIf { product.quantityEvidence.textConfirmed && !product.quantityEvidence.conflict }
+  measurementConflictReason(unitAwareVariantMeasures(ebay.title, countA, a.titleMeasures),
+    unitAwareVariantMeasures(product.title, countB, b.titleMeasures))?.let { return it }
+  measurementConflictReason(unitAwareVariantMeasures(ebay.size, countA, a.sizeMeasures),
+    unitAwareVariantMeasures(product.size, countB, b.sizeMeasures))?.let { return it }
+  measurementConflictReason(unitAwareVariantMeasures(ebay.title + " " + ebay.size, countA, a.combinedMeasures),
+    unitAwareVariantMeasures(product.title + " " + product.size, countB, b.combinedMeasures))?.let { return it }
   val spfA = explicitSpf(ebay.title + " " + ebay.size) + ebay.sellerDetail.spf
   val spfB = explicitSpf(product.title + " " + product.size)
   if (spfA.isNotEmpty() && spfB.isNotEmpty() && spfA != spfB) return "SPF specification conflict"
@@ -2867,18 +2907,29 @@ private fun resolveQuantityEvidence(title: String, structured: List<Int>,
 private val amazonRetailCount = Regex(
   """\b($QUANTITY_TOKEN)\s*[-‐‑– ]?\s*(?:counts?|ct|packs?|pks?)\s*\(\s*pack\s+of\s+($QUANTITY_TOKEN)\s*\)""",
   RegexOption.IGNORE_CASE)
+// Keep the primary syntax and recognize the reversed, explicit retail-count
+// form too. Never multiply two non-single levels or drop a component noun.
+private val amazonRetailCountReversed = Regex(
+  """\bpack\s+of\s+($QUANTITY_TOKEN)\s*\(\s*($QUANTITY_TOKEN)\s*[-‐‑– ]?\s*(?:counts?|ct)\s*\)""",
+  RegexOption.IGNORE_CASE)
+private val amazonRetailCountOuter = Regex(
+  """\b($QUANTITY_TOKEN)\s*[-‐‑– ]?\s*(?:packs?|pks?)\s*\(\s*($QUANTITY_TOKEN)\s*[-‐‑– ]?\s*(?:counts?|ct)\s*\)""",
+  RegexOption.IGNORE_CASE)
+private val amazonCountFormats = listOf(amazonRetailCount, amazonRetailCountReversed, amazonRetailCountOuter)
 private fun amazonRetailCountAmbiguous(text: String): Boolean =
-  amazonRetailCount.findAll(text).any {
+  amazonCountFormats.any { pattern -> pattern.findAll(text).any {
     val inside = countToken(it.groupValues[1])
     val packages = countToken(it.groupValues[2])
     inside == null || packages == null || (inside > 1 && packages > 1)
-  }
+  } }
 private fun normalizedAmazonCountText(text: String): String =
-  amazonRetailCount.replace(text) {
-    val inside = countToken(it.groupValues[1])
-    val packages = countToken(it.groupValues[2])
-    if (inside != null && packages != null && (inside == 1 || packages == 1))
-      "${maxOf(inside, packages)} count" else it.value
+  amazonCountFormats.fold(text) { current, pattern ->
+    pattern.replace(current) {
+      val inside = countToken(it.groupValues[1])
+      val packages = countToken(it.groupValues[2])
+      if (inside != null && packages != null && (inside == 1 || packages == 1))
+        "${maxOf(inside, packages)} count" else it.value
+    }
   }
 private fun resolveAmazonQuantityEvidence(title: String, structured: List<Int>,
   size: String = ""): QuantityEvidence {
@@ -3179,28 +3230,40 @@ private fun pieceCountFromTitle(title: String): Int? =
 
 // Check the independent listing title, not just copied seller item specifics.
 // Accept brand spelling split across adjacent words (e.g. Taylor Made).
+private fun brandSpelling(value: String): String =
+  java.text.Normalizer.normalize(value, java.text.Normalizer.Form.NFD)
+    .replace(Regex("\\p{M}+"), "")
+private fun canonicalBrandKey(value: String): String = when (val key = knownValue(brandSpelling(value))) {
+  "nestlecoffeemate" -> "coffeemate"
+  "philipssonicare" -> "sonicare"
+  else -> key
+}
 private val brandTokenPattern = Regex("[a-z0-9]+")
 private fun titleBrandPhrases(title: String): Set<String> {
-  val tokens = brandTokenPattern.findAll(title.lowercase(Locale.US)).map { it.value }.toList()
+  val tokens = brandTokenPattern.findAll(brandSpelling(title).lowercase(Locale.US)).map { it.value }.toList()
   val phrases = mutableSetOf<String>()
   for (start in tokens.indices) {
     val phrase = StringBuilder()
     for (end in start until minOf(start + 5, tokens.size)) {
       phrase.append(tokens[end])
       phrases.add(phrase.toString())
+      when (phrase.toString()) {
+        "nestlecoffeemate" -> phrases.add("coffeemate")
+        "philipssonicare" -> phrases.add("sonicare")
+      }
     }
   }
   return phrases
 }
 private fun titleNamesBrand(title: String, brand: String): Boolean =
-  knownValue(brand).let { it.isNotBlank() && it in titleBrandPhrases(title) }
+  canonicalBrandKey(brand).let { it.isNotBlank() && it in titleBrandPhrases(title) }
 
 // Immutable evidence; lazies are synchronized because supply/price lanes can
 // share catalog objects. No price, shipping, or live availability is cached.
 // Full eBay details create a new listing object and therefore fresh evidence.
 internal class IdentityFacts(val title: String, val brand: String, val model: String,
   models: List<String>, identifiers: List<String>, val size: String) {
-  val brandKey by lazy { knownValue(brand) }
+  val brandKey by lazy { canonicalBrandKey(brand) }
   val brandWords by lazy { titleWords(brand) }
   val normalizedModel by lazy { modelValue(model) }
   val modelKeys by lazy { (models + model).map { modelValue(it) }.filter { it.isNotBlank() }.toSet() }
@@ -3337,7 +3400,39 @@ private fun variantConflict(ebay: EbayListing, product: AmazonProduct,
 // Require independently stated counts, exact brand, same model stem,
 // explicit matching measurements and strong title evidence for Low review.
 private val packSizeSuffix = Regex("""^([a-z0-9]+(?:[-_][a-z0-9]+)*)[-_]([0-9]{1,3})$""", RegexOption.IGNORE_CASE)
+private val sonicareLotSku = Regex("""^HX606-([0-9]{1,3})/65$""", RegexOption.IGNORE_CASE)
+private val sonicareRetailSku = Regex("""^HX606([0-9]{1,3})/65$""", RegexOption.IGNORE_CASE)
+private fun possibleSonicarePackSku(listing: EbayListing, product: AmazonProduct): Boolean {
+  val units = listing.quantityEvidence.count ?: return false
+  val pack = product.quantityEvidence.count ?: return false
+  if (units <= pack || pack < 1 || !listing.quantityEvidence.textConfirmed ||
+      listing.quantityEvidence.conflict || product.quantityEvidence.conflict ||
+      product.explicitPhysicalPackCount() != pack || explicitSaleCountConflict(listing) ||
+      listing.identifiers.size > 1 || listing.identityFacts.kind != null ||
+      product.identityFacts.kind != null || knownMixedOrUncertainLot(listing)) return false
+  val a = sonicareLotSku.matchEntire(listing.model.trim()) ?: return false
+  val b = sonicareRetailSku.matchEntire(product.model.trim()) ?: return false
+  if (a.groupValues[1].toIntOrNull() != units || b.groupValues[1].toIntOrNull() != pack) return false
+  if (listing.identityFacts.modelKeys.size != 1 || product.identityFacts.modelKeys.size != 1) return false
+  // This is only a naming hypothesis, not a verified manufacturer model
+  // mapping. Require both titles to identify the exact line and color.
+  fun describes(title: String): Boolean {
+    val w = titleWords(title)
+    return w.containsAll(setOf("sonicare", "diamondclean", "white", "brush")) &&
+      ("heads" in w || "head" in w)
+  }
+  if (!describes(listing.title) || !describes(product.title) ||
+      product.identityFacts.brandKey !in setOf("philips", "sonicare") ||
+      (listing.identityFacts.brandKey.isNotBlank() && product.identityFacts.brandKey != listing.identityFacts.brandKey) ||
+      !titleCorroboratesIdentity(listing, product) ||
+      manufacturerIdentityConflict(listing, product) || accessoryHostConflict(listing, product) ||
+      explicitProductVariantReason(listing, product) != null ||
+      variantConflict(listing, product, allowQuantityDifference = true) ||
+      alternativeListing(listing.title, listing.brand) || alternativeListing(product.title, product.brand)) return false
+  return true
+}
 private fun possiblePackSizeSku(listing: EbayListing, product: AmazonProduct): Boolean {
+  if (possibleSonicarePackSku(listing, product)) return true
   val units = listing.quantityEvidence.count ?: return false
   val pack = product.quantityEvidence.count ?: return false
   val a = packSizeSuffix.matchEntire(listing.model.trim()) ?: return false
@@ -3547,7 +3642,7 @@ private fun findQuantityMatches(ebay: EbayListing, products: List<AmazonProduct>
     val pack = p.quantityEvidence.count ?: return@mapNotNull reject(p, "Amazon count unknown")
     val brandB = p.identityFacts.brandKey
     val exactBrand = brandA.isNotBlank() && brandA == brandB
-    val titleBrand = brandA.isBlank() && brandB.isNotBlank() && p.identityFacts.brandWords.isNotEmpty() && ebay.identityFacts.words.containsAll(p.identityFacts.brandWords)
+    val titleBrand = brandA.isBlank() && brandB.isNotBlank() && brandB in ebay.identityFacts.brandPhrases
     if (p.quantityEvidence.conflict || pack < 1 || p.explicitPhysicalPackCount() != pack)
       return@mapNotNull reject(p, "Amazon physical pack not confirmed")
     if (pack >= units) return@mapNotNull reject(p, "eBay lot not larger than Amazon pack")
@@ -3564,6 +3659,9 @@ private fun findQuantityMatches(ebay: EbayListing, products: List<AmazonProduct>
     val suffixReview = !catalogUnit && possiblePackSizeSku(ebay, p)
     if (modelsA.isNotEmpty() && modelsB.isNotEmpty() && !sameModel && !catalogUnit && !suffixReview) return@mapNotNull reject(p, "model conflict")
     val sameBarcode = ebay.identifiers.intersect(p.identityFacts.idKeys).isNotEmpty()
+    if (!catalogUnit && !suffixReview && ebay.identifiers.isNotEmpty() &&
+        p.identifiers.isNotEmpty() && !sameBarcode)
+      return@mapNotNull reject(p, "barcode conflict; pack identity not documented")
     val wordsB = p.identityFacts.quantityWords
     val shared = wordsA.intersect(wordsB).size
     val shorter = minOf(wordsA.size, wordsB.size)
@@ -7741,6 +7839,22 @@ private class ReverseDiagnostics {
   val quantityReasons = linkedMapOf<String, Int>()
   val examples = mutableListOf<String>()
   val modelExamples = linkedMapOf<String, String>()
+  val evidenceExamples = linkedMapOf<String, String>()
+  fun detailExample(listing: EbayListing, target: AmazonProduct, reason: String) {
+    if (reason.isBlank() || evidenceExamples.size >= 4) return
+    val group = when {
+      reason.contains("measurement") -> "measurement"
+      reason.contains("brand") -> "brand"
+      reason.contains("model") -> "model"
+      reason.contains("barcode") -> "barcode"
+      reason.contains("quantity") || reason.contains("pack") -> "pack"
+      else -> return
+    }
+    if (group in evidenceExamples) return
+    evidenceExamples[group] = "$reason · eBay ${listingKey(listing)}: ${listing.title.take(115)} " +
+      "[brand=${listing.brand.ifBlank { "?" }}, size=${listing.size.ifBlank { "?" }}, count=${listing.quantityEvidence.count ?: "?"}] " +
+      "vs ${target.asin}: ${target.title.take(115)} [brand=${target.brand.ifBlank { "?" }}, size=${target.size.ifBlank { "?" }}, count=${target.quantityEvidence.count ?: "?"}]"
+  }
 
   fun count(map: MutableMap<String, Int>, reason: String) {
     map[reason] = (map[reason] ?: 0) + 1
@@ -7777,7 +7891,8 @@ private class ReverseDiagnostics {
       "Regular identity rejections when no priced match: ${counts(regularReasons)}. " +
       "Quantity evaluation: ${counts(quantityReasons)}." +
       (if (examples.isNotEmpty()) " Bulk review examples: ${examples.joinToString(" | ")}." else "") +
-      (if (modelExamples.isNotEmpty()) " Model conflict examples: ${modelExamples.values.joinToString(" | ")}." else "")
+      (if (modelExamples.isNotEmpty()) " Model conflict examples: ${modelExamples.values.joinToString(" | ")}." else "") +
+      (if (evidenceExamples.isNotEmpty()) " Rejection evidence: ${evidenceExamples.values.joinToString(" | ")}." else "")
   }
 }
 
@@ -8426,6 +8541,15 @@ private object ScanRuntime {
     private val decodedCatalogAsins = mutableSetOf<String>()
     private val rejectedCatalog = linkedMapOf<String, MutableSet<String>>()
     private val catalogRejectionExamples = linkedMapOf<String, String>()
+    private var adaptiveFollowUpsSkipped = 0
+    private fun catalogExample(product: AmazonProduct, reason: String) {
+      if (catalogRejectionExamples.size >= 4 || product.asin in catalogRejectionExamples) return
+      if (reason != "conflicting Amazon physical count" && config.automatic) return
+      catalogRejectionExamples[product.asin] = "${product.asin}: $reason; ${product.title.take(110)}; " +
+        "size=${product.size.take(80).ifBlank { "?" }}; ${product.countAttributes.take(100)}; " +
+        "title/size counts=${explicitCounts(normalizedAmazonCountText(product.title))}/" +
+        "${explicitCounts(normalizedAmazonCountText(product.size), includeLeading = false)}"
+    }
     private val searchBlockedTargets = linkedMapOf<String, String>()
     private var lastError = ""
     private var haltReason = ""
@@ -8755,12 +8879,14 @@ private object ScanRuntime {
             decodedCatalogAsins.addAll(products.map { it.asin })
             val product = products.firstOrNull { it.asin == asin }
             if (product == null) {
+              rejectedCatalog.getOrPut("no exact catalog record") { mutableSetOf() }.add(asin)
               cloudConclusiveChecks[asin] = "review"
               continue
             }
             val reason = reverseCatalogRejection(product, criteria)
             if (reason != null) {
               rejectedCatalog.getOrPut(reason) { mutableSetOf() }.add(asin)
+              catalogExample(product, reason)
               if (reason != "rank filter") cloudConclusiveChecks[asin] = "rejected"
               else cloudAttemptReasons[asin] = "rank_filter"
               continue
@@ -8807,11 +8933,7 @@ private object ScanRuntime {
             val reason = reverseCatalogRejection(product, criteria)
             if (reason != null) {
               rejectedCatalog.getOrPut(reason) { mutableSetOf() }.add(product.asin)
-              if (!config.automatic && catalogRejectionExamples.size < 5) {
-                val sizeDetail = if (reason == "conflicting Amazon physical count" && product.size.isNotBlank())
-                  " (size: ${product.size.take(70)})" else ""
-                catalogRejectionExamples[product.asin] = "${product.asin}: $reason$sizeDetail"
-              }
+              catalogExample(product, reason)
             }
             reason == null
           }.sortedWith(compareBy<AmazonProduct> {
@@ -9199,7 +9321,7 @@ private object ScanRuntime {
       val products = catalog.products
       return SupplyCatalogIndex(catalog.groups.flatten().groupBy { discoveryKey(it.source) }
         .mapValues { (_, candidates) -> candidates.map { it.product }.distinctBy { it.asin } },
-        products.filter { knownValue(it.brand).isNotBlank() }.groupBy { knownValue(it.brand) },
+        products.filter { it.identityFacts.brandKey.isNotBlank() }.groupBy { it.identityFacts.brandKey },
         products.flatMap { product -> product.identifiers.map { it to product } }
           .groupBy({ it.first }, { it.second }), products.associate { it.asin to reverseIdentity(it) })
     }
@@ -9595,8 +9717,8 @@ private object ScanRuntime {
       val targets = prepared.targets
       val products = prepared.products
       val unsampledPacksByBrand: Map<String, List<AmazonProduct>> = if (config.automatic && config.adaptiveDiscovery && config.quantityMode)
-        products.filter { it.asin !in sampledAsins && reverseHasPhysicalPack(it) && knownValue(it.brand).isNotBlank() }
-          .groupBy { knownValue(it.brand) } else emptyMap()
+        products.filter { it.asin !in sampledAsins && reverseHasPhysicalPack(it) && it.identityFacts.brandKey.isNotBlank() }
+          .groupBy { it.identityFacts.brandKey } else emptyMap()
       // Search first, then spend detail calls on the highest-potential unique
       // listings across families, not a fixed number of weak results per ASIN.
       val userMax = if (criteria != null && criteria.useBuyingPriceRange) criteria.ebayPriceRange.endInclusive.toDouble() else null
@@ -9690,7 +9812,13 @@ private object ScanRuntime {
         }
         // First round reaches diverse ASINs. Hybrid later alternates credible
         // hit-producing families with unexplored variants.
-        val passTargets = if (hybridEnabled && pass > 0)
+        val evidenceTargets = if (config.cloudOnly && config.adaptiveDiscovery && pass >= 3)
+          queued.values.filter { it.promising || it.recoveryEligible || it.needsBulkDetail ||
+            it.exactIdentityRecovery || it.unpricedAlternative != null }
+            .map { it.comparisonTarget.asin }.toSet() else emptySet()
+        val passTargets = if (config.cloudOnly && config.adaptiveDiscovery && pass >= 3)
+          orderedTargets.sortedByDescending { it.product.asin in evidenceTargets }
+        else if (hybridEnabled && pass > 0)
           hybridFollowUpOrder(orderedTargets, quantityHitsByAsin, directHitsByAsin)
         else if (config.quantityMode && (pass > 0 || (config.automatic && config.adaptiveDiscovery))) orderedTargets.sortedWith(
           compareByDescending<ReverseTarget> { reverseHasPhysicalPack(it.product) }
@@ -9725,6 +9853,14 @@ private object ScanRuntime {
               else -> null
             }
             if (reason != null) searchBlockedTargets[asin] = reason
+          }
+          // Skip only the final two redundant follow-up rounds on already
+          // searched targets with no credible candidate. Keep four rounds
+          // available even when no target yields evidence.
+          if (bulkEligible && config.cloudOnly && config.adaptiveDiscovery &&
+              pass >= 4 && asin in researchedTargets && asin !in evidenceTargets) {
+            adaptiveFollowUpsSkipped++
+            continue
           }
           if (bulkEligible) {
             val focusSlot = bulkOrder[asin] ?: 2
@@ -10196,6 +10332,8 @@ private object ScanRuntime {
             identityRejected++
             diagnostics.count(diagnostics.terminal, if (allMatches.isEmpty()) "no identity match" else "only unpriced catalog match")
             if (regularReason.isNotBlank()) diagnostics.count(diagnostics.regularReasons, regularReason)
+            diagnostics.detailExample(listing, targetProduct, quantityReason)
+            diagnostics.detailExample(listing, targetProduct, regularReason)
             // No retries of ASINs already sampled (no offer, failed quote,
             // unprofitable price, etc.). Queue only previously unrequested
             // identity matches from safe and fully checked eBay listings.
@@ -10431,7 +10569,7 @@ private object ScanRuntime {
         "Catalog screening: ${decodedCatalogAsins.size} decoded ASINs, $usablePricedTargets usable priced targets. " +
         (if (rejectedCatalog.isNotEmpty()) "Catalog exclusions: " +
           rejectedCatalog.entries.joinToString(" · ") { "${it.key}: ${it.value.size}" } + ". " else "") +
-        (if (catalogRejectionExamples.isNotEmpty() && ebayQueries == 0)
+        (if (catalogRejectionExamples.isNotEmpty())
           "Catalog examples: ${catalogRejectionExamples.values.joinToString(" | ")}. " else "") +
         (if (searchBlockedTargets.isNotEmpty()) "Pre-search exclusions: " +
           searchBlockedTargets.values.groupingBy { it }.eachCount().entries.joinToString(" · ") { "${it.key}: ${it.value}" } +
@@ -10439,6 +10577,7 @@ private object ScanRuntime {
         "$ebayQueries eBay searches ($exactSearches exact barcode, $lotSearches quantity-oriented keyword), ${summaryKeys.size} unique eBay summaries, " +
         (if (config.automatic && config.adaptiveDiscovery && config.quantityMode && limit >= 100) "broader bulk pages up to $EBAY_PAGE_MAX summaries per request; " else "") +
         "$checked of $candidateCount queued listings checked (cap $limit), $skippedSummary unsuitable summaries skipped, ${diagnostics.accessoryHostSkipped.count { it !in checkedKeys }} accessory/host conflict summaries skipped, ${economicSkippedKeys.count { it !in checkedKeys && it !in diagnostics.incompatiblePackSkipped }} impossible-price summaries skipped, ${diagnostics.incompatiblePackSkipped.count { it !in checkedKeys }} incompatible-pack summaries skipped, ${maxOf(0, queuedSummaryCount - promisingSelected - exploratorySelected)} reverse summaries not selected by recovery/evidence and diversity limits, $reusedSearches searches reused. " +
+        (if (config.cloudOnly && config.adaptiveDiscovery) "Adaptive follow-up slots skipped (no credible evidence): $adaptiveFollowUpsSkipped. " else "") +
         "$identityRejected identity/condition or unpriced-match rejections. Shipping to ZIP ${config.deliveryZip}: " +
         "$recoveredShipping quotes recovered in details, $pickupOnly pickup-only, $unknownShipping unresolved. $unknownImports unknown import costs, $originSkipped non-US or unknown origins excluded; $unavailableFees ASINs without FBA fees. " +
         (if (criteria?.useMinimumLotProfit == true) "Scan-start minimum full-lot profit: ${money(criteria.lotProfitThreshold())}. " else "") +
