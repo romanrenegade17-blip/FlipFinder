@@ -950,6 +950,7 @@ data class ScannerDeal(
     if (!hasEstimate || profitPerSale <= 0.0 || cashSurplus <= 0.0 ||
       accessoryHostConflict(ebay, amazon) || manufacturerIdentityConflict(ebay, amazon) ||
       functionalComponentConflict(ebay.componentEvidence, amazon.title) != null ||
+      productFormConflict(ebay.identityFacts, amazon.identityFacts) != null ||
       explicitSaleCountConflict(ebay, quantityPlan?.ebayUnits ?: ebay.quantityEvidence.count) ||
       (quantityPlan != null && !ebay.quantityEvidence.textConfirmed)) return 0
     val identity = when (matchConfidence) {
@@ -1240,7 +1241,10 @@ private fun ScannerDeal.toSavedDeal(): Deal {
 private fun Deal.compositeEstimateNeedsRecheck(): Boolean =
   (quantityLabel.isNotBlank() && componentPackageRisk(name)) ||
     notes.lineSequence().firstOrNull { it.startsWith("eBay title at scan: ") }
-      ?.let { functionalComponentConflict(it.removePrefix("eBay title at scan: "), name) != null } == true
+      ?.let {
+        val sourceTitle = it.removePrefix("eBay title at scan: ")
+        functionalComponentConflict(sourceTitle, name) != null || productFormConflict(sourceTitle, name) != null
+      } == true
 
 private fun sameSavedDeal(a: Deal, b: Deal): Boolean {
   if (a.sourceKey.isNotBlank() && b.sourceKey.isNotBlank()) return a.sourceKey == b.sourceKey
@@ -2668,10 +2672,103 @@ private class RejectedListingMemory(context: Context) {
 private data class DueCloudProduct(val asin: String, val originalSource: String, val previouslyChecked: Boolean)
 
 
+// Product form is a physical identity requirement, not a confidence signal.
+// Do not infer a form from net weight, volume, quantity, price or brand.
+// Scope ambiguous words (e.g. capsules, pods, powder) to their product domain.
+private val formNutrition = Regex("""\b(?:protein|meal[\s-]+replacement)\b""", RegexOption.IGNORE_CASE)
+private val formNutritionPowder = Regex("""\b(?:powder(?:ed|s)?|(?:protein|shake|drink|meal[\s-]+replacement)\s+mix(?:es)?)\b""", RegexOption.IGNORE_CASE)
+private val formNutritionRtd = Regex("""\b(?:ready[\s-]+to[\s-]+drink|RTD)\b""", RegexOption.IGNORE_CASE)
+private val formNutritionShake = Regex("""\b(?:(?:liquid\s+protein|protein\s+liquid)|protein\s+(?:shakes?|drinks?|beverages?)|meal[\s-]+replacement\s+(?:shakes?|drinks?)|shakes?)\b""", RegexOption.IGNORE_CASE)
+private val formNutritionBar = Regex("""\b(?:protein|meal[\s-]+replacement)\s+bars?\b""", RegexOption.IGNORE_CASE)
+private val formDetergent = Regex("""\bdetergents?\b""", RegexOption.IGNORE_CASE)
+private val formLaundry = Regex("""\b(?:laundry|clothes\s+detergent|washing\s+detergent)\b""", RegexOption.IGNORE_CASE)
+private val formDish = Regex("""\b(?:dishwasher|dishwashing|dish\s+detergent)\b""", RegexOption.IGNORE_CASE)
+private val formPods = Regex("""\b(?:pods?|pacs?|packs?\s+of\s+pods?|capsules?)\b""", RegexOption.IGNORE_CASE)
+private val formTablets = Regex("""\b(?:tablets?|tabs?|caplets?)\b""", RegexOption.IGNORE_CASE)
+private val formSheets = Regex("""\b(?:detergent\s+sheets?|laundry\s+sheets?|dishwasher\s+sheets?)\b""", RegexOption.IGNORE_CASE)
+private val formLiquid = Regex("""\b(?:liquid|gel)\b""", RegexOption.IGNORE_CASE)
+private val formPowder = Regex("""\b(?:powder(?:ed|s)?|granules?)\b""", RegexOption.IGNORE_CASE)
+private val formSupplement = Regex("""\b(?:dietary\s+supplements?|supplements?|vitamins?|multivitamins?|fish\s+oil|omega[\s-]*3|melatonin|magnesium|probiotics?|biotin|zinc|calcium|collagen|ashwagandha|electrolytes?)\b""", RegexOption.IGNORE_CASE)
+private val formCapsules = Regex("""\b(?:capsules?|soft[\s-]*gels?)\b""", RegexOption.IGNORE_CASE)
+private val formGummies = Regex("""\b(?:gumm(?:y|ies))\b""", RegexOption.IGNORE_CASE)
+private val formCleaning = Regex("""\b(?:cleaning|cleaners?|disinfect(?:ant|ing|ion)?s?|saniti[sz](?:er|ing|ation)s?)\b""", RegexOption.IGNORE_CASE)
+private val formWipes = Regex("""\b(?:wipes?|towelettes?)\b""", RegexOption.IGNORE_CASE)
+private val formSpray = Regex("""\b(?:sprays?|aerosols?)\b""", RegexOption.IGNORE_CASE)
+private val formAccessory = Regex("""\b(?:empty\s+(?:(?:cleaning|spray|shaker)\s+){0,2}(?:bottles?|containers?)|(?:protein\s+)?shaker\s+bottles?|spray\s+bottles?\s+(?:empty|only)|replacement\s+(?:sprayer|nozzle)s?)\b""", RegexOption.IGNORE_CASE)
+private val formNegation = Regex("""\b(?:not|no|without|instead\s+of)\s+(?:a\s+|an\s+|the\s+)?(?:powder(?:ed)?|liquid|pods?|capsules?|gumm(?:y|ies)|tablets?|wipes?|sprays?|shakes?)\b|\b(?:powder|liquid|gel|capsule|gummy|wax)[\s-]+free\b""", RegexOption.IGNORE_CASE)
+
+private fun explicitProductForms(title: String, size: String = ""): Map<String, String> {
+  val text = "$title $size"
+  // Negated/choice or accessory wording is not reliable positive form evidence.
+  if (formNegation.containsMatchIn(text) || formAccessory.containsMatchIn(text)) return emptyMap()
+  val forms = linkedMapOf<String, String>()
+  fun record(domain: String, vararg candidates: Pair<String, Boolean>) {
+    val kind = candidates.filter { it.second }.map { it.first }.distinct().singleOrNull()
+    if (kind != null) forms[domain] = kind
+  }
+  if (formNutrition.containsMatchIn(text)) {
+    val powder = formNutritionPowder.containsMatchIn(text)
+    val explicitDrink = formNutritionRtd.containsMatchIn(text)
+    // "Protein shake mix" is powder; a bare shake or protein drink is
+    // liquid unless mix/powder is explicit. Contradictory RTD + powder
+    // evidence is ambiguous and never promoted as a form match.
+    record("protein/nutrition",
+      "powder" to powder,
+      "ready-to-drink" to (explicitDrink || (!powder && formNutritionShake.containsMatchIn(text))),
+      "bar" to formNutritionBar.containsMatchIn(text))
+  }
+  val laundry = formLaundry.containsMatchIn(text)
+  val dish = formDish.containsMatchIn(text)
+  val detergent = laundry || dish || formDetergent.containsMatchIn(text)
+  if (detergent && !(laundry && dish)) {
+    val pod = formPods.containsMatchIn(text)
+    val tablet = formTablets.containsMatchIn(text)
+    val sheet = formSheets.containsMatchIn(text)
+    val solidDose = pod || tablet || sheet
+    // Detergent pods and tablets may explicitly contain liquid or powder.
+    // A pod containing liquid is not bottled liquid detergent.
+    record("detergent",
+      "pod" to pod, "tablet" to tablet, "sheet" to sheet,
+      "liquid" to (!solidDose && formLiquid.containsMatchIn(text)),
+      "powder" to (!solidDose && formPowder.containsMatchIn(text)))
+  }
+  if (formSupplement.containsMatchIn(text) && !detergent) {
+    val capsule = formCapsules.containsMatchIn(text)
+    val gummy = formGummies.containsMatchIn(text)
+    val tablet = formTablets.containsMatchIn(text)
+    // Softgels and capsules both belong to the capsule family. Don't infer
+    // bottled liquid from an explicit capsule or softgel that contains oil.
+    record("supplement", "capsule/softgel" to capsule, "gummy" to gummy,
+      "tablet" to tablet,
+      "liquid" to (!capsule && !gummy && !tablet && formLiquid.containsMatchIn(text)),
+      "powder" to (!capsule && !gummy && !tablet && formPowder.containsMatchIn(text)))
+  }
+  if (formCleaning.containsMatchIn(text) && !detergent) {
+    record("cleaning", "wipe" to formWipes.containsMatchIn(text),
+      "spray" to formSpray.containsMatchIn(text))
+  }
+  return forms
+}
+
+private fun productFormConflict(a: Map<String, String>, b: Map<String, String>): String? {
+  for ((domain, left) in a) {
+    val right = b[domain] ?: continue
+    if (left != right) return "product form conflict ($domain: $left vs $right)"
+  }
+  return null
+}
+
+private fun productFormConflict(a: IdentityFacts, b: IdentityFacts): String? =
+  productFormConflict(a.productForms, b.productForms)
+
+private fun productFormConflict(a: String, b: String): String? =
+  productFormConflict(explicitProductForms(a), explicitProductForms(b))
+
 private fun explicitProductVariantReason(ebay: EbayListing, product: AmazonProduct): String? {
   functionalComponentConflict(ebay.componentEvidence, product.title)?.let { return it }
   val a = ebay.identityFacts
   val b = product.identityFacts
+  productFormConflict(a, b)?.let { return it }
   apparelVariantReason(a.apparel, b.apparel)?.let { return it }
   val countA = ebay.quantityEvidence.count.takeIf { ebay.quantityEvidence.textConfirmed && !ebay.quantityEvidence.conflict }
   val countB = product.quantityEvidence.count.takeIf { product.quantityEvidence.textConfirmed && !product.quantityEvidence.conflict }
@@ -3284,6 +3381,7 @@ internal class IdentityFacts(val title: String, val brand: String, val model: St
   val combinedMeasures by lazy { explicitVariantMeasures(title + " " + size) }
   val apparel by lazy { apparelEvidence(title, size) }
   val roles by lazy { productRoles(title) }
+  val productForms by lazy { explicitProductForms(title, size) }
   val kind by lazy { componentKind(title) }
   val contents by lazy { componentContentCounts(title) }
 }
@@ -5530,7 +5628,8 @@ private object CloudIntelligence {
       .filter { it.basis == EstimateBasis.CURRENT && it.cashSurplus > 0.0 && it.profitPerSale > 0.0 }
       .map { it.amazon.asin to listingKey(it.ebay) }.toSet()
     deals.filter { it.ebay.detailed && !rejects(it.amazon.asin, it.ebay) &&
-      functionalComponentConflict(it.ebay.componentEvidence, it.amazon.title) == null }.forEach { deal ->
+      functionalComponentConflict(it.ebay.componentEvidence, it.amazon.title) == null &&
+      productFormConflict(it.ebay.identityFacts, it.amazon.identityFacts) == null }.forEach { deal ->
       val asin = deal.amazon.asin
       if (deal.matchConfidence == MatchConfidence.LOW) {
         add(CloudObservation(asin, "review", observedAt, candidates[asin]))
@@ -7195,7 +7294,8 @@ private fun persistScanHistory(context: Context, entries: List<ScanHistoryEntry>
   scanHistoryPrefs(context).edit().putString("productEntriesV2", array.toString()).apply()
 }
 private fun archiveEntry(row: ScannerDeal, timestamp: Long): ScanHistoryEntry? {
-  if (!row.buyingTotal.isFinite() || row.buyingTotal < 0) return null
+  if (!row.buyingTotal.isFinite() || row.buyingTotal < 0 ||
+      productFormConflict(row.ebay.identityFacts, row.amazon.identityFacts) != null) return null
   val priced = row.hasEstimate
   if (priced && listOf(row.sellingPrice,row.profitPerSale,row.margin,row.roi,row.cashSurplus)
       .any { !it.isFinite() }) return null
@@ -7268,7 +7368,7 @@ private fun ScanHistoryEntry.toSavedDeal(): Deal {
     combinedCosts != null && combinedCosts.isFinite() && combinedCosts >= -0.000001
   val name = title + (if (quantityMatch != null && quantityKnown) " — per ${packUnits}-pack (allocated cost)" else "")
   val notes = listOfNotNull("Archived ${timeLabel(timestamp)} · $basis · $confidence priority. Verify current prices and match.",
-    reason, quantity.takeIf { it.isNotBlank() }?.let { "$it. Full eBay lot cost ${money(buyingTotal)}." },
+    reason, "eBay title at scan: $ebayTitle", quantity.takeIf { it.isNotBlank() }?.let { "$it. Full eBay lot cost ${money(buyingTotal)}." },
     cash?.let { "Archived cash surplus after full lot cost: ${money(it)}." },
     "Older archive: eBay cost already includes shipping; original shipping split and fee breakdown were not stored.",
     if (priced) "Other costs combine archived fees and expenses to reproduce the original per-pack profit. Referral percentage is not separately known."
@@ -7295,7 +7395,8 @@ private fun ArchivedProductCard(entry: ScanHistoryEntry, expanded: Boolean, togg
   }
   val invalidCompositeEstimate = (entry.quantity.isNotBlank() &&
     (componentPackageRisk(entry.title) || componentPackageRisk(entry.ebayTitle))) ||
-    functionalComponentConflict(entry.ebayTitle, entry.title) != null
+    functionalComponentConflict(entry.ebayTitle, entry.title) != null ||
+    productFormConflict(entry.ebayTitle, entry.title) != null
   FinderCard(Modifier.fillMaxWidth()) {
     Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
       Row(Modifier.fillMaxWidth().clickable(onClick = toggle), verticalAlignment = Alignment.CenterVertically,
@@ -7518,6 +7619,7 @@ private fun retailFamilyRelated(seed: AmazonProduct, other: AmazonProduct): Bool
       retailDiscoveryRejection(other, allowSingle = true) != null) return false
   val a = seed.identityFacts
   val b = other.identityFacts
+  if (productFormConflict(a, b) != null) return false
   if (a.brandKey.isBlank() || a.brandKey != b.brandKey ||
       a.brandKey !in a.brandPhrases || b.brandKey !in b.brandPhrases) return false
   val left = retailFamilyWords(seed)
@@ -7943,6 +8045,8 @@ private class ReverseDiagnostics {
   val incompatiblePackSkipped = mutableSetOf<String>()
   val accessoryHostSkipped = mutableSetOf<String>()
   val manufacturerSkipped = mutableSetOf<String>()
+  val formConflictSkipped = mutableSetOf<String>()
+  val formCompatibleSeen = mutableSetOf<String>()
   val quantityConflictSkipped = mutableSetOf<String>()
   val checkedTargetAsins = mutableSetOf<String>()
   val terminal = linkedMapOf<String, Int>()
@@ -7954,6 +8058,7 @@ private class ReverseDiagnostics {
   fun detailExample(listing: EbayListing, target: AmazonProduct, reason: String) {
     if (reason.isBlank() || evidenceExamples.size >= 4) return
     val group = when {
+      reason.contains("product form") -> "product form"
       reason.contains("measurement") -> "measurement"
       reason.contains("brand") -> "brand"
       reason.contains("model") -> "model"
@@ -8527,6 +8632,7 @@ private object ScanRuntime {
     private val retailFamilyMode = config.cloudOnly && config.cloudProfile == "multipack" && config.quantityMode
     private val retailFamilyDerived = linkedMapOf<String, String>() // sibling ASIN -> due seed ASIN
     private val retailFamilyScreened = linkedMapOf<String, Int>()
+    private val retailFamilyFormRejected = mutableSetOf<String>()
     private val retailFamilyExamples = mutableListOf<String>()
     private var retailFamilyLookups = 0
     private var retailFamilyPriced = 0
@@ -9071,8 +9177,11 @@ private object ScanRuntime {
               val seenSizes = groups.flatten().filter { discoveryKey(it.source) == discoveryKey(seed.source) }
                 .mapNotNull { it.product.quantityEvidence.count }.toMutableSet()
               val siblings = rows.filter {
-                it.asin !in allCatalogAsins && reverseCatalogRejection(it, criteria) == null &&
-                  retailFamilyRelated(seed.product, it)
+                if (!(it.asin !in allCatalogAsins && reverseCatalogRejection(it, criteria) == null)) false
+                else if (productFormConflict(seed.product.identityFacts, it.identityFacts) != null) {
+                  retailFamilyFormRejected.add("${seed.product.asin}|${it.asin}")
+                  false
+                } else retailFamilyRelated(seed.product, it)
               }.sortedWith(compareBy<AmazonProduct> { it.quantityEvidence.count ?: Int.MAX_VALUE }
                 .thenByDescending { reverseCatalogPriority(it) })
                 .filter { seenSizes.add(it.quantityEvidence.count ?: -1) }.take(2)
@@ -10267,7 +10376,20 @@ private object ScanRuntime {
               continue
             }
             diagnostics.manualFeedbackSkipped.remove(key)
-            val compatibleRoles = allowedPairs.filterNot { accessoryHostConflict(listing, it.product) ||
+            val compatibleForms = allowedPairs.filterNot {
+              productFormConflict(listing.identityFacts, it.product.identityFacts) != null
+            }
+            if (compatibleForms.isEmpty()) {
+              if (key !in diagnostics.formCompatibleSeen) diagnostics.formConflictSkipped.add(key)
+              val incompatible = allowedPairs.first().product
+              productFormConflict(listing.identityFacts, incompatible.identityFacts)?.let {
+                diagnostics.detailExample(listing, incompatible, it)
+              }
+              continue
+            }
+            diagnostics.formCompatibleSeen.add(key)
+            diagnostics.formConflictSkipped.remove(key)
+            val compatibleRoles = compatibleForms.filterNot { accessoryHostConflict(listing, it.product) ||
               functionalComponentConflict(listing.componentEvidence, it.product.title) != null }
             if (compatibleRoles.isEmpty()) {
               if (key !in queued && key !in economicSkippedKeys) diagnostics.accessoryHostSkipped.add(key)
@@ -10436,7 +10558,8 @@ private object ScanRuntime {
       var reviewOnlyMatch = false
       var positiveMatch = false
       for (match in matches) {
-        if (functionalComponentConflict(listing.componentEvidence, match.product.title) != null) continue
+        if (functionalComponentConflict(listing.componentEvidence, match.product.title) != null ||
+            productFormConflict(listing.identityFacts, match.product.identityFacts) != null) continue
         val matchedTarget = pricedTargets[match.product.asin] ?: continue
         val price = matchedTarget.pricing
         val offer = price.lowestOffer ?: continue
@@ -10790,7 +10913,7 @@ private object ScanRuntime {
         "Catalog screening: ${decodedCatalogAsins.size} decoded ASINs, $usablePricedTargets usable priced targets. " +
         (if (retailFamilyMode) "Retail-pack strategy: ${retailFamilyScreened.values.sum()} seeds screened out " +
           "(" + retailFamilyScreened.entries.joinToString(" · ") { "${it.key}: ${it.value}" } + "); " +
-          "$retailFamilyLookups related-family catalog searches, ${retailFamilyDerived.size} distinct related ASINs, $retailFamilyPriced priced, " +
+          "$retailFamilyLookups related-family catalog searches, ${retailFamilyFormRejected.size} incompatible product-form pairs rejected, ${retailFamilyDerived.size} distinct related ASINs, $retailFamilyPriced priced, " +
           "${retailFamilyDerived.keys.intersect(researchedTargets).size} searched; $retailFamilyWholesaleSearches wholesale, $retailFamilyClearanceSearches clearance eBay searches. " +
           (if (retailFamilyExamples.isNotEmpty()) "Retail-pack exclusions: ${retailFamilyExamples.joinToString(" | ")}. " else "") else "") +
         (if (rejectedCatalog.isNotEmpty()) "Catalog exclusions: " +
@@ -10828,7 +10951,7 @@ private object ScanRuntime {
           "$followUpRecovered listings evaluated, $followUpQualified additional qualifying listings; " +
           "${deferredUnpriced.size - followUpRecovered} deferred listings not evaluated with usable pricing. " else "") +
         "Matching safeguards: ${diagnostics.manufacturerSkipped.count { it !in checkedKeys }} manufacturer/aftermarket summary rejections, " +
-        "${diagnostics.quantityConflictSkipped.count { it !in checkedKeys }} sale-quantity summary conflicts; ${diagnostics.manualFeedbackSkipped.count { it !in checkedKeys }} manually rejected pairs screened. " +
+        "${diagnostics.quantityConflictSkipped.count { it !in checkedKeys }} sale-quantity summary conflicts; ${diagnostics.formConflictSkipped.count { it !in checkedKeys }} product-form summary rejections; ${diagnostics.manualFeedbackSkipped.count { it !in checkedKeys }} manually rejected pairs screened. " +
         "Quantity discovery: $promisingQuantitySummaries promising bulk summaries queued, $checkedQuantityCandidates likely bulk comparisons checked; " +
         "$uncertainBulkQueued uncertain bulk summaries queued, $uncertainBulkChecked checked for missing counts" +
         (if (config.cloudOnly) "; $exactRecoverySelected independent-identity recovery checks selected" else "") +
