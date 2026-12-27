@@ -4973,6 +4973,41 @@ private fun cloudDiscoveryDescription(key: String): String = when (key) {
   else -> "Rotates low competition, balanced demand, scarcity and multi-pack signals, one page per discovery. Each strategy has its own page cursor."
 }
 
+// Explicit strategy runs only; ordinary and hybrid scans are never attributed
+// to a profile simply because a product also belongs to that profile.
+private data class DiscoveryProfileRun(
+  val strategy: String, val attempted: Int, val searched: Int, val checked: Int,
+  val requests: Int, val qualifying: Int, val products: Int, val review: Int,
+  val seconds: Long, val incomplete: Boolean, val bestNet: Double?, val roiSum: Double
+) {
+  fun json(): JSONObject = JSONObject().put("strategy", strategy).put("attempted", attempted)
+    .put("searched", searched).put("checked", checked).put("requests", requests)
+    .put("qualifying", qualifying).put("products", products).put("review", review)
+    .put("seconds", seconds).put("incomplete", incomplete)
+    .put("bestNet", bestNet ?: JSONObject.NULL).put("roiSum", roiSum)
+  companion object {
+    fun read(row: JSONObject): DiscoveryProfileRun? {
+      val strategy = row.optString("strategy")
+      if (strategy !in cloudDiscoveryRotation) return null
+      val attempted = row.optInt("attempted", -1)
+      val searched = row.optInt("searched", -1)
+      val checked = row.optInt("checked", -1)
+      val requests = row.optInt("requests", -1)
+      val qualifying = row.optInt("qualifying", -1)
+      val products = row.optInt("products", -1)
+      val review = row.optInt("review", -1)
+      val seconds = row.optLong("seconds", -1)
+      val best = row.optDouble("bestNet").takeIf { it.isFinite() && it > 0 }
+      val roi = row.optDouble("roiSum", 0.0)
+      if (attempted !in 0..30 || searched !in 0..attempted || checked !in 0..60 ||
+          requests < 0 || qualifying !in 0..checked || review !in 0..checked ||
+          products < 0 || seconds < 0 || !roi.isFinite()) return null
+      return DiscoveryProfileRun(strategy, attempted, searched, checked, requests, qualifying,
+        products, review, seconds, row.optBoolean("incomplete"), best, roi)
+    }
+  }
+}
+
 private object CloudIntelligence {
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
   private val network = Mutex()
@@ -4995,18 +5030,51 @@ private object CloudIntelligence {
   fun updateDiscoveryStrategy(context: Context, value: String) {
     if (value !in cloudDiscoveryLabels) return
     discoveryStrategy = value
+    if (value !in cloudDiscoveryRotation) strategyOnly = false
     prefs(context).edit().putString("discoveryStrategy", value).apply()
   }
   var databaseOnly by mutableStateOf(false)
     private set
   fun updateDatabaseOnlyMode(value: Boolean) {
     databaseOnly = value
-    if (!value) replenishmentOnly = false
+    if (!value) { replenishmentOnly = false; strategyOnly = false }
+  }
+  var strategyOnly by mutableStateOf(false)
+    private set
+  fun updateStrategyOnlyMode(value: Boolean) {
+    strategyOnly = value && databaseOnly && databaseVersion >= 5 && discoveryStrategy in cloudDiscoveryRotation
+    if (strategyOnly) replenishmentOnly = false
+  }
+  var profileDue by mutableStateOf<Map<String, Pair<Int, Int>>>(emptyMap())
+    private set
+  var profileRuns by mutableStateOf<List<DiscoveryProfileRun>>(emptyList())
+    private set
+  private const val PROFILE_RUN_LIMIT = 50
+  fun recordProfileRun(context: Context, run: DiscoveryProfileRun): Boolean {
+    if (run.strategy !in cloudDiscoveryRotation || (run.attempted == 0 && run.requests == 0)) return true
+    val next = cloudDiscoveryRotation.flatMap { key ->
+      ((if (run.strategy == key) listOf(run) else emptyList()) +
+        profileRuns.filter { it.strategy == key }).take(PROFILE_RUN_LIMIT)
+    }
+    val saved = prefs(context).edit().putString("discoveryProfileRuns",
+      JSONArray(next.map { it.json() }).toString()).commit()
+    if (saved) profileRuns = next
+    return saved
+  }
+  private fun restoreProfileRuns(context: Context) {
+    val rows = runCatching { JSONArray(prefs(context).getString("discoveryProfileRuns", "[]") ?: "[]") }.getOrNull()
+    profileRuns = if (rows == null) emptyList() else {
+      val parsed = (0 until minOf(rows.length(), PROFILE_RUN_LIMIT * cloudDiscoveryRotation.size)).mapNotNull { index ->
+        rows.optJSONObject(index)?.let { DiscoveryProfileRun.read(it) }
+      }
+      cloudDiscoveryRotation.flatMap { key -> parsed.filter { it.strategy == key }.take(PROFILE_RUN_LIMIT) }
+    }
   }
   var replenishmentOnly by mutableStateOf(false)
     private set
   fun updateReplenishmentMode(value: Boolean) {
     replenishmentOnly = value && databaseOnly && databaseVersion >= 2
+    if (replenishmentOnly) strategyOnly = false
   }
   var feedbackRows by mutableStateOf<Map<String, CloudPairFeedback>>(emptyMap())
     private set
@@ -5080,6 +5148,7 @@ private object CloudIntelligence {
     autoDiscover = settings.getBoolean("autoDiscover", false)
     discoveryStrategy = settings.getString("discoveryStrategy", "auto")?.takeIf { it in cloudDiscoveryLabels } ?: "auto"
     loadQueue(app)
+    restoreProfileRuns(app)
     busy = true
     scope.launch {
       try {
@@ -5098,6 +5167,13 @@ private object CloudIntelligence {
     check(data.optInt("personalDatabaseVersion") >= 1)
     databaseVersion = data.optInt("personalDatabaseVersion")
     if (databaseVersion < 2) replenishmentOnly = false
+    if (databaseVersion < 5) strategyOnly = false
+    val dueProfiles = data.optJSONObject("discoveryProfileDue")
+    profileDue = if (databaseVersion >= 5 && dueProfiles != null) cloudDiscoveryRotation.associateWith { key ->
+      val row = dueProfiles.optJSONObject(key)
+      val due = row?.optInt("due") ?: 0
+      due to (row?.optInt("fresh") ?: 0)
+    } else emptyMap()
     learningSummary = data.optJSONObject("learning")?.let { learning ->
       val fresh = learning.optInt("fresh")
       val active = learning.optInt("active")
@@ -5232,7 +5308,7 @@ private object CloudIntelligence {
       try {
         network.withLock {
           withContext(Dispatchers.IO) { CloudCredentialStore.forget(context.applicationContext) }
-          token = ""; connected = false; databaseOnly = false; replenishmentOnly = false
+          token = ""; connected = false; databaseOnly = false; replenishmentOnly = false; strategyOnly = false; profileDue = emptyMap()
           databaseVersion = 0; feedbackRows = emptyMap(); feedbackStatus = ""; learningSummary = ""; outcomeSummary = ""; productCount = null; budgetText = ""
           status = "Disconnected. Cloud records are preserved."
         }
@@ -5291,8 +5367,10 @@ private object CloudIntelligence {
     }
   }
 
-  suspend fun candidates(context: Context, limit: Int, discover: Boolean, replenish: Boolean = false): List<DueCloudProduct>? {
+  suspend fun candidates(context: Context, limit: Int, discover: Boolean, replenish: Boolean = false,
+    strategy: String? = null): List<DueCloudProduct>? {
     if (replenish && databaseVersion < 2) return null
+    if (strategy != null && (databaseVersion < 5 || strategy !in cloudDiscoveryRotation || replenish || discover)) return null
     if (!connected || token.isBlank() || limit <= 0) return null
     return network.withLock {
       if (discover && keepaConfigured && !ScanRuntime.stopRequested) {
@@ -5303,7 +5381,10 @@ private object CloudIntelligence {
       if (!connected || ScanRuntime.stopRequested) return@withLock null
       try {
         val mode = if (replenish) "replenishment" else "all"
-        val result = cloudRequest("personal/candidates?limit=${limit.coerceIn(1,100)}&mode=$mode", token)
+        val suffix = strategy?.let { "&strategy=$it" }.orEmpty()
+        val result = cloudRequest("personal/candidates?limit=${limit.coerceIn(1,100)}&mode=$mode$suffix", token)
+        if (strategy != null && (result.optString("strategy") != strategy || result.optString("mode") != "all"))
+          throw IOException("Worker does not support the selected strategy.")
         if (replenish && result.optString("mode") != "replenishment")
           throw IOException("Worker does not support replenishment mode.")
         val rows = result.optJSONArray("candidates") ?: throw IOException("Missing due products.")
@@ -5411,6 +5492,56 @@ private object CloudIntelligence {
 }
 
 @Composable
+private fun DiscoveryPerformancePanel(cloud: CloudIntelligence) {
+  var expanded by remember { mutableStateOf(false) }
+  val runs = cloud.profileRuns
+  CompactHeader("Discovery performance", expanded, { expanded = !expanded }, "${runs.size} runs")
+  if (!expanded) return
+  Text("Last 50 runs per strategy on this device · current-price estimates", style = MaterialTheme.typography.labelSmall)
+  cloudDiscoveryRotation.forEach { key ->
+    val group = runs.filter { it.strategy == key }
+    val due = cloud.profileDue[key]
+    val attempts = group.sumOf { it.attempted.toLong() }
+    val searched = group.sumOf { it.searched.toLong() }
+    val qualified = group.sumOf { it.qualifying.toLong() }
+    val requests = group.sumOf { it.requests.toLong() }
+    val productHits = group.sumOf { it.products.toLong() }
+    val inspected = group.sumOf { it.checked.toLong() }
+    val review = group.sumOf { it.review.toLong() }
+    val seconds = group.sumOf { it.seconds }
+    val best = group.mapNotNull { it.bestNet }.maxOrNull()
+    val averageRoi = if (qualified > 0) group.sumOf { it.roiSum } / qualified else null
+    val dealYield = if (requests > 0) String.format(Locale.US, "%.2f", 100.0 * qualified / requests) else "—"
+    val bestLabel = best?.let { money(it) } ?: "—"
+    val roiLabel = averageRoi?.let { percent(it) } ?: "—"
+    FinderCard(Modifier.fillMaxWidth()) {
+      Column(Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+          Text(cloudDiscoveryLabels[key] ?: key, Modifier.weight(1f), color = MaterialTheme.colorScheme.primary,
+            style = MaterialTheme.typography.labelLarge)
+          Text(due?.let { "${it.first} due" } ?: "— due", style = MaterialTheme.typography.labelSmall)
+        }
+        if (group.isEmpty()) Text("Not tested yet", style = MaterialTheme.typography.bodySmall)
+        else {
+          Text("${group.size} runs · ${group.count { it.incomplete }} incomplete · $searched searched / $attempts attempted",
+            style = MaterialTheme.typography.labelSmall)
+          Text("$qualified qualifying · $productHits matched ASINs · $review review only", style = MaterialTheme.typography.bodySmall)
+          Text("$inspected listings checked · $requests eBay requests", style = MaterialTheme.typography.labelSmall)
+          Text("$dealYield deals / 100 requests · ${seconds / 60}m ${seconds % 60}s total", style = MaterialTheme.typography.labelSmall)
+          Text("Best net/pack $bestLabel · Avg ROI $roiLabel",
+            style = MaterialTheme.typography.labelSmall)
+          val last = group.first()
+          Text("Last: ${last.searched} searched · ${last.qualifying} deals · ${last.requests} requests" +
+            if (last.incomplete) " · incomplete" else "", style = MaterialTheme.typography.labelSmall)
+        }
+      }
+    }
+  }
+  Text("Counts are unique within each run; repeats across runs count again. Profiles can overlap and share cooldowns. " +
+    "Use the same profit filters when comparing strategies. Estimates are not verified sales.", style = MaterialTheme.typography.labelSmall)
+}
+
+@Composable
 private fun CloudIntelligencePanel(scanning: Boolean, compatible: Boolean) {
   val context = LocalContext.current
   var expanded by remember { mutableStateOf(false) }
@@ -5426,7 +5557,7 @@ private fun CloudIntelligencePanel(scanning: Boolean, compatible: Boolean) {
       CompactHeader("Personal database", expanded, { expanded = !expanded },
         if (cloud.connected) "${cloud.productCount ?: 0} products" else "Not connected")
       if (!expanded && cloud.connected) Text(
-        if (cloud.replenishmentOnly) "Replenishment scan selected" else if (cloud.databaseOnly) "Database-only scan selected" else if (cloud.pendingCount > 0) "${cloud.pendingCount} outcomes pending sync" else "Learns from completed scans",
+        if (cloud.strategyOnly) "${cloudDiscoveryLabels[cloud.discoveryStrategy]} only" else if (cloud.replenishmentOnly) "Replenishment scan selected" else if (cloud.databaseOnly) "Database-only scan selected" else if (cloud.pendingCount > 0) "${cloud.pendingCount} outcomes pending sync" else "Learns from completed scans",
         style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
       if (expanded) {
         Text(cloud.status, style = MaterialTheme.typography.bodySmall)
@@ -5441,6 +5572,15 @@ private fun CloudIntelligencePanel(scanning: Boolean, compatible: Boolean) {
               { cloud.updateReplenishmentMode(it) }, enabled && compatible)
             if (cloud.replenishmentOnly) Text("Recheck due products with a previous qualifying match; no new candidate discovery.",
               style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+          }
+          if (cloud.databaseOnly && cloud.databaseVersion >= 5) {
+            CompactCheck("Selected discovery strategy only", cloud.strategyOnly,
+              { cloud.updateStrategyOnlyMode(it) }, enabled && compatible && cloud.discoveryStrategy in cloudDiscoveryRotation)
+            if (cloud.discoveryStrategy !in cloudDiscoveryRotation)
+              Text("Choose a specific discovery strategy below to enable strategy-only scanning.", style = MaterialTheme.typography.labelSmall)
+            if (cloud.strategyOnly) Text("${cloudDiscoveryLabels[cloud.discoveryStrategy]} · " +
+              (cloud.profileDue[cloud.discoveryStrategy]?.let { "${it.first} due (${it.second} first check)" } ?: "due count unavailable") +
+              " · no fallback to other profiles.", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
           }
           if (cloud.databaseOnly && !compatible) Text("Select Automatic, Amazon-first and all categories, or turn off database-only.",
             style = MaterialTheme.typography.labelSmall)
@@ -5493,7 +5633,7 @@ private fun CloudIntelligencePanel(scanning: Boolean, compatible: Boolean) {
             Text("Discovery strategy", style = MaterialTheme.typography.labelMedium)
             CompactDropdown(cloud.discoveryStrategy, cloudDiscoveryLabels.keys.toList(),
               { cloud.updateDiscoveryStrategy(context, it) }, label = { cloudDiscoveryLabels[it] ?: it },
-              enabled = enabled && cloud.keepaConfigured)
+              enabled = enabled && (cloud.keepaConfigured || cloud.databaseVersion >= 5))
             Text(cloudDiscoveryDescription(cloud.discoveryStrategy), style = MaterialTheme.typography.labelSmall)
             if (cloud.discoverySummary.isNotBlank()) Text(cloud.discoverySummary,
               style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
@@ -5503,6 +5643,7 @@ private fun CloudIntelligencePanel(scanning: Boolean, compatible: Boolean) {
           Text("Keepa discovery: up to 50 ASINs; current price \$40–\$200, 90-day average new price at least \$40, estimated monthly sales 10+. Finder budget and token reserve enforced by Worker.",
             style = MaterialTheme.typography.labelSmall)
           }
+          if (cloud.databaseVersion >= 5 || cloud.profileRuns.isNotEmpty()) DiscoveryPerformancePanel(cloud)
           OutlinedButton(onClick = { cloud.discover(context) }, enabled = enabled && cloud.keepaConfigured,
             modifier = Modifier.fillMaxWidth()) { Text("Discover candidates") }
           Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -7934,7 +8075,8 @@ private data class ScanConfig(
   val cloudCandidates: Boolean = false,
   val cloudDiscovery: Boolean = false,
   val cloudOnly: Boolean = false,
-  val cloudReplenishment: Boolean = false
+  val cloudReplenishment: Boolean = false,
+  val cloudProfile: String? = null
 )
 
 // One scan per process. UI can be recreated without restarting the scan.
@@ -8156,7 +8298,7 @@ private object ScanRuntime {
     private val hybridEnabled = !config.cloudOnly && config.hybridDiscovery && config.automatic &&
       config.quantityMode && config.adaptiveDiscovery
     private val wide = if (hybridEnabled) wideHybridBudget(limit) else null
-    private val scanDirection = if (config.cloudOnly && config.cloudReplenishment) "Replenishment" else if (config.cloudOnly) "Database-only" else if (wide != null) "Hybrid wide" else if (hybridEnabled) "Hybrid" else "Amazon-first"
+    private val scanDirection = if (config.cloudProfile != null) "Strategy · ${cloudDiscoveryLabels[config.cloudProfile]}" else if (config.cloudOnly && config.cloudReplenishment) "Replenishment" else if (config.cloudOnly) "Database-only" else if (wide != null) "Hybrid wide" else if (hybridEnabled) "Hybrid" else "Amazon-first"
     private val hybridDetailCap = wide?.supplyDetails ?: minOf(16, maxOf(1, limit / 5))
     private val hybridLookupCap = wide?.supplyLookups ?: minOf(8, maxOf(1, limit / 10))
     private var deeperSearches = 0
@@ -8253,7 +8395,8 @@ private object ScanRuntime {
           "scanner" -> "Scanner database"
           else -> "Personal database"
         }
-        return "$origin · ${if (due.previouslyChecked) "refresh" else "first check"}"
+        return "$origin · ${if (due.previouslyChecked) "refresh" else "first check"}" +
+          (config.cloudProfile?.let { " · ${cloudDiscoveryLabels[it]}" } ?: "")
       }
       return "Category discovery"
     }
@@ -8467,14 +8610,19 @@ private object ScanRuntime {
     )
 
     suspend fun execute() {
+      var completedFlow = false
       try {
+        if (config.cloudProfile != null && (!config.cloudOnly || config.cloudReplenishment))
+          throw IllegalStateException("Strategy-only scan requires database-only mode.")
         checkCapabilities()
         if (config.cloudOnly && !stopRequested) {
-          databaseOnlyDue = CloudIntelligence.candidates(context, minOf(30, maxOf(1, limit / 2)), false, config.cloudReplenishment)
+          databaseOnlyDue = CloudIntelligence.candidates(context, minOf(30, maxOf(1, limit / 2)), false, config.cloudReplenishment, config.cloudProfile)
             ?: throw IllegalStateException("Could not load due database products. No broad search started.")
           if (databaseOnlyDue.isEmpty()) {
             finishSummary()
-            searchMessage += if (config.cloudReplenishment)
+            searchMessage += if (config.cloudProfile != null)
+              " No ${cloudDiscoveryLabels[config.cloudProfile]} products are due. No eBay searches were made. Discover candidates manually or try again later."
+            else if (config.cloudReplenishment)
               " No replenishment products are due. No eBay searches were made. Try again later."
             else " No database products are due. No eBay searches were made. Discover candidates manually or try again later."
             return
@@ -8503,6 +8651,7 @@ private object ScanRuntime {
           enrichResultFees()
           optionalFeeMs = SystemClock.elapsedRealtime() - started
         }
+        completedFlow = true
       } catch (e: ScanStoppedException) { /* summarize completed work below */ }
       catch (e: CancellationException) { throw e }
       catch (e: Exception) { haltReason = e.message.orEmpty().ifBlank { e.javaClass.simpleName }.take(200) }
@@ -8521,6 +8670,10 @@ private object ScanRuntime {
         }
         runCatching { persistKnownListingHistory(context, verifiedListingKeys) }
         runCatching { priceStore.close() }
+        if (generation == runGeneration && config.cloudProfile != null) {
+          val saved = runCatching { recordProfilePerformance(completedFlow) }.getOrDefault(false)
+          if (!saved) historyWarning = listOf(historyWarning, "Discovery performance could not be saved").filter { it.isNotBlank() }.joinToString(" · ")
+        }
         if (generation == runGeneration) { networkPaused = false; pricingStage = false }
       }
       if (CloudIntelligence.connected && generation == runGeneration) {
@@ -8559,6 +8712,8 @@ private object ScanRuntime {
       catch (e: ScanStoppedException) { throw e }
       catch (e: CancellationException) { throw e }
       catch (e: Exception) { throw IllegalStateException("Deploy the reverse-search Worker before using Amazon-first.", e) }
+      if (config.cloudProfile != null && capabilities.optInt("personalDatabaseVersion", 0) < 5)
+        throw IllegalStateException("Deploy the strategy-scan Worker before scanning. No broad search started.")
       if (capabilities.optInt("reverseSearchVersion", 0) < 1)
         throw IllegalStateException("Deploy the reverse-search Worker before using Amazon-first.")
       if (capabilities.optInt("shippingContextVersion", 0) < 1)
@@ -10185,15 +10340,39 @@ private object ScanRuntime {
       }
     }
 
+    private fun currentProfitCandidates(): List<ScannerDeal> = criteria?.let {
+      selectResults(scannerResults, it.copy(matchPriorityFilter = "All matches", showHistoricalOpportunity = false, showNoOffer = false))
+    } ?: scannerResults
+
+    private fun recordProfilePerformance(completedFlow: Boolean): Boolean {
+      val strategy = config.cloudProfile ?: return true
+      if (cloudLookupCount == 0 && ebayAttempts == 0) return true
+      val scoped = currentProfitCandidates().filter {
+        it.amazon.asin in cloudChosen && it.basis == EstimateBasis.CURRENT &&
+          it.hasEstimate && it.profitPerSale > 0.0 && it.cashSurplus > 0.0
+      }
+      val qualified = scoped.filter { it.matchConfidence != MatchConfidence.LOW }
+        .sortedByDescending { it.cashSurplus }.distinctBy { listingKey(it.ebay) }
+      val qualifiedKeys = qualified.map { listingKey(it.ebay) }.toSet()
+      val review = scoped.filter { it.matchConfidence == MatchConfidence.LOW }
+        .map { listingKey(it.ebay) }.toSet() - qualifiedKeys
+      val incomplete = !completedFlow || stopRequested || haltReason.isNotBlank() || pricingNotice.isNotBlank() ||
+        catalogErrors + pricingErrors + feeBatchErrors + ebaySearchErrors + ebayDetailErrors > 0
+      return CloudIntelligence.recordProfileRun(context, DiscoveryProfileRun(strategy, cloudLookupCount,
+        cloudChosen.intersect(researchedTargets).size, checked, ebayAttempts, qualified.size,
+        qualified.map { it.amazon.asin }.distinct().size, review.size,
+        (SystemClock.elapsedRealtime() - scanStartedAt) / 1000L, incomplete,
+        qualified.maxOfOrNull { it.profitPerSale }?.takeIf { it.isFinite() },
+        qualified.sumOf { it.roi.takeIf { value -> value.isFinite() } ?: 0.0 }.takeIf { it.isFinite() } ?: 0.0))
+    }
+
     private fun finishSummary() {
       // Keep the actual queued total on an interrupted scan; distinguish it
       // from the user-defined maximum and the number of checked listings.
       candidateCount = maxOf(candidateCount, checked)
       val positive = matchedRows.filter { it.profitPerSale > 0.0 && it.cashSurplus > 0.0 }
       val uniquePositive = positive.map { listingKey(it.ebay) }.toSet()
-      val allProfitCandidates = criteria?.let {
-        selectResults(scannerResults, it.copy(matchPriorityFilter = "All matches", showHistoricalOpportunity = false, showNoOffer = false))
-      } ?: scannerResults
+      val allProfitCandidates = currentProfitCandidates()
       val qualifiedRows = allProfitCandidates.filter { it.matchConfidence != MatchConfidence.LOW && it.hasEstimate && it.basis == EstimateBasis.CURRENT }
       val qualified = qualifiedRows.map { listingKey(it.ebay) }.toSet()
       val reviewRows = allProfitCandidates.filter { it.matchConfidence == MatchConfidence.LOW }
@@ -10230,6 +10409,7 @@ private object ScanRuntime {
         (if (pricingNotice.isNotBlank()) "$pricingNotice\n" else "") +
         "${quantityMatched.size} quantity matches · ${uniquePositive.size} positive full-lot matches" +
         "\nQualifying target sources: $originSummary\nFirst seen: $newQualified · Returning: $returningQualified" +
+        (config.cloudProfile?.let { "\nStrategy only: ${cloudDiscoveryLabels[it]}" } ?: "") +
         (if (config.cloudOnly) "\nDatabase only: $cloudLookupCount due lookups · $cloudPricedCount price slots · ${cloudChosen.intersect(researchedTargets).size} searched" else "") +
         (if (hybridEnabled) "\nHybrid supply: $supplySearches searches · $supplyIdentityHits medium/high identity hits · $supplyQualified qualifying" else "") +
         (wide?.let { "\nWide coverage: $amazonCatalogSearches/${it.catalogFamilies} families · $ebayQueries/${it.ebaySearches} searches · $searchedTargetCount Amazon targets searched\nExact identity: $identityLaneSearches searches · $identityLanePromising promising summary hits\nFirst seen in retained history: ${qualified.count { !ScanRuntime.previouslySeen(it) }} qualifying · previously seen: ${qualified.count { ScanRuntime.previouslySeen(it) }}\nOverlap: $prefetchedReused primary pages reused · $learnedPriceSlots learned ASIN slots" } ?: "")
@@ -12115,6 +12295,7 @@ class MainActivity : ComponentActivity() {
                         // Capture the selected settings so changes cannot affect a running scan.
                         val mode = automaticMode
                         val cloudOnly = CloudIntelligence.databaseOnly
+                        val cloudProfile = CloudIntelligence.discoveryStrategy.takeIf { cloudOnly && CloudIntelligence.strategyOnly }
                         val continuousTarget = !cloudOnly && !amazonFirst && targetScanMode
                         val limit = if (cloudOnly) minOf(60, effectiveScanLimit) else if (continuousTarget) targetRoundSize else effectiveScanLimit
                         val quantityMode = includeQuantityMatches
@@ -12129,6 +12310,10 @@ class MainActivity : ComponentActivity() {
                         if (cloudOnly && (!CloudIntelligence.connected || !mode || !amazonFirst ||
                             selectedCategories.size != productCategories.size)) {
                           ScanRuntime.searchMessage = "Database-only requires a connected database, Automatic, Amazon-first and all categories. No broad scan started."
+                        } else if (cloudProfile != null && (CloudIntelligence.databaseVersion < 5 || cloudProfile !in cloudDiscoveryRotation)) {
+                          ScanRuntime.searchMessage = "Select one discovery strategy and deploy the strategy-scan Worker. No broad scan started."
+                        } else if (cloudProfile != null && !showCurrentOpportunity) {
+                          ScanRuntime.searchMessage = "Enable Currently profitable in Opportunity Types for comparable strategy tests."
                         } else if (!cloudOnly && (queries.isEmpty() || queries.any { it.keyword.isBlank() })) {
                           ScanRuntime.searchMessage = "Select at least one category or enter a keyword."
                         } else if (queries.any { excludedResearchTitle(it.keyword) }) {
@@ -12153,7 +12338,7 @@ class MainActivity : ComponentActivity() {
                                 selectedCategories.size == productCategories.size,
                               !cloudOnly && CloudIntelligence.connected && CloudIntelligence.useCandidates && CloudIntelligence.autoDiscover &&
                                 mode && amazonFirst && selectedCategories.size == productCategories.size, cloudOnly,
-                              cloudOnly && CloudIntelligence.replenishmentOnly))) {
+                              cloudOnly && CloudIntelligence.replenishmentOnly, cloudProfile))) {
                             if (Build.VERSION.SDK_INT >= 33 &&
                               context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED &&
                               !prefs.getBoolean("notificationPermissionAsked", false)) {
@@ -12171,6 +12356,7 @@ class MainActivity : ComponentActivity() {
                     Text(when {
                       stopRequested -> "Stopping..."
                       scanning -> "Stop Scanning"
+                      CloudIntelligence.databaseOnly && CloudIntelligence.strategyOnly -> "Scan ${cloudDiscoveryLabels[CloudIntelligence.discoveryStrategy]}"
                       CloudIntelligence.databaseOnly && CloudIntelligence.replenishmentOnly -> "Scan Replenishment"
                       CloudIntelligence.databaseOnly -> "Scan Database"
                       else -> "Start Scanning"
