@@ -5067,7 +5067,7 @@ private fun cloudDiscoveryDescription(key: String): String = when (key) {
   "low_competition" -> "New price \$40–\$250; 90-day average at least \$40; estimated monthly sales 10+; 1–5 new offers; 90-day average offers at most 8; Amazon out of stock at least 50% of 90 days."
   "balanced" -> "New price \$40–\$200; 90-day average at least \$40; estimated monthly sales 20+; 1–12 new offers; 90-day average offers at most 15."
   "scarcity" -> "New price \$40–\$300; 90-day average at least \$35; estimated monthly sales 5+; 1–3 new offers; new-offer stock gaps at least 20% of 90 days."
-  "multipack" -> "New price \$25–\$200; 90-day average at least \$25; estimated monthly sales 10+; 1–12 new offers; 90-day average offers at most 15; catalog package quantity 2+. Not proof of sellable pack size."
+  "multipack" -> "New price \$25–\$200; 90-day average at least \$25; estimated monthly sales 10+; 1–12 new offers; 90-day average offers at most 15; catalog package quantity 2+. Strategy-only quantity scans screen for explicit retail packs of 2–24 and research related pack sizes. Not proof of retail packaging."
   else -> "Rotates low competition, balanced demand, scarcity and multi-pack signals, one page per discovery. Each strategy has its own page cursor."
 }
 
@@ -5076,13 +5076,15 @@ private fun cloudDiscoveryDescription(key: String): String = when (key) {
 private data class DiscoveryProfileRun(
   val strategy: String, val attempted: Int, val searched: Int, val checked: Int,
   val requests: Int, val qualifying: Int, val products: Int, val review: Int,
-  val seconds: Long, val incomplete: Boolean, val bestNet: Double?, val roiSum: Double
+  val seconds: Long, val incomplete: Boolean, val bestNet: Double?, val roiSum: Double,
+  val relatedSearched: Int = 0, val relatedQualifying: Int = 0
 ) {
   fun json(): JSONObject = JSONObject().put("strategy", strategy).put("attempted", attempted)
     .put("searched", searched).put("checked", checked).put("requests", requests)
     .put("qualifying", qualifying).put("products", products).put("review", review)
     .put("seconds", seconds).put("incomplete", incomplete)
     .put("bestNet", bestNet ?: JSONObject.NULL).put("roiSum", roiSum)
+    .put("relatedSearched", relatedSearched).put("relatedQualifying", relatedQualifying)
   companion object {
     fun read(row: JSONObject): DiscoveryProfileRun? {
       val strategy = row.optString("strategy")
@@ -5097,11 +5099,14 @@ private data class DiscoveryProfileRun(
       val seconds = row.optLong("seconds", -1)
       val best = row.optDouble("bestNet").takeIf { it.isFinite() && it > 0 }
       val roi = row.optDouble("roiSum", 0.0)
+      val relatedSearched = row.optInt("relatedSearched", 0)
+      val relatedQualifying = row.optInt("relatedQualifying", 0)
+      if (relatedSearched !in 0..30 || relatedQualifying !in 0..qualifying) return null
       if (attempted !in 0..30 || searched !in 0..attempted || checked !in 0..60 ||
           requests < 0 || qualifying !in 0..checked || review !in 0..checked ||
           products < 0 || seconds < 0 || !roi.isFinite()) return null
       return DiscoveryProfileRun(strategy, attempted, searched, checked, requests, qualifying,
-        products, review, seconds, row.optBoolean("incomplete"), best, roi)
+        products, review, seconds, row.optBoolean("incomplete"), best, roi, relatedSearched, relatedQualifying)
     }
   }
 }
@@ -5624,12 +5629,16 @@ private fun DiscoveryPerformancePanel(cloud: CloudIntelligence) {
           Text("${group.size} runs · ${group.count { it.incomplete }} incomplete · $searched searched / $attempts attempted",
             style = MaterialTheme.typography.labelSmall)
           Text("$qualified qualifying · $productHits matched ASINs · $review review only", style = MaterialTheme.typography.bodySmall)
+          if (key == "multipack") Text("Due targets above · related pack variants: ${group.sumOf { it.relatedSearched.toLong() }} searched, ${group.sumOf { it.relatedQualifying.toLong() }} qualifying (included in deals).",
+            style = MaterialTheme.typography.labelSmall)
           Text("$inspected listings checked · $requests eBay requests", style = MaterialTheme.typography.labelSmall)
           Text("$dealYield deals / 100 requests · ${seconds / 60}m ${seconds % 60}s total", style = MaterialTheme.typography.labelSmall)
           Text("Best net/pack $bestLabel · Avg ROI $roiLabel",
             style = MaterialTheme.typography.labelSmall)
           val last = group.first()
-          Text("Last: ${last.searched} searched · ${last.qualifying} deals · ${last.requests} requests" +
+          Text("Last: ${last.searched} searched" +
+            (if (last.relatedSearched > 0) " + ${last.relatedSearched} related" else "") +
+            " · ${last.qualifying} deals · ${last.requests} requests" +
             if (last.incomplete) " · incomplete" else "", style = MaterialTheme.typography.labelSmall)
         }
       }
@@ -5679,6 +5688,8 @@ private fun CloudIntelligencePanel(scanning: Boolean, compatible: Boolean) {
             if (cloud.strategyOnly) Text("${cloudDiscoveryLabels[cloud.discoveryStrategy]} · " +
               (cloud.profileDue[cloud.discoveryStrategy]?.let { "${it.first} due (${it.second} first check)" } ?: "due count unavailable") +
               " · no fallback to other profiles.", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+            if (cloud.strategyOnly && cloud.discoveryStrategy == "multipack")
+              Text("With quantity matching enabled: within the 30 catalog lookup cap, up to 6 searches for related pack sizes. No new Keepa page.", style = MaterialTheme.typography.labelSmall)
           }
           if (cloud.databaseOnly && !compatible) Text("Select Automatic, Amazon-first and all categories, or turn off database-only.",
             style = MaterialTheme.typography.labelSmall)
@@ -7432,6 +7443,106 @@ private val reverseQueryFiller = setOf("premium", "professional", "quality", "ul
 private fun reverseHasPhysicalPack(product: AmazonProduct): Boolean =
   product.explicitPhysicalPackCount()?.let { it == product.quantityEvidence.count } == true
 
+// Multi-pack discovery is intentionally stricter than ordinary catalog
+// matching. Count/ct alone can describe contents of ONE package, not a
+// seller's retail inventory. Keepa packageQuantity is only a seed signal.
+private const val RETAIL_DISCOVERY_MAX_PACK = 24
+private val retailOuterPackAfter = Regex(
+  """\b(?:pack)\s+of\s+($QUANTITY_TOKEN)\b""", RegexOption.IGNORE_CASE)
+private val retailOuterPackBefore = Regex(
+  """\b($QUANTITY_TOKEN|$PACK_ALIAS)\s*[-‐‑– ]?\s*(?:packs?|pks?)\b(?!\s+of\s+)""",
+  RegexOption.IGNORE_CASE)
+private val retailNamedUnitCount = Regex(
+  """(?<![A-Za-z0-9./-])($QUANTITY_TOKEN|single)\s+(?:$PHYSICAL_UNIT_NOUN)\b""",
+  RegexOption.IGNORE_CASE)
+private val retailContainerCount = Regex(
+  """(?<![A-Za-z0-9./-])($QUANTITY_TOKEN|single)\s+(?:bottles?|jars?|tubs?|tins?|cans?|cartons?|boxes?|tubes?|rolls?)\b""",
+  RegexOption.IGNORE_CASE)
+private val contentsOnlyClues = Regex(
+  """\b(?:softgels?|capsules?|tablets?|pills?|gummies|servings?|wipes?|diapers?|tissues?|breast\s*milk\s+storage\s+bags?|sachets?|tea\s+bags?|coffee\s+pods?|k[- ]?cups?|sheets?|labels?|pieces?|stickers?|disposable\s+gloves?)\b""",
+  RegexOption.IGNORE_CASE)
+private fun retailSignalCounts(pattern: Regex, text: String): Set<Int> =
+  pattern.findAll(text).mapNotNull { countToken(it.groupValues[1]) }.toSet()
+private fun retailDiscoveryRejection(product: AmazonProduct, allowSingle: Boolean = false): String? {
+  val pack = product.quantityEvidence.count ?: return "retail pack not confirmed"
+  if (!reverseHasPhysicalPack(product)) return "retail pack not confirmed"
+  if (componentPackageRisk(product.title)) return "retail contents/composite"
+  if (pack > RETAIL_DISCOVERY_MAX_PACK) return "large count, outside retail-pack lane"
+  if (pack < 2 && !allowSingle) return "single package, not a multipack seed"
+  val text = product.title + " " + product.size
+  // Check the RAW wording; normalizedAmazonCountText deliberately collapses
+  // some one-factor nests for regular comparison, which is not sufficient
+  // to establish an outer retail pack.
+  val outer = retailSignalCounts(retailOuterPackAfter, text) + retailSignalCounts(retailOuterPackBefore, text)
+  val named = retailSignalCounts(retailNamedUnitCount, text)
+  val containers = retailSignalCounts(retailContainerCount, text)
+  if (outer.any { it != pack }) return "outer package count differs"
+  if (contentsOnlyClues.containsMatchIn(text) && pack > 1 && pack !in containers)
+    return "package contents, outer retail units not corroborated"
+  if (pack in outer || pack in named || pack in containers) return null
+  // A one-unit sibling is eligible only with an explicit single count,
+  // never a structured-only 1. Its own live quote and matching still apply.
+  if (allowSingle && pack == 1 && !contentsOnlyClues.containsMatchIn(text)) return null
+  return "count/ct without retail pack wording"
+}
+
+private val retailSupplyDuration = Regex(
+  """\b[0-9]{1,3}\s*[- ]?\s*(?:days?|weeks?|months?)\s+supply\b""", RegexOption.IGNORE_CASE)
+private fun retailFamilyText(product: AmazonProduct): String {
+  var clean = stripQuantity(normalizedAmazonCountText(cleanCatalogTitle(product.title)))
+  clean = retailSupplyDuration.replace(clean, " ")
+  // For discovery only, omit an explicit model token so a pack-specific
+  // SKU does not hide independently listed sibling packs. Never mutate
+  // the original catalog row or identifiers used by final matching.
+  for (model in (product.models + product.model).distinct()) {
+    val code = model.trim()
+    if (code.length in 4..30 && code.any { it.isLetter() } && code.any { it.isDigit() }) {
+      clean = Regex("""(?<![A-Za-z0-9])${Regex.escape(code)}(?![A-Za-z0-9])""",
+        RegexOption.IGNORE_CASE).replace(clean, " ")
+    }
+  }
+  return clean.replace(Regex("""\s+"""), " ").trim()
+}
+private fun retailFamilyKeyword(product: AmazonProduct): String {
+  val clean = retailFamilyText(product)
+  if (meaningfulTitle(clean).size < 3 || product.identityFacts.brandKey.isBlank()) return ""
+  return reverseBulkKeyword(product.copy(title = clean)).takeIf { titleWords(it).size >= 3 }.orEmpty()
+}
+private fun retailFamilyWords(product: AmazonProduct): Set<String> =
+  meaningfulTitle(retailFamilyText(product)).filterNot { it in quantityNoise || it in reverseQueryFiller }.toSet()
+
+// Candidate relationship, not unit identity: each resulting ASIN is priced
+// separately and must pass the existing strict eBay-to-ASIN checks.
+private fun retailFamilyRelated(seed: AmazonProduct, other: AmazonProduct): Boolean {
+  if (seed.asin == other.asin || seed.quantityEvidence.count == other.quantityEvidence.count ||
+      retailDiscoveryRejection(other, allowSingle = true) != null) return false
+  val a = seed.identityFacts
+  val b = other.identityFacts
+  if (a.brandKey.isBlank() || a.brandKey != b.brandKey ||
+      a.brandKey !in a.brandPhrases || b.brandKey !in b.brandPhrases) return false
+  val left = retailFamilyWords(seed)
+  val right = retailFamilyWords(other)
+  val shared = left.intersect(right).size
+  if (shared < 3 || shared.toDouble() / minOf(left.size, right.size).coerceAtLeast(1) < 0.80 ||
+      2.0 * shared / (left.size + right.size).coerceAtLeast(1) < 0.70) return false
+  if (measurementConflictReason(a.titleMeasures, b.titleMeasures) != null ||
+      measurementConflictReason(a.sizeMeasures, b.sizeMeasures) != null ||
+      measurementConflictReason(a.combinedMeasures, b.combinedMeasures) != null) return false
+  val colorsA = a.words.intersect(reverseColorWords)
+  val colorsB = b.words.intersect(reverseColorWords)
+  if (colorsA.isNotEmpty() && colorsB.isNotEmpty() && colorsA != colorsB) return false
+  if (seed.color.isNotBlank() && other.color.isNotBlank() &&
+      knownValue(seed.color) != knownValue(other.color)) return false
+  val variantsA = a.words.intersect(reverseVariantWords)
+  val variantsB = b.words.intersect(reverseVariantWords)
+  if (variantsA.isNotEmpty() && variantsB.isNotEmpty() && variantsA != variantsB) return false
+  val rolesA = a.offered.roles
+  val rolesB = b.offered.roles
+  if (rolesA != rolesB) return false
+  if (materialConflict(seed.title, other.title, seed.material, other.material)) return false
+  return true
+}
+
 // Search wording only: do not require the Amazon retail SKU for a bulk lot.
 // Preserve title variants and meaningful product words; identity checks still
 // use the unmodified catalog titles, identifiers and structured attributes.
@@ -8413,6 +8524,14 @@ private object ScanRuntime {
     private val hybridEnabled = !config.cloudOnly && config.hybridDiscovery && config.automatic &&
       config.quantityMode && config.adaptiveDiscovery
     private val wide = if (hybridEnabled) wideHybridBudget(limit) else null
+    private val retailFamilyMode = config.cloudOnly && config.cloudProfile == "multipack" && config.quantityMode
+    private val retailFamilyDerived = linkedMapOf<String, String>() // sibling ASIN -> due seed ASIN
+    private val retailFamilyScreened = linkedMapOf<String, Int>()
+    private val retailFamilyExamples = mutableListOf<String>()
+    private var retailFamilyLookups = 0
+    private var retailFamilyPriced = 0
+    private var retailFamilyWholesaleSearches = 0
+    private var retailFamilyClearanceSearches = 0
     private val scanDirection = if (config.cloudProfile != null) "Strategy · ${cloudDiscoveryLabels[config.cloudProfile]}" else if (config.cloudOnly && config.cloudReplenishment) "Replenishment" else if (config.cloudOnly) "Database-only" else if (wide != null) "Hybrid wide" else if (hybridEnabled) "Hybrid" else "Amazon-first"
     private val hybridDetailCap = wide?.supplyDetails ?: minOf(16, maxOf(1, limit / 5))
     private val hybridLookupCap = wide?.supplyLookups ?: minOf(8, maxOf(1, limit / 10))
@@ -8513,6 +8632,8 @@ private object ScanRuntime {
         return "$origin · ${if (due.previouslyChecked) "refresh" else "first check"}" +
           (config.cloudProfile?.let { " · ${cloudDiscoveryLabels[it]}" } ?: "")
       }
+      val seed = retailFamilyDerived[asin]
+      if (seed != null) return "Multi-pack family · related ASIN from $seed"
       return "Category discovery"
     }
     private var cloudLookupCount = 0
@@ -8866,7 +8987,13 @@ private object ScanRuntime {
         searchMessage = "Personal database · loading due products..."
         val due = if (config.cloudOnly) databaseOnlyDue.take(slots)
           else CloudIntelligence.candidates(context, slots, config.cloudDiscovery).orEmpty()
-        for (candidate in due) {
+        // Trade at most six exact catalog lookups for related-family lookups.
+        // If the first seeds are unusable, keep spending slots on exact due
+        // ASINs until there is at least one eligible seed.
+        val familyReserve = if (retailFamilyMode && slots >= 2) minOf(6, maxOf(1, slots / 5)) else 0
+        for ((dueIndex, candidate) in due.withIndex()) {
+          if (familyReserve > 0 && dueIndex >= slots - familyReserve &&
+              groups.any { group -> group.firstOrNull()?.let { retailFamilyKeyword(it.product).isNotBlank() } == true }) break
           val asin = candidate.asin
           if (stopRequested || haltReason.isNotBlank()) break
           val label = "Personal database · exact ASIN $asin"
@@ -8891,7 +9018,20 @@ private object ScanRuntime {
               else cloudAttemptReasons[asin] = "rank_filter"
               continue
             }
-            val keyword = reverseModelQuery(product) ?: reverseKeyword(product)
+            if (retailFamilyMode) {
+              val retailReason = retailDiscoveryRejection(product)
+              if (retailReason != null) {
+                retailFamilyScreened[retailReason] = (retailFamilyScreened[retailReason] ?: 0) + 1
+                if (retailFamilyExamples.size < 4)
+                  retailFamilyExamples.add("$asin: ${product.title.take(100)} [size=${product.size.take(65)}]: $retailReason")
+                // A strategy-specific skip is NOT a conclusive rejection or
+                // no-supply outcome. Use the existing temporary defer reason.
+                cloudAttemptReasons[asin] = "pack_unknown"
+                continue
+              }
+            }
+            val keyword = (if (retailFamilyMode) retailFamilyKeyword(product).takeIf { it.isNotBlank() } else null)
+              ?: reverseModelQuery(product) ?: reverseKeyword(product)
             if (keyword.isBlank() || excludedResearchTitle(keyword)) {
               cloudAttemptReasons[asin] = "identity_unresolved"
               continue
@@ -8908,6 +9048,52 @@ private object ScanRuntime {
             catalogErrors++
             lastError = e.message.orEmpty().take(180)
             if (e is WorkerRequestException && e.throttled) haltReason = "Amazon catalog request allowance reached."
+          }
+        }
+        if (retailFamilyMode && familyReserve > 0 && groups.isNotEmpty() && !stopRequested && haltReason.isBlank()) {
+          val familyCap = minOf(6, (slots - cloudLookupCount).coerceAtLeast(0))
+          val seeds = groups.mapNotNull { it.firstOrNull() }
+            .filter { retailFamilyKeyword(it.product).isNotBlank() }
+            .distinctBy { discoveryKey(it.source) }
+            .sortedWith(compareByDescending<ReverseCatalogCandidate> { reverseCatalogPriority(it.product) }
+              .thenBy { it.product.quantityEvidence.count ?: Int.MAX_VALUE })
+          for (seed in seeds) {
+            if (stopRequested || haltReason.isNotBlank() || retailFamilyLookups >= familyCap) break
+            val term = retailFamilyKeyword(seed.product)
+            val label = "Multi-pack family · related sizes: ${term.take(65)}"
+            searchMessage = label
+            try {
+              retailFamilyLookups++
+              amazonCatalogSearches++
+              val encoded = URLEncoder.encode(term, "UTF-8")
+              val rows = catalogLookup("amazon-search?q=$encoded&details=1&limit=20", label, supply = false)
+              decodedCatalogAsins.addAll(rows.map { it.asin })
+              val seenSizes = groups.flatten().filter { discoveryKey(it.source) == discoveryKey(seed.source) }
+                .mapNotNull { it.product.quantityEvidence.count }.toMutableSet()
+              val siblings = rows.filter {
+                it.asin !in allCatalogAsins && reverseCatalogRejection(it, criteria) == null &&
+                  retailFamilyRelated(seed.product, it)
+              }.sortedWith(compareBy<AmazonProduct> { it.quantityEvidence.count ?: Int.MAX_VALUE }
+                .thenByDescending { reverseCatalogPriority(it) })
+                .filter { seenSizes.add(it.quantityEvidence.count ?: -1) }.take(2)
+              if (siblings.isNotEmpty()) {
+                val groupIndex = groups.indexOfFirst { group -> group.firstOrNull()?.product?.asin == seed.product.asin }
+                if (groupIndex >= 0) {
+                  val added = siblings.map { ReverseCatalogCandidate(it, seed.source) }
+                  groups[groupIndex] = groups[groupIndex] + added
+                  siblings.forEach {
+                    retailFamilyDerived[it.asin] = seed.product.asin
+                    allCatalogAsins.add(it.asin)
+                  }
+                }
+              }
+            } catch (e: ScanStoppedException) { throw e }
+            catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+              catalogErrors++
+              lastError = e.message.orEmpty().take(180)
+              if (e is WorkerRequestException && e.throttled) haltReason = "Amazon catalog request allowance reached."
+            }
           }
         }
       }
@@ -8973,7 +9159,8 @@ private object ScanRuntime {
         maxOf(60, roundedAmazonCap) else roundedAmazonCap
       // Hybrid trades part of the original pricing/search budget for actual
       // supply-led discovery; it does not start a second full scan.
-      val amazonCap = if (config.cloudOnly) minOf(30, searchBudget, groups.size)
+      val amazonCap = if (retailFamilyMode) minOf(30, searchBudget, allCatalogAsins.size)
+      else if (config.cloudOnly) minOf(30, searchBudget, groups.size)
       else if (wide != null)
         minOf(wide.initialPrices, searchBudget - supplySearchBudget(searchBudget))
       else if (hybridEnabled)
@@ -9021,8 +9208,12 @@ private object ScanRuntime {
         chosen
       } else (supplyPreferred + baseline).distinctBy { it.product.asin }.take(amazonCap)
       val dueSample = cloudChosen.mapNotNull { candidateByAsin[it] }.take(if (config.cloudOnly) amazonCap else maxOf(1, amazonCap / 3))
-      val sample = (dueSample + normalSample).distinctBy { it.product.asin }.take(amazonCap)
+      val relatedSample = if (retailFamilyMode)
+        balancedReverseCatalog(groups.map { group -> group.filter { it.product.asin in retailFamilyDerived } }, amazonCap)
+      else emptyList()
+      val sample = (dueSample + relatedSample + normalSample).distinctBy { it.product.asin }.take(amazonCap)
       cloudPricedCount = sample.count { it.product.asin in cloudChosen }
+      retailFamilyPriced = sample.count { it.product.asin in retailFamilyDerived }
       val sampledAsins = sample.map { it.product.asin }.toSet()
       supplyInformedAsins = supplyPreferred.count { it.product.asin in sampledAsins }
       sampled = sample.size
@@ -9840,6 +10031,7 @@ private object ScanRuntime {
           // a shorter fallback avoids losing a valid lot to over-specific text.
           val broad = shortKeyword.ifBlank { keyword }
           val variant = if (wide != null) reversePrimaryVariant(product) else variantKeyword.ifBlank { broad }
+          val familyTerm = if (retailFamilyMode) (source.keyword.takeIf { it.isNotBlank() } ?: variant) else variant
           val knownPack = reverseHasPhysicalPack(product)
           val bulkEligible = config.quantityMode && knownPack && variant.isNotBlank()
           val asin = product.asin
@@ -9862,7 +10054,33 @@ private object ScanRuntime {
             adaptiveFollowUpsSkipped++
             continue
           }
-          if (bulkEligible) {
+          if (bulkEligible && retailFamilyMode) {
+            when (pass) {
+              0 -> if (lotSearched.add(asin)) {
+                bulkFocusedSearches++
+                discoverPage(pool, target, label, "$familyTerm lot", null, userMax, true)
+              }
+              1 -> if (broadSearched.add(asin))
+                discoverPage(pool, target, label, familyTerm, null, userMax, true)
+              2 -> if (!quantityOnly && barcode != null && directCeiling >= 0.01 && exactSearched.add(asin))
+                discoverPage(pool, target, label, "", barcode, directCeiling, false)
+                else if (bulkSearched.add(asin))
+                  discoverPage(pool, target, label, "$familyTerm bulk", null, userMax, true)
+              3, 4 -> {
+                // Alternate wording by family so both wholesale and clearance
+                // get a first chance even if late low-yield rounds are pruned.
+                // Siblings use the same wording and can reuse the same page.
+                val wholesaleFirst = Math.floorMod(familyTerm.lowercase(Locale.US).hashCode(), 2) == 0
+                val wholesale = if (pass == 3) wholesaleFirst else !wholesaleFirst
+                val before = ebayQueries
+                val term = if (wholesale) "$familyTerm wholesale" else "$familyTerm clearance"
+                discoverPage(pool, target, label, term, null, userMax, true)
+                if (wholesale) retailFamilyWholesaleSearches += ebayQueries - before
+                else retailFamilyClearanceSearches += ebayQueries - before
+              }
+              5 -> if (packSearched.add(asin)) discoverPage(pool, target, label, "$variant pack", null, userMax, true)
+            }
+          } else if (bulkEligible) {
             val focusSlot = bulkOrder[asin] ?: 2
             val autoBulk = config.automatic && config.adaptiveDiscovery
             val focus = if (wide != null) wideBulkFocus(product) else reverseInitialBulkFocus(focusSlot, autoBulk)
@@ -10486,7 +10704,7 @@ private object ScanRuntime {
       val strategy = config.cloudProfile ?: return true
       if (cloudLookupCount == 0 && ebayAttempts == 0) return true
       val scoped = currentProfitCandidates().filter {
-        it.amazon.asin in cloudChosen && it.basis == EstimateBasis.CURRENT &&
+        (it.amazon.asin in cloudChosen || it.amazon.asin in retailFamilyDerived) && it.basis == EstimateBasis.CURRENT &&
           it.hasEstimate && it.profitPerSale > 0.0 && it.cashSurplus > 0.0
       }
       val qualified = scoped.filter { it.matchConfidence != MatchConfidence.LOW }
@@ -10501,7 +10719,9 @@ private object ScanRuntime {
         qualified.map { it.amazon.asin }.distinct().size, review.size,
         (SystemClock.elapsedRealtime() - scanStartedAt) / 1000L, incomplete,
         qualified.maxOfOrNull { it.profitPerSale }?.takeIf { it.isFinite() },
-        qualified.sumOf { it.roi.takeIf { value -> value.isFinite() } ?: 0.0 }.takeIf { it.isFinite() } ?: 0.0))
+        qualified.sumOf { it.roi.takeIf { value -> value.isFinite() } ?: 0.0 }.takeIf { it.isFinite() } ?: 0.0,
+        retailFamilyDerived.keys.intersect(researchedTargets).size,
+        qualified.count { it.amazon.asin in retailFamilyDerived }))
     }
 
     private fun finishSummary() {
@@ -10549,6 +10769,7 @@ private object ScanRuntime {
         "\nQualifying target sources: $originSummary\nFirst seen: $newQualified · Returning: $returningQualified" +
         (config.cloudProfile?.let { "\nStrategy only: ${cloudDiscoveryLabels[it]}" } ?: "") +
         (if (config.cloudOnly) "\nDatabase only: $cloudLookupCount due lookups · $cloudPricedCount price slots · ${cloudChosen.intersect(researchedTargets).size} searched" else "") +
+        (if (retailFamilyMode) "\nRetail-pack discovery: ${retailFamilyScreened.values.sum()} unsuitable seeds screened out · ${retailFamilyDerived.size} related ASINs · ${retailFamilyDerived.keys.intersect(researchedTargets).size} related searched" else "") +
         (if (hybridEnabled) "\nHybrid supply: $supplySearches searches · $supplyIdentityHits medium/high identity hits · $supplyQualified qualifying" else "") +
         (wide?.let { "\nWide coverage: $amazonCatalogSearches/${it.catalogFamilies} families · $ebayQueries/${it.ebaySearches} searches · $searchedTargetCount Amazon targets searched\nExact identity: $identityLaneSearches searches · $identityLanePromising promising summary hits\nFirst seen in retained history: ${qualified.count { !ScanRuntime.previouslySeen(it) }} qualifying · previously seen: ${qualified.count { ScanRuntime.previouslySeen(it) }}\nOverlap: $prefetchedReused primary pages reused · $learnedPriceSlots learned ASIN slots" } ?: "")
       searchMessage = (if (stopRequested) "Scan stopped." else if (haltReason.isNotBlank()) "Scan ended early: $haltReason" else "Scan finished.") +
@@ -10567,6 +10788,11 @@ private object ScanRuntime {
         "; indexed $indexedCandidateRows/$indexedFullRows catalog rows across $indexedListings comparisons. " +
         (if (hybridEnabled) "Catalog cache hits: initial $initialCacheHits, supply $supplyCacheHits; offer/fee quotes refreshed each scan. " else "") +
         "Catalog screening: ${decodedCatalogAsins.size} decoded ASINs, $usablePricedTargets usable priced targets. " +
+        (if (retailFamilyMode) "Retail-pack strategy: ${retailFamilyScreened.values.sum()} seeds screened out " +
+          "(" + retailFamilyScreened.entries.joinToString(" · ") { "${it.key}: ${it.value}" } + "); " +
+          "$retailFamilyLookups related-family catalog searches, ${retailFamilyDerived.size} distinct related ASINs, $retailFamilyPriced priced, " +
+          "${retailFamilyDerived.keys.intersect(researchedTargets).size} searched; $retailFamilyWholesaleSearches wholesale, $retailFamilyClearanceSearches clearance eBay searches. " +
+          (if (retailFamilyExamples.isNotEmpty()) "Retail-pack exclusions: ${retailFamilyExamples.joinToString(" | ")}. " else "") else "") +
         (if (rejectedCatalog.isNotEmpty()) "Catalog exclusions: " +
           rejectedCatalog.entries.joinToString(" · ") { "${it.key}: ${it.value.size}" } + ". " else "") +
         (if (catalogRejectionExamples.isNotEmpty())
