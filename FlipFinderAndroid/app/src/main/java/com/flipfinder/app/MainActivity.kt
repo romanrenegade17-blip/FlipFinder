@@ -254,9 +254,203 @@ private val profitDiscoverySeeds = mapOf(
     DiscoverySeed("Avery labels", "25298"), DiscoverySeed("Crayola colored pencils", "14339"),
     DiscoverySeed("Fiskars craft punch", "14339"), DiscoverySeed("Kong dog toy", "1281"))
 )
+private val expandedDiscoverySeeds = mapOf(
+  "Electronics" to listOf(
+    DiscoverySeed("Brother label printer rolls", "58058"),
+    DiscoverySeed("Casio calculator", "58058"),
+    DiscoverySeed("Epson maintenance box", "58058"),
+    DiscoverySeed("Fujitsu scanner consumables", "58058"),
+    DiscoverySeed("Logitech presentation remote", "58058"),
+    DiscoverySeed("Kensington trackball", "58058"),
+    DiscoverySeed("TP Link network switch", "58058"),
+    DiscoverySeed("Netgear WiFi adapter", "58058"),
+    DiscoverySeed("Anker card reader", "58058"),
+    DiscoverySeed("Sony camera battery charger", "58058"),
+    DiscoverySeed("Wacom pen nibs", "58058"),
+    DiscoverySeed("Canon photo paper", "58058"),
+    DiscoverySeed("Zebra thermal labels", "58058"),
+    DiscoverySeed("Dymo label printer refill", "58058"),
+    DiscoverySeed("Texas Instruments graphing calculator accessories", "58058"),
+    DiscoverySeed("Panasonic cordless phone battery", "58058"),
+    DiscoverySeed("Verbatim optical media", "58058"),
+    DiscoverySeed("StarTech adapter", "58058")),
+  "Toys & Games" to listOf(
+    DiscoverySeed("ThinkFun Rush Hour game", "220"),
+    DiscoverySeed("Melissa Doug wooden train", "220"),
+    DiscoverySeed("Schleich animal figurines", "220"),
+    DiscoverySeed("Brio railway track", "220"),
+    DiscoverySeed("Ravensburger 3D puzzle", "220"),
+    DiscoverySeed("Exploding Kittens card game", "220"),
+    DiscoverySeed("Gamewright card game", "220"),
+    DiscoverySeed("Learning Resources math counters", "220"),
+    DiscoverySeed("Kinetic Sand play set", "220"),
+    DiscoverySeed("Crayola Color Wonder", "220"),
+    DiscoverySeed("Perler bead kit", "220"),
+    DiscoverySeed("Bananagrams game", "220"),
+    DiscoverySeed("Fisher Price Little People set", "220"),
+    DiscoverySeed("Mattel Uno game", "220"),
+    DiscoverySeed("Playmobil accessories sealed", "220"),
+    DiscoverySeed("Hape wooden toys", "220"),
+    DiscoverySeed("Briarpatch board game", "220"),
+    DiscoverySeed("Sassy baby toy", "220")),
+  "Tools & Home Improvement" to listOf(
+    DiscoverySeed("Kreg pocket hole plugs", "631"),
+    DiscoverySeed("Loctite threadlocker", "631"),
+    DiscoverySeed("Gorilla mounting tape", "631"),
+    DiscoverySeed("Makita sanding belts", "631"),
+    DiscoverySeed("Irwin drill bit set", "631"),
+    DiscoverySeed("Klein cable ties", "631"),
+    DiscoverySeed("Dremel polishing wheels", "631"),
+    DiscoverySeed("Festool sanding discs", "631"),
+    DiscoverySeed("Wooster paint roller", "631"),
+    DiscoverySeed("Purdy paint brush", "631"),
+    DiscoverySeed("Norton abrasive discs", "631"),
+    DiscoverySeed("OOK picture hanging kit", "631"),
+    DiscoverySeed("Duck weather seal", "631"),
+    DiscoverySeed("GE appliance light bulb", "631"),
+    DiscoverySeed("Leviton wallplate", "631"),
+    DiscoverySeed("Lutron wall switch", "631"),
+    DiscoverySeed("M-D door sweep", "631"),
+    DiscoverySeed("Howard wood care", "631")),
+  "Home & Kitchen" to listOf(
+    DiscoverySeed("Zojirushi replacement gasket", "20625"),
+    DiscoverySeed("Nespresso descaling kit", "20625"),
+    DiscoverySeed("Cuisinart coffee filter", "20625"),
+    DiscoverySeed("Hamilton Beach water filter", "20625"),
+    DiscoverySeed("KitchenAid mixer accessories", "20625"),
+    DiscoverySeed("OXO replacement brush heads", "20625"),
+    DiscoverySeed("Nordic Ware baking pan", "20625"),
+    DiscoverySeed("Pyrex food storage lid", "20625"),
+    DiscoverySeed("Ball canning jar lids", "20625"),
+    DiscoverySeed("Ziploc vacuum sealer bags", "20625"),
+    DiscoverySeed("Hefty storage bags", "20625"),
+    DiscoverySeed("Glad food wrap", "20625"),
+    DiscoverySeed("Fellowes air purifier filter", "20625"),
+    DiscoverySeed("Honeywell air purifier filter", "20625"),
+    DiscoverySeed("Bona hardwood floor mop refill", "20625"),
+    DiscoverySeed("Libman mop refill", "20625"),
+    DiscoverySeed("Miele vacuum bags", "20625"),
+    DiscoverySeed("Sodastream bottle", "20625")),
+  "Clothing & Shoes" to listOf(
+    DiscoverySeed("Thorlos running socks", "11450"),
+    DiscoverySeed("Balega running socks", "11450"),
+    DiscoverySeed("Darn Tough wool socks", "11450"),
+    DiscoverySeed("Wigwam hiking socks", "11450"),
+    DiscoverySeed("Skechers insoles", "11450"),
+    DiscoverySeed("Superfeet insoles", "11450"),
+    DiscoverySeed("Spenco insoles", "11450"),
+    DiscoverySeed("Hickory shoe trees", "11450"),
+    DiscoverySeed("Kiwi shoe polish", "11450"),
+    DiscoverySeed("Sof Sole shoe cleaner", "11450"),
+    DiscoverySeed("Jobst compression socks", "11450"),
+    DiscoverySeed("Hanes womens socks", "11450"),
+    DiscoverySeed("Russell athletic socks", "11450"),
+    DiscoverySeed("Carhartt thermal socks", "11450"),
+    DiscoverySeed("Dockers dress socks", "11450"),
+    DiscoverySeed("Champion athletic socks", "11450"),
+    DiscoverySeed("Frogg Toggs rain poncho", "11450"),
+    DiscoverySeed("Heat Holders socks", "11450")),
+  "Sports & Outdoors" to listOf(
+    DiscoverySeed("Gamma tennis overgrip", "888"),
+    DiscoverySeed("Babolat tennis string", "888"),
+    DiscoverySeed("HEAD tennis grip", "888"),
+    DiscoverySeed("Wilson racket dampener", "888"),
+    DiscoverySeed("Pride golf tees", "888"),
+    DiscoverySeed("FootJoy golf glove", "888"),
+    DiscoverySeed("Bridgestone golf balls", "888"),
+    DiscoverySeed("Srixon golf balls", "888"),
+    DiscoverySeed("Stiga table tennis balls", "888"),
+    DiscoverySeed("JOOLA table tennis paddle case", "888"),
+    DiscoverySeed("Dunlop squash balls", "888"),
+    DiscoverySeed("Speedo swim caps", "888"),
+    DiscoverySeed("TYR swim goggles", "888"),
+    DiscoverySeed("Aqua Sphere goggles", "888"),
+    DiscoverySeed("Coleman lantern mantles", "888"),
+    DiscoverySeed("Nalgene water bottle cap", "888"),
+    DiscoverySeed("CamelBak bite valve", "888"),
+    DiscoverySeed("Park Tool bicycle accessories", "888")),
+  "Collectibles" to listOf(
+    DiscoverySeed("Department 56 village accessories", "1"),
+    DiscoverySeed("Lenox ornament boxed", "1"),
+    DiscoverySeed("Jim Shore figurine boxed", "1"),
+    DiscoverySeed("Precious Moments figurine boxed", "1"),
+    DiscoverySeed("Waterford ornament boxed", "1"),
+    DiscoverySeed("Swarovski ornament boxed", "1"),
+    DiscoverySeed("Hallmark Star Wars ornament", "1"),
+    DiscoverySeed("Hallmark miniature ornament", "1"),
+    DiscoverySeed("Willow Tree figurine boxed", "1"),
+    DiscoverySeed("Enesco Disney Traditions", "1"),
+    DiscoverySeed("Royal Doulton figurine boxed", "1"),
+    DiscoverySeed("Ultra Pro binder pages", "1"),
+    DiscoverySeed("BCW coin holders", "1"),
+    DiscoverySeed("BCW comic boards", "1"),
+    DiscoverySeed("Ultra Pro sleeves", "1"),
+    DiscoverySeed("Topps sealed trading cards", "1"),
+    DiscoverySeed("Donruss sealed cards", "1"),
+    DiscoverySeed("Pokemon sealed card accessories", "1")),
+  "Automotive" to listOf(
+    DiscoverySeed("WIX cabin air filter", "6028"),
+    DiscoverySeed("ACDelco oil filter", "6028"),
+    DiscoverySeed("Motorcraft oil filter", "6028"),
+    DiscoverySeed("Mobil 1 oil filter", "6028"),
+    DiscoverySeed("Purolator oil filter", "6028"),
+    DiscoverySeed("Denso wiper blade", "6028"),
+    DiscoverySeed("Michelin wiper blade", "6028"),
+    DiscoverySeed("Trico wiper blade", "6028"),
+    DiscoverySeed("K&N cabin filter", "6028"),
+    DiscoverySeed("Bosch spark plug", "6028"),
+    DiscoverySeed("NGK spark plug", "6028"),
+    DiscoverySeed("Lisle automotive tool", "6028"),
+    DiscoverySeed("Meguiars polishing pad", "6028"),
+    DiscoverySeed("Mothers detailing brush", "6028"),
+    DiscoverySeed("3D car care microfiber", "6028"),
+    DiscoverySeed("Chemical Guys buffing pad", "6028"),
+    DiscoverySeed("Armor All cleaning wipes", "6028"),
+    DiscoverySeed("Rain X windshield treatment", "6028")),
+  "Health & Beauty" to listOf(
+    DiscoverySeed("Conair hair clips", "26395"),
+    DiscoverySeed("Scunci hair elastics", "26395"),
+    DiscoverySeed("Goody hair brush", "26395"),
+    DiscoverySeed("Revlon eyelash curler", "26395"),
+    DiscoverySeed("Tweezerman tweezers", "26395"),
+    DiscoverySeed("Denman hair brush", "26395"),
+    DiscoverySeed("Cetaphil cleansing bar", "26395"),
+    DiscoverySeed("Vanicream cleansing bar", "26395"),
+    DiscoverySeed("Basis soap bar", "26395"),
+    DiscoverySeed("Aveeno body wash", "26395"),
+    DiscoverySeed("Irish Spring bar soap", "26395"),
+    DiscoverySeed("Suave shampoo", "26395"),
+    DiscoverySeed("Mitchum deodorant", "26395"),
+    DiscoverySeed("Secret deodorant", "26395"),
+    DiscoverySeed("Degree deodorant", "26395"),
+    DiscoverySeed("Dove shampoo", "26395"),
+    DiscoverySeed("Olay cleansing cloths", "26395"),
+    DiscoverySeed("Neutrogena makeup remover", "26395")),
+  "Other" to listOf(
+    DiscoverySeed("Pentel mechanical pencil refills", "25298"),
+    DiscoverySeed("Paper Mate eraser", "25298"),
+    DiscoverySeed("Prismacolor colored pencils", "25298"),
+    DiscoverySeed("Staedtler pencil set", "25298"),
+    DiscoverySeed("Tombow correction tape", "25298"),
+    DiscoverySeed("Bic Wite Out", "25298"),
+    DiscoverySeed("Sakura Pigma Micron pens", "25298"),
+    DiscoverySeed("Expo dry erase erasers", "25298"),
+    DiscoverySeed("Zebra mildliner markers", "25298"),
+    DiscoverySeed("Fellowes laminating pouches", "25298"),
+    DiscoverySeed("Swingline staples", "25298"),
+    DiscoverySeed("Bostitch staples", "25298"),
+    DiscoverySeed("Avery binder dividers", "25298"),
+    DiscoverySeed("Post it index flags", "25298"),
+    DiscoverySeed("Scotch tape dispensers", "25298"),
+    DiscoverySeed("Elmers glue sticks", "25298"),
+    DiscoverySeed("UHU glue stick", "25298"),
+    DiscoverySeed("Faber Castell graphite pencils", "25298"))
+)
+
 private fun discoverySeedPool(category: String, profitMode: Boolean): List<DiscoverySeed> =
-  if (profitMode) profitDiscoverySeeds[category].orEmpty() + discoverySeeds.getValue(category)
-  else discoverySeeds.getValue(category) + extraDiscoverySeeds[category].orEmpty()
+  (if (profitMode) profitDiscoverySeeds[category].orEmpty() + discoverySeeds.getValue(category)
+  else discoverySeeds.getValue(category) + extraDiscoverySeeds[category].orEmpty()) +
+    expandedDiscoverySeeds[category].orEmpty()
 
 private data class ProfitYield(val samples: Double, val reward: Double) {
   // A neutral prior limits the effect of lucky first results.
@@ -264,7 +458,7 @@ private data class ProfitYield(val samples: Double, val reward: Double) {
   val proven: Boolean get() = samples >= 4.0 && reward > 0.0
 }
 private fun profitLearningKey(source: String): String =
-  if (source.startsWith("reverse|") || source.startsWith("hybrid|")) "quantitySafeV2|$source" else source
+  "freshDiscoveryV3|$source"
 private fun profitYield(context: Context, source: String): ProfitYield {
   val p = discoveryPrefs(context)
   val key = profitLearningKey(source)
@@ -276,12 +470,101 @@ private fun profitYield(context: Context, source: String): ProfitYield {
 private fun discoveryPrefs(context: Context) =
   context.getSharedPreferences("FlipFinderDiscoveryV2", Context.MODE_PRIVATE)
 
+private const val DISCOVERY_COOLDOWN_MS = 7L * DAY_MS
+private fun familyVisitedAt(context: Context, lane: String, query: DiscoveryQuery): Long =
+  discoveryPrefs(context).getLong("freshFamilyV1:$lane:${discoveryKey(query)}", 0L)
+
+private fun noteFamilyVisit(context: Context, lane: String, query: DiscoveryQuery) {
+  discoveryPrefs(context).edit().putLong("freshFamilyV1:$lane:${discoveryKey(query)}", System.currentTimeMillis()).apply()
+}
+
+// Actual completed listing checks only; skipped summaries do not extend the cooldown.
+// Seed from retained discovery history and dated archives on upgrade; actual
+// completed listing checks refresh the new cache across modes and restarts.
+private fun readDiscoveryCooldown(context: Context, now: Long): Map<String, Long> {
+  val found = mutableMapOf<String, Long>()
+  fun add(key: String, at: Long) {
+    if (at !in (now - DISCOVERY_COOLDOWN_MS)..now) return
+    val id = discoveryListingIdentity(key) ?: return
+    found[id] = maxOf(found[id] ?: 0L, at)
+  }
+  for (key in listOf("freshVerifiedV1", KNOWN_LISTING_KEY)) {
+    val raw = discoveryPrefs(context).getString(key, "{}") ?: "{}"
+    val rows = runCatching { JSONObject(raw) }.getOrDefault(JSONObject())
+    val keys = rows.keys()
+    while (keys.hasNext()) { val id = keys.next(); add(id, rows.optLong(id, 0L)) }
+  }
+  runCatching { loadScanHistory(context) }.getOrDefault(emptyList()).forEach {
+    discoveryListingIdentity(it.key, it.ebayUrl)?.let { id -> add(id, it.timestamp) }
+  }
+  return found
+}
+
+private fun recordDiscoveryCooldown(context: Context, verified: Collection<String>) {
+  if (verified.isEmpty()) return
+  val now = System.currentTimeMillis()
+  val seen = readDiscoveryCooldown(context, now).toMutableMap()
+  for (key in verified) discoveryListingIdentity(key)?.let { seen[it] = now }
+  val data = JSONObject()
+  seen.entries.sortedByDescending { it.value }.take(35_000).forEach { data.put(it.key, it.value) }
+  discoveryPrefs(context).edit().putString("freshVerifiedV1", data.toString()).apply()
+}
+
+private fun coolingDiscoveryListing(listing: EbayListing, recent: Map<String, Long>): Boolean =
+  discoveryListingIdentity(listingKey(listing), listing.url)?.let { it in recent } == true
+
+// First four available pages are visited cyclically. Use the same chosen
+// offset throughout a scan (including a prefetched page and sibling ASINs).
+private class FreshPageRotation(private val context: Context, private val enabled: Boolean) {
+  private val memoryKey = "freshPagePositionsV1"
+  private val stored = if (enabled) runCatching {
+    JSONObject(discoveryPrefs(context).getString(memoryKey, "{}") ?: "{}")
+  }.getOrDefault(JSONObject()) else JSONObject()
+  private val initial = mutableMapOf<String, Int>()
+  private val next = mutableMapOf<String, Int>()
+  private fun key(lane: String, query: DiscoveryQuery, pageSize: Int): String =
+    "$lane:$pageSize:${discoveryKey(query)}"
+  fun offset(lane: String, query: DiscoveryQuery, pageSize: Int): Int {
+    if (!enabled) return 0
+    val key = key(lane, query, pageSize)
+    return initial.getOrPut(key) {
+      val entry = stored.optJSONObject(key)
+      val now = System.currentTimeMillis()
+      val at = entry?.optLong("at", 0L) ?: 0L
+      val value = entry?.optInt("offset", 0) ?: 0
+      value.takeIf { at in (now - 30L * DAY_MS)..now && it in 0..(3 * pageSize) && it % pageSize == 0 } ?: 0
+    }
+  }
+  fun observed(lane: String, query: DiscoveryQuery, pageSize: Int, offset: Int, page: EbaySearchPage) {
+    if (!enabled || offset != this.offset(lane, query, pageSize)) return
+    val key = key(lane, query, pageSize)
+    next[key] = if (page.hasMore && offset < 3 * pageSize) offset + pageSize else 0
+  }
+  fun save() {
+    if (next.isEmpty()) return
+    val now = System.currentTimeMillis()
+    next.forEach { (key, offset) -> stored.put(key, JSONObject().put("offset", offset).put("at", now)) }
+    val active = mutableListOf<Pair<String, Long>>()
+    val keys = stored.keys()
+    while (keys.hasNext()) {
+      val key = keys.next()
+      val at = stored.optJSONObject(key)?.optLong("at", 0L) ?: 0L
+      if (at in (now - 30L * DAY_MS)..now) active.add(key to at)
+    }
+    val bounded = JSONObject()
+    active.sortedByDescending { it.second }.take(6000).forEach { (key, _) ->
+      bounded.put(key, stored.optJSONObject(key))
+    }
+    discoveryPrefs(context).edit().putString(memoryKey, bounded.toString()).apply()
+  }
+}
+
 private fun discoveryKey(q: DiscoveryQuery): String = "${q.category}|${q.categoryId}|${q.keyword}"
 private fun hybridFamilyEvidence(context: Context, source: DiscoveryQuery): ProfitYield {
   val p = discoveryPrefs(context)
   val key = discoveryKey(source)
-  val n = p.getFloat("hybridIdentitySafeN:$key", 0f).toDouble().coerceAtLeast(0.0)
-  val hits = p.getFloat("hybridIdentitySafeHit:$key", 0f).toDouble().coerceIn(0.0, n)
+  val n = p.getFloat("hybridIdentityFreshN:$key", 0f).toDouble().coerceAtLeast(0.0)
+  val hits = p.getFloat("hybridIdentityFreshHit:$key", 0f).toDouble().coerceIn(0.0, n)
   return ProfitYield(n, hits)
 }
 
@@ -316,7 +599,7 @@ private fun hybridLaneSignature(config: ScanConfig): String =
     config.targetCriteria.toString(), config.fbaExtra, config.extraCosts, config.deliveryZip,
     config.usOriginOnly, config.cloudCandidates, config.cloudDiscovery, config.scarcityDiscovery,
     // Don't compare wide searches against tiny pilot runs.
-    config.limit >= 100, "eligibility_approval_included_v2").joinToString("|")
+    config.limit >= 100, "eligibility_approval_included_fresh_v3").joinToString("|")
 
 private fun loadHybridLaneEvidence(context: Context, signature: String): HybridLaneEvidence {
   val p = discoveryPrefs(context)
@@ -611,7 +894,7 @@ private fun reverseSeedPool(category: String, adaptive: Boolean, quantityMode: B
       profitDiscoverySeeds[category].orEmpty() + wideReverseSeeds[category].orEmpty() +
       deepReverseSeeds[category].orEmpty()).distinctBy { it.term.lowercase(Locale.US) }
     val focusedTerms = focused.map { it.term.lowercase(Locale.US) }.toSet()
-    val broad = (discoverySeeds.getValue(category) + extraDiscoverySeeds[category].orEmpty())
+    val broad = (expandedDiscoverySeeds[category].orEmpty() + discoverySeeds.getValue(category) + extraDiscoverySeeds[category].orEmpty())
       .distinctBy { it.term.lowercase(Locale.US) }.filter { it.term.lowercase(Locale.US) !in focusedTerms }
     val mixed = mutableListOf<DiscoverySeed>()
     for (i in 0 until maxOf((focused.size + 2) / 3, broad.size)) {
@@ -622,10 +905,10 @@ private fun reverseSeedPool(category: String, adaptive: Boolean, quantityMode: B
   }
   return if (adaptive && quantityMode) (reverseBulkSeeds[category].orEmpty() +
     profitDiscoverySeeds[category].orEmpty() + discoverySeeds.getValue(category) +
-    extraDiscoverySeeds[category].orEmpty()).distinctBy { it.term.lowercase(Locale.US) }
+    extraDiscoverySeeds[category].orEmpty() + expandedDiscoverySeeds[category].orEmpty()).distinctBy { it.term.lowercase(Locale.US) }
   else if (adaptive) (profitDiscoverySeeds[category].orEmpty() + discoverySeeds.getValue(category) +
-    extraDiscoverySeeds[category].orEmpty()).distinctBy { it.term }
-  else discoverySeeds.getValue(category) + extraDiscoverySeeds[category].orEmpty()
+    extraDiscoverySeeds[category].orEmpty() + expandedDiscoverySeeds[category].orEmpty()).distinctBy { it.term }
+  else discoverySeeds.getValue(category) + extraDiscoverySeeds[category].orEmpty() + expandedDiscoverySeeds[category].orEmpty()
 }
 
 // Amazon-first discovery starts from product-family keywords, never bulk-lot
@@ -653,7 +936,7 @@ private fun reverseDiscoveryQueries(context: Context, categories: Set<String>, l
     val seeds = reverseSeedPool(category, adaptive, quantityMode, wide)
     val cursor = (prefs.getInt("$cursorPrefix:$category", 0) and Int.MAX_VALUE) % seeds.size
     val queries = (seeds.drop(cursor) + seeds.take(cursor)).map { DiscoveryQuery(it.term, category, it.categoryId) }
-    if (!adaptive || rotationCount % 3 == 2) queries else {
+    (if (!adaptive || rotationCount % 3 == 2) queries else {
       val learned = queries.filter { profitYield(context, "reverse|${discoveryKey(it)}").proven }
         .sortedByDescending { profitYield(context, "reverse|${discoveryKey(it)}").score }
       // Quantity discovery always explores the rotating family first. A proven
@@ -665,7 +948,8 @@ private fun reverseDiscoveryQueries(context: Context, categories: Set<String>, l
         (queries.take(3) + learned.take(reserve) + queries).distinctBy { discoveryKey(it) }
       } else if (bulkFocused) (queries.take(1) + learned.take(1) + queries).distinctBy { discoveryKey(it) }
       else (learned.take(1) + queries).distinctBy { discoveryKey(it) }
-    }
+    }).sortedWith(compareBy<DiscoveryQuery> { familyVisitedAt(context, "catalog", it) }
+      .thenBy { query -> if (expandedDiscoverySeeds[category].orEmpty().any { it.term == query.keyword }) 0 else 1 })
   }
   val result = mutableListOf<DiscoveryQuery>()
   for (i in 0 until (groups.maxOfOrNull { it.size } ?: 0)) {
@@ -770,6 +1054,25 @@ data class ListingDetailEvidence(
   val spf: Set<String> = emptySet()
 )
 
+private val promotionalRetailMark = Regex(
+  """\b(?:promo(?:tional)?[-\s]+(?:imprints?|overprints?|logo(?:s)?|print(?:ed|ing)?)|(?:company|business|corporate|advertising|custom)[-\s]+(?:logos?|imprints?|overprints?)|(?:logo|name)[-\s]+imprinted|logoed|monogrammed|custom[-\s]+printed)\b""",
+  RegexOption.IGNORE_CASE)
+private val explicitlyUnpackagedRetail = Regex(
+  """\b(?:no\s+(?:original|retail|manufacturer(?:'s)?|factory)\s+(?:packaging|boxes?|packs?)|without\s+(?:the\s+)?(?:original|retail|manufacturer(?:'s)?|factory)\s+(?:packaging|boxes?|packs?)|not\s+(?:individually\s+)?(?:retail[-\s]+)?(?:packaged|wrapped|boxed)|(?:loose|unpackaged|unboxed|unwrapped)\s+(?:markers?|pens?|pencils?|cartridges?|filters?|batteries|razors?|bars?|toothbrush(?:es)?|units|items)|(?:markers?|pens?|pencils?|cartridges?|filters?|batteries|razors?|bars?|toothbrush(?:es)?|units|items)\s+(?:are\s+|come\s+|sold\s+)?(?:loose|unpackaged|unboxed|unwrapped))\b""",
+  RegexOption.IGNORE_CASE)
+private fun retailSupplyDisqualification(vararg texts: String): String? {
+  for (text in texts) {
+    // Avoid treating "no promotional imprint" / "not loose" as a defect.
+    fun affirmative(pattern: Regex): Boolean = pattern.findAll(text).any { hit ->
+      val prefix = text.substring(maxOf(0, hit.range.first - 45), hit.range.first)
+      !Regex("""\b(?:no|not|without|free\s+of)\s+(?:(?:any|a|an|the)\s+)?$""", RegexOption.IGNORE_CASE).containsMatchIn(prefix)
+    }
+    if (affirmative(promotionalRetailMark)) return "promotional/custom imprint"
+    if (affirmative(explicitlyUnpackagedRetail)) return "explicitly loose or missing retail packaging"
+  }
+  return null
+}
+
 data class EbayListing(
   val title: String,
   val price: Double,
@@ -804,12 +1107,14 @@ data class EbayListing(
   val material: String = "",
   val reportedPackHints: List<Int> = emptyList(),
   val capturedComponentAbsence: Set<String> = emptySet(),
-  val sellerDetail: ListingDetailEvidence = ListingDetailEvidence()
+  val sellerDetail: ListingDetailEvidence = ListingDetailEvidence(),
+  val capturedRetailDisqualification: String? = null
 ) {
   internal val identityFacts by lazy { IdentityFacts(title, brand, model, models, identifiers, size) }
   internal val titleCounts by lazy { explicitCounts(title) }
   internal val saleCountConflict by lazy { explicitSaleCountConflictUncached(this, quantityEvidence.count) }
   internal val componentEvidence by lazy { componentAbsenceEvidence(title) + capturedComponentAbsence }
+  internal val retailDisqualification by lazy { retailSupplyDisqualification(title) ?: capturedRetailDisqualification }
   internal val catalogPackReference by lazy { verifiedCatalogPack(title, brand, models + model, identifiers) }
 }
 
@@ -1777,7 +2082,8 @@ private suspend fun searchEbayPage(query: DiscoveryQuery, limit: Int, offset: In
         availability = ebayAvailability(item),
         material = firstAspect(item, "Material"),
         reportedPackHints = ebayReportedPackCounts(item).filter { it in 2..999 }.distinct(),
-        capturedComponentAbsence = componentAbsenceEvidence(title, item.optString("shortDescription", ""))
+        capturedComponentAbsence = componentAbsenceEvidence(title, item.optString("shortDescription", "")),
+        capturedRetailDisqualification = retailSupplyDisqualification(title, item.optString("shortDescription", ""))
       )
     )
   }
@@ -1987,6 +2293,8 @@ private suspend fun fetchEbayDetails(listing: EbayListing,
     material = firstAspect(root, "Material").ifBlank { listing.material },
     reportedPackHints = ebayReportedPackCounts(root).filter { it in 2..999 }.distinct(),
     sellerDetail = sellerEvidence,
+    capturedRetailDisqualification = retailSupplyDisqualification(title, detailText) ?:
+      (if (strictFresh) null else listing.retailDisqualification),
     capturedComponentAbsence = componentAbsenceEvidence(title, detailText) +
       (if (strictFresh) emptySet() else listing.capturedComponentAbsence + listing.componentEvidence),
     choiceListing = listing.choiceListing || choiceListing(title) ||
@@ -3901,7 +4209,7 @@ private fun findConfidentMatch(ebay: EbayListing, products: List<AmazonProduct>,
     onReject?.invoke(product, reason)
     return null
   }
-  if (ebay.restricted || ebay.choiceListing || ebay.alternativeListing ||
+  if (ebay.retailDisqualification != null || ebay.restricted || ebay.choiceListing || ebay.alternativeListing ||
     alternativeListing(ebay.title, ebay.brand)) return null
   val ebayIds = ebay.identityFacts.idKeys
   // Multiple genuinely different barcodes can indicate a mixed/choice listing.
@@ -4028,7 +4336,7 @@ private fun findQuantityMatches(ebay: EbayListing, products: List<AmazonProduct>
     onReject?.invoke(product, reason)
     return null
   }
-  if ((ebay.identityFacts.kind != null)) return emptyList()
+  if (ebay.retailDisqualification != null || (ebay.identityFacts.kind != null)) return emptyList()
   val units = ebay.quantityEvidence.count ?: return emptyList()
   if (units < 2 || !ebay.quantityEvidence.textConfirmed || explicitSaleCountConflict(ebay) || !ebay.detailed ||
       ebay.restricted || ebay.choiceListing || ebay.alternativeListing ||
@@ -4146,7 +4454,7 @@ private suspend fun findScannerMatches(
   onStage: (String) -> Unit,
   onError: (String) -> Unit
 ): List<Match> {
-  if (listing.choiceListing || listing.restricted || listing.alternativeListing ||
+  if (listing.retailDisqualification != null || listing.choiceListing || listing.restricted || listing.alternativeListing ||
     alternativeListing(listing.title, listing.brand) ||
     listing.identifiers.size > 1 || knownMixedOrUncertainLot(listing)) return emptyList()
   val lookForQuantities = includeQuantity && listing.detailed &&
@@ -4240,7 +4548,7 @@ private fun balancedCandidates(
 // Rank locally available summaries by evidence quality, then keep the
 // existing round-robin category diversity. No extra network requests.
 private fun listingEvidence(listing: EbayListing, preferQuantity: Boolean): Int {
-  if (ScanRuntime.rejectionReason(listing) != null) return -100
+  if (listing.retailDisqualification != null || ScanRuntime.rejectionReason(listing) != null) return -100
   if (listing.restricted || listing.choiceListing || listing.alternativeListing ||
       listing.deliveryUnavailable || listing.ambiguousLot || explicitSaleCountConflict(listing) ||
       !isFactoryNew(listing) || listing.currency != "USD") return -100
@@ -4276,6 +4584,8 @@ private fun updateProfitYield(context: Context, checked: List<ScanCandidate>, re
     .mapValues { (_, deals) -> deals.maxOfOrNull { profitReward(it) } ?: 0.0 }
   for ((source, rows) in checked.filter { it.sourceKey.isNotBlank() }.groupBy { it.sourceKey }) {
     val unique = rows.distinctBy { listingKey(it.listing) }
+      .filterNot { ScanRuntime.previouslySeen(listingKey(it.listing)) }
+    if (unique.isEmpty()) continue
     val reward = unique.sumOf { best[listingKey(it.listing)] ?: 0.0 }
     val prior = profitYield(context, source)
     val key = profitLearningKey(source)
@@ -7729,6 +8039,7 @@ private fun selectResults(scannerResults: List<ScannerDeal>, criteria: ResultCri
   }
   scannerResults.mapNotNull { raw ->
     if (raw.sellerEligibility.blocked) return@mapNotNull null
+    if (raw.ebay.retailDisqualification != null) return@mapNotNull null
     if (accessoryHostConflict(raw.ebay, raw.amazon) || manufacturerIdentityConflict(raw.ebay, raw.amazon) ||
         explicitProductVariantReason(raw.ebay, raw.amazon) != null ||
         (primaryModelConflict(raw.ebay, raw.amazon) &&
@@ -8287,7 +8598,8 @@ private fun reverseCatalogPriority(product: AmazonProduct): Double {
   return reverseCatalogEvidence(product) + rankBoost + packBoost
 }
 
-private fun reverseRecentAsins(context: Context, now: Long, memoryKey: String = "reverseRecentAsins"): MutableMap<String, Long> {
+private fun reverseRecentAsins(context: Context, now: Long, memoryKey: String = "reverseRecentAsins",
+  windowMs: Long = DAY_MS): MutableMap<String, Long> {
   val raw = discoveryPrefs(context).getString(memoryKey, "{}") ?: "{}"
   val json = runCatching { JSONObject(raw) }.getOrDefault(JSONObject())
   val result = mutableMapOf<String, Long>()
@@ -8295,7 +8607,7 @@ private fun reverseRecentAsins(context: Context, now: Long, memoryKey: String = 
   while (keys.hasNext()) {
     val key = keys.next()
     val timestamp = json.optLong(key, 0)
-    if (timestamp in (now - DAY_MS)..now) result[key] = timestamp
+    if (timestamp in (now - windowMs)..now) result[key] = timestamp
   }
   return result
 }
@@ -9335,13 +9647,27 @@ private object ScanRuntime {
     private val skippedKeys = mutableSetOf<String>()
     private val economicSkippedKeys = mutableSetOf<String>()
     private val processedAsins = mutableSetOf<String>()
-    private val recentAsins = if (config.automatic && config.adaptiveDiscovery)
-      reverseRecentAsins(context, System.currentTimeMillis()) else mutableMapOf<String, Long>()
-    private val recentReverseListings = if (wide != null) {
-      val now = System.currentTimeMillis()
-      reverseRecentAsins(context, now, "reverseRecentListings") +
-        ScanRuntime.knownAtScanStart.filterValues { it in (now - DAY_MS)..now }
-    } else emptyMap<String, Long>()
+    private val freshDiscovery = config.automatic && !config.cloudOnly
+    private val recentAsins = if (freshDiscovery && config.adaptiveDiscovery)
+      reverseRecentAsins(context, System.currentTimeMillis(), windowMs = DISCOVERY_COOLDOWN_MS)
+      else mutableMapOf<String, Long>()
+    private val recentReverseListings = if (freshDiscovery)
+      readDiscoveryCooldown(context, System.currentTimeMillis()) else emptyMap<String, Long>()
+    private val pageRotation = FreshPageRotation(context, freshDiscovery)
+    private val coolingSkipped = mutableSetOf<String>()
+    private val retailRejected = mutableSetOf<String>()
+    private val rotatedPages = mutableSetOf<String>()
+    private val newlyVisitedFamilies = mutableSetOf<String>()
+    private fun skipReturning(listing: EbayListing): Boolean {
+      if (!freshDiscovery || !coolingDiscoveryListing(listing, recentReverseListings)) return false
+      coolingSkipped.add(listingKey(listing))
+      return true
+    }
+    private fun rejectRetailSupply(listing: EbayListing): Boolean {
+      if (listing.retailDisqualification == null) return false
+      retailRejected.add(listingKey(listing))
+      return true
+    }
     private val matchedKeys = mutableSetOf<String>()
     private val matchedRows = mutableListOf<ScannerDeal>()
     private val learned = mutableListOf<ScanCandidate>()
@@ -9471,7 +9797,7 @@ private object ScanRuntime {
 
     private data class ReversePageProbe(val target: ReverseTarget, val label: String,
       val term: String, val code: String?, val max: Double?, val bulk: Boolean,
-      val pageSize: Int, val hits: Int)
+      val pageSize: Int, val hits: Int, val nextOffset: Int)
 
     private class SummaryTargetIndex(private val targets: List<ReverseTarget>,
       identities: Map<String, ReverseIdentity>) {
@@ -9563,10 +9889,12 @@ private object ScanRuntime {
           if (hybridEnabled && supplyIdentityObservations.isNotEmpty())
             runCatching { saveSupplyIdentityYield() }
           if (processedAsins.isNotEmpty()) runCatching { saveReverseRecentAsins(context, recentAsins, processedAsins) }
-          if (wide != null && checkedKeys.isNotEmpty()) runCatching {
-            saveReverseRecentAsins(context, recentReverseListings, checkedKeys, "reverseRecentListings")
+          if (freshDiscovery && verifiedListingKeys.isNotEmpty()) runCatching {
+            saveReverseRecentAsins(context, recentReverseListings, verifiedListingKeys, "reverseRecentListings")
           }
         }
+        runCatching { recordDiscoveryCooldown(context, verifiedListingKeys) }
+        runCatching { pageRotation.save() }
         runCatching { persistKnownListingHistory(context, verifiedListingKeys) }
         runCatching { priceStore.close() }
         if (generation == runGeneration && config.cloudProfile != null) {
@@ -9797,6 +10125,10 @@ private object ScanRuntime {
             else "amazon-search?q=$encoded&details=1&limit=20"
           val products = catalogLookup(catalogPath, label, supply = false)
           if (wide != null) visitedCatalogQueries.add(query)
+          if (freshDiscovery) {
+            if (familyVisitedAt(context, "catalog", query) == 0L) newlyVisitedFamilies.add(discoveryKey(query))
+            noteFamilyVisit(context, "catalog", query)
+          }
           decodedCatalogAsins.addAll(products.map { it.asin })
           val eligible = products.filter { product ->
             val reason = reverseCatalogRejection(product, criteria)
@@ -9894,7 +10226,13 @@ private object ScanRuntime {
       val relatedSample = if (retailFamilyMode)
         balancedReverseCatalog(groups.map { group -> group.filter { it.product.asin in retailFamilyDerived } }, amazonCap)
       else emptyList()
-      val basePlanned = (dueSample + relatedSample + normalSample).distinctBy { it.product.asin }.take(amazonCap)
+      val freshNormal = if (freshDiscovery) {
+        val unusedFresh = balancedReverseCatalog(groups.map { group ->
+          group.filter { it.product.asin !in recentAsins }
+        }, amazonCap)
+        normalSample.filter { it.product.asin !in recentAsins } + unusedFresh + normalSample
+      } else normalSample
+      val basePlanned = (dueSample + relatedSample + freshNormal).distinctBy { it.product.asin }.take(amazonCap)
       eligibility.prime(basePlanned.map { it.product.asin }) { stopRequested }
       // Wide discovery only: bounded additional cache lookups and at most
       // twelve live preflight ASINs per scan. Preserve due, supply-informed
@@ -9921,6 +10259,7 @@ private object ScanRuntime {
           val index = planned.indexOfLast { row ->
             discoveryKey(row.source) == discoveryKey(candidate.source) &&
               row.product.asin !in protectedAsins &&
+              (!freshDiscovery || candidate.product.asin !in recentAsins || row.product.asin in recentAsins) &&
               eligibility.cached(row.product.asin).currentStatus == "unknown"
           }
           if (index < 0 || planned.any { it.product.asin == candidate.product.asin }) continue
@@ -10147,7 +10486,8 @@ private object ScanRuntime {
             if (excludedResearchTitle(term)) continue
             val source = target.candidate.source
             val query = DiscoveryQuery(term, source.category, source.categoryId)
-            val key = reversePageKey(query, null, term, userMax, EBAY_PAGE_MAX, 0)
+            val offset = pageRotation.offset("reverse", query, EBAY_PAGE_MAX)
+            val key = reversePageKey(query, null, term, userMax, EBAY_PAGE_MAX, offset)
             if (!attempted.add(key)) continue
             val label = "Hybrid · overlapping eBay search ${attempted.size}/$cap: ${product.title.take(65)}"
             searchMessage = label
@@ -10155,10 +10495,12 @@ private object ScanRuntime {
               ebayQueries++
               lotSearches++
               val page = ebayRequest(label, "eBay search") {
-                searchEbayPage(query, EBAY_PAGE_MAX, 0, reverse = true, maxPrice = userMax,
+                searchEbayPage(query, EBAY_PAGE_MAX, offset, reverse = true, maxPrice = userMax,
                   deliveryZip = config.deliveryZip)
               }
               prefetchedPages[key] = page
+              pageRotation.observed("reverse", query, EBAY_PAGE_MAX, offset, page)
+              if (offset > 0) rotatedPages.add(key)
               prefetchedSearches++
               page.listings.forEach { summaryKeys.add(listingKey(it)) }
             } catch (e: ScanStoppedException) { throw e }
@@ -10208,47 +10550,38 @@ private object ScanRuntime {
 
     private fun supplySearchStreams(budget: Int): List<Pair<DiscoveryQuery, String>> {
       val sources = config.queries.distinctBy { discoveryKey(it) }
-      val rotating = sources.take((budget * 2 + 2) / 3)
       val categories = sources.map { it.category }.distinct()
       if (categories.isEmpty()) return emptyList()
       val prefs = discoveryPrefs(context)
       val cursor = prefs.getInt("hybridSupplyRotation", 0) and Int.MAX_VALUE
       val rotation = cursor % categories.size
       val orderedCategories = categories.drop(rotation) + categories.take(rotation)
-      // A small focused lane tests known manufacturer family keywords from
-      // the existing seed library, not random, brandless wholesale categories.
-      val branded = orderedCategories.mapNotNull { category ->
-        val seeds = reverseBulkSeeds[category].orEmpty()
-        if (seeds.isEmpty()) null else seeds[(cursor / categories.size) % seeds.size].let {
-          DiscoveryQuery(it.term, category, it.categoryId)
-        }
+      val groups = orderedCategories.map { category ->
+        val seeds = reverseSeedPool(category, adaptive = true, quantityMode = true, wide = true)
+        val index = (cursor / categories.size) % seeds.size
+        val rotated = seeds.drop(index) + seeds.take(index)
+        (rotated.map { DiscoveryQuery(it.term, category, it.categoryId) } +
+          sources.filter { it.category == category }).distinctBy { discoveryKey(it) }
+          .sortedBy { familyVisitedAt(context, "supply", it) }
       }
-      val proven = (sources + orderedCategories.flatMap { category ->
-        reverseBulkSeeds[category].orEmpty().map { DiscoveryQuery(it.term, category, it.categoryId) }
-      }).distinctBy { discoveryKey(it) }.filter {
-        hybridFamilyEvidence(context, it).proven || profitYield(context, "hybrid|${discoveryKey(it)}").proven
-      }.sortedByDescending {
-        hybridFamilyEvidence(context, it).score + profitYield(context, "hybrid|${discoveryKey(it)}").score
-      }
+      val overlap = sources.sortedBy { familyVisitedAt(context, "supply", it) }
+        .take((budget * 2 + 2) / 3)
+      val rotating = (overlap + (0 until (groups.maxOfOrNull { it.size } ?: 0)).flatMap { i ->
+        groups.mapNotNull { it.getOrNull(i) }
+      }).distinctBy { discoveryKey(it) }.take(budget)
       prefs.edit().putInt("hybridSupplyRotation", (cursor % 100000 + 1)).apply()
       // Start with diverse families and rotate intent instead of buying the
       // same "lot" page repeatedly. Clearance/closeout can surface singles;
       // wholesale/bulk/lot can surface true multi-unit sourcing opportunities.
       val terms = listOf("lot", "wholesale", "clearance", "bulk", "closeout")
       fun intent(index: Int): String = terms[(cursor + index) % terms.size]
-      val exploratory = rotating.mapIndexed { i, source -> source to intent(i) }
-      val learned = proven.take(maxOf(1, budget / 5)).mapIndexed { i, source -> source to intent(i + 1) }
-      val brandedStreams = branded.mapIndexed { i, source -> source to intent(i + 2) }
-      val remaining = terms.flatMapIndexed { i, _ -> sources.mapIndexed { j, source ->
-        source to intent(i + j)
-      } }
-      val normal = (exploratory + learned + brandedStreams + remaining).distinct()
+      val normal = rotating.mapIndexed { i, source -> source to intent(i) }
       if (!config.scarcityDiscovery) return normal.take(budget)
       val scarcityBudget = maxOf(1, budget / 3).coerceAtMost(budget)
-      val scarcity = (sources + branded).distinctBy { discoveryKey(it) }
+      val scarcity = rotating.take(scarcityBudget)
         .mapIndexed { i, source -> source to scarcityTerms[(cursor + i) % scarcityTerms.size] }
-        .take(scarcityBudget)
-      return (scarcity + normal.take(budget - scarcity.size)).distinct().take(budget)
+      val scarcityFamilies = scarcity.map { discoveryKey(it.first) }.toSet()
+      return (scarcity + normal.filter { discoveryKey(it.first) !in scarcityFamilies }).distinct().take(budget)
     }
 
     private suspend fun discoverSupplyGroups(searchBudget: Int): List<List<SupplyCandidate>> {
@@ -10268,14 +10601,20 @@ private object ScanRuntime {
           supplyTermsUsed[suffix] = (supplyTermsUsed[suffix] ?: 0) + 1
           ebayQueries++
           if (suffix in listOf("lot", "bulk", "wholesale")) lotSearches++
+          val query = source.copy(keyword = keyword)
+          val pageSize = minOf(EBAY_PAGE_MAX, 50)
+          val offset = pageRotation.offset("supply", query, pageSize)
           val page = ebayRequest(label, "eBay search") {
-            searchEbayPage(source.copy(keyword = keyword), minOf(EBAY_PAGE_MAX, 50), 0,
-              reverse = true, maxPrice = userMax, deliveryZip = config.deliveryZip)
+            searchEbayPage(query, pageSize, offset, reverse = true, maxPrice = userMax, deliveryZip = config.deliveryZip)
           }
+          noteFamilyVisit(context, "supply", source)
+          pageRotation.observed("supply", query, pageSize, offset, page)
+          if (offset > 0) rotatedPages.add("supply|${discoveryKey(query)}|$offset")
           val rows = page.listings.filter { listing ->
             val key = listingKey(listing)
             summaryKeys.add(key)
             supplySummaryKeys.add(key)
+            if (rejectRetailSupply(listing) || skipReturning(listing)) return@filter false
             if (userMin != null && listing.price < userMin) return@filter false
             if (userMax != null && listing.price > userMax) return@filter false
             if (!eligibleSupplyCandidate(listing)) return@filter false
@@ -10358,7 +10697,7 @@ private object ScanRuntime {
       val index = supplyIndex(catalog)
       val ranked = groups.map { group ->
         group.mapNotNull { if (stopRequested) null else rankSupplyCandidate(it, index) }
-          .sortedWith(compareBy<SupplyCandidate> { listingKey(it.listing) in recentReverseListings }
+          .sortedWith(compareBy<SupplyCandidate> { freshDiscovery && ScanRuntime.previouslySeen(listingKey(it.listing)) }
             .thenByDescending { it.evidenceScore }
             .thenBy { discoveryUnitCost(it.listing, true) ?: Double.MAX_VALUE }
             .thenByDescending { it.listing.quantityEvidence.count ?: 0 })
@@ -10392,8 +10731,8 @@ private object ScanRuntime {
       val editor = discoveryPrefs(context).edit()
       for ((key, rows) in supplyIdentityObservations.groupBy { discoveryKey(it.first) }) {
         val prior = hybridFamilyEvidence(context, rows.first().first)
-        editor.putFloat("hybridIdentitySafeN:$key", (prior.samples * 0.90 + rows.size).toFloat())
-        editor.putFloat("hybridIdentitySafeHit:$key", (prior.reward * 0.90 + rows.count { it.second }).toFloat())
+        editor.putFloat("hybridIdentityFreshN:$key", (prior.samples * 0.90 + rows.size).toFloat())
+        editor.putFloat("hybridIdentityFreshHit:$key", (prior.reward * 0.90 + rows.count { it.second }).toFloat())
       }
       editor.apply()
     }
@@ -10563,7 +10902,8 @@ private object ScanRuntime {
           }
           page.listings.forEach { summaryKeys.add(listingKey(it)) }
           val summaries = page.listings.filter { listing ->
-            listingKey(listing) !in checkedKeys && listingEvidence(listing, true) >= 0 &&
+            listingKey(listing) !in checkedKeys && !rejectRetailSupply(listing) && !skipReturning(listing) &&
+              listingEvidence(listing, true) >= 0 &&
               (userMin == null || listing.price >= userMin) && (userMax == null || listing.price <= userMax) &&
               (listing.identifiers.intersect(product.identifiers.toSet()).isNotEmpty() ||
                 findConfidentMatch(listing, listOf(product))?.confidence?.let { it != MatchConfidence.LOW } == true ||
@@ -10635,6 +10975,7 @@ private object ScanRuntime {
     private suspend fun verifyEbayCandidate(summary: EbayListing, source: DiscoveryQuery,
       sourceKey: String, stage: String): EbayListing? {
       val key = listingKey(summary)
+      if (rejectRetailSupply(summary) || skipReturning(summary)) return null
       if (ScanRuntime.rejectionReason(summary) != null) {
         diagnostics.count(diagnostics.terminal, "missing component or remembered incomplete listing")
         checked++; scannedCount = checked
@@ -10670,6 +11011,7 @@ private object ScanRuntime {
         diagnostics.sellerCorroboratedLots.add(key)
       rejectionMemory?.rememberDetail(summary, listing)
       val unsuitableDetail = when {
+        rejectRetailSupply(listing) -> listing.retailDisqualification
         hardComponentReason(listing.componentEvidence) != null -> hardComponentReason(listing.componentEvidence)
         listing.restricted -> "restricted product"
         listing.choiceListing -> "ambiguous variation"
@@ -10734,7 +11076,8 @@ private object ScanRuntime {
       val queued = linkedMapOf<String, ReverseCheck>()
       val quantityOnly = config.quantityMode && criteria?.quantityOnly == true
       val orderedTargets = if (config.adaptiveDiscovery && config.automatic) targets.sortedWith(
-        compareByDescending<ReverseTarget> {
+        compareBy<ReverseTarget> { freshDiscovery && it.product.asin in recentAsins && it.product.asin !in cloudChosen }
+          .thenByDescending {
           // Room per retail pack is a screening clue only. Use it within a
           // bounded score so expensive products do not crowd out smaller lots.
           reverseCatalogPriority(it.product) + minOf(8.0, it.economics.ceilingPerPack / 5.0) +
@@ -10770,7 +11113,7 @@ private object ScanRuntime {
             val label = "Hybrid wide · additional profitable-candidate page: ${probe.target.product.title.take(65)}"
             searchMessage = label
             deeperPromising += discoverPage(pool, probe.target, label, probe.term, probe.code,
-              probe.max, probe.bulk, offset = probe.pageSize, fixedPageSize = probe.pageSize)
+              probe.max, probe.bulk, offset = probe.nextOffset, fixedPageSize = probe.pageSize)
           }
         }
         if (wide != null && pass == 1 && !stopRequested && haltReason.isBlank()) {
@@ -10944,7 +11287,8 @@ private object ScanRuntime {
       searchedTargetCount = researchedTargets.size
       if (config.automatic && benchmarkAsin in researchedTargets) pilotBenchmark = "sampled, priced and eBay searched"
       val rows = prioritizedReverseChecks(queued.values, (limit - checked).coerceAtLeast(0),
-        config.automatic, config.quantityMode, recentReverseListings.keys, config.cloudOnly)
+        config.automatic, config.quantityMode,
+        if (freshDiscovery) ScanRuntime.knownAtScanStart.keys + recentReverseListings.keys else emptySet(), config.cloudOnly)
       queuedSummaryCount = queued.size
       promisingQueued = queued.values.count { it.promising }
       promisingSelected = rows.count { it.promising }
@@ -10992,7 +11336,9 @@ private object ScanRuntime {
       val pageSize = fixedPageSize ?: if (wide != null && code == null) EBAY_PAGE_MAX
         else if (config.automatic && config.adaptiveDiscovery && bulk)
           minOf(EBAY_PAGE_MAX, if (limit >= 100) 50 else 30) else DISCOVERY_PAGE_SIZE
-      val cacheKey = reversePageKey(query, code, term, max, pageSize, offset)
+      val rotate = bulk && code == null && !exactIdentityQuery
+      val actualOffset = if (offset == 0 && rotate) pageRotation.offset("reverse", query, pageSize) else offset
+      val cacheKey = reversePageKey(query, code, term, max, pageSize, actualOffset)
       return try {
         val early = prefetchedPages.remove(cacheKey)
         if (early != null) {
@@ -11006,7 +11352,7 @@ private object ScanRuntime {
           ebayQueries++
           if (code != null) exactSearches++
           if (bulk) lotSearches++
-          ebayRequest(label, "eBay search") { searchEbayPage(query, pageSize, offset,
+          ebayRequest(label, "eBay search") { searchEbayPage(query, pageSize, actualOffset,
             reverse = true, gtin = code, maxPrice = max, deliveryZip = config.deliveryZip) }.also {
             // Bound raw page retention in wide scans. Queued evidence and
             // checked/summary keys remain intact; a re-request still consumes
@@ -11015,8 +11361,13 @@ private object ScanRuntime {
             searchCache[cacheKey] = it
           }
         }
+        if (rotate && offset == 0) {
+          pageRotation.observed("reverse", query, pageSize, actualOffset, page)
+          if (actualOffset > 0) rotatedPages.add(cacheKey)
+        }
         if (offset > 0) {
-          val firstKey = cacheKey.substringBeforeLast("|") + "|0"
+          val primaryOffset = pageRotation.offset("reverse", query, pageSize)
+          val firstKey = cacheKey.substringBeforeLast("|") + "|$primaryOffset"
           if (searchCache[firstKey]?.fingerprint == page.fingerprint) return 0
         }
         researchedTargets.add(product.asin)
@@ -11029,6 +11380,7 @@ private object ScanRuntime {
             val key = listingKey(listing)
             summaryKeys.add(key)
             if (key in checkedKeys) continue // already verified by supply-led discovery
+            if (rejectRetailSupply(listing) || skipReturning(listing)) continue
             if (config.quantityMode) {
               val units = listing.quantityEvidence.count
               val pack = product.quantityEvidence.count
@@ -11242,7 +11594,7 @@ private object ScanRuntime {
         if (wide != null && offset == 0 && bulk && code == null && !exactIdentityQuery && page.hasMore &&
             (promising > 0 || recoveryHits >= 2))
           pool.deeperPages.putIfAbsent(cacheKey, ReversePageProbe(target, label, term, code, max, bulk,
-            pageSize, promising * 100 + recoveryHits))
+            pageSize, promising * 100 + recoveryHits, actualOffset + pageSize))
         promising
       } catch (e: ScanStoppedException) { throw e }
       catch (e: CancellationException) { throw e }
@@ -11628,6 +11980,9 @@ private object ScanRuntime {
           "${directSupplyKeys.size} identified single-item summaries; search intents: $supplyIntentSummary. " +
           (if (supplyExamples.isNotEmpty()) "Unmatched supply examples: ${supplyExamples.joinToString(" | ")}. " else "")
       else ""
+      val freshDiagnostic = if (freshDiscovery)
+        "${coolingSkipped.size} returning listings skipped (7-day cooldown) · ${rotatedPages.size} rotated pages · ${newlyVisitedFamilies.size} newly tracked catalog families"
+      else "manual/database recheck"
       ScanRuntime.compactReverseSummary = "${qualified.size} qualifying listings (${clearQualified.size} clear · ${approvalQualified.size} approval required) · ${reviewOnly.size} review-only listings · ${scarcityKeys.size} scarcity research · ${elapsedSeconds / 60}m ${elapsedSeconds % 60}s\n" +
         "${initialRequested + followUpAsins} Amazon products requested · ${summaryKeys.size} eBay listings found\n" +
         "$checked checked / $limit allowed · $ebayAttempts eBay requests · $apiErrors API errors\n" +
@@ -11640,6 +11995,7 @@ private object ScanRuntime {
         (if (retailFamilyMode) "\nRetail-pack discovery: ${retailFamilyScreened.values.sum()} unsuitable seeds screened out · ${retailFamilyDerived.size} related ASINs · ${retailFamilyDerived.keys.intersect(researchedTargets).size} related searched" else "") +
         "\nIdentity matches before profit filters: High $identityHigh · Medium $identityMedium · Low $identityLow" +
         "\n${eligibility.summary()}" +
+        "\nFresh discovery: $freshDiagnostic · ${retailRejected.size} promotional/unpackaged listings rejected" +
         (if (CloudIntelligence.connected) "\nDatabase evidence: ${cloudEconomics.size} priced candidate ASINs · ${detailedIdentityAsins.size} identity-matched ASINs · ${unpricedReviewAsins.size} unpriced review ASINs queued" else "") +
         (if (hybridEnabled) "\nHybrid supply: $supplySearches/$plannedSupplyPages searches · $supplyIdentityHits medium/high identity hits · $supplyQualified qualifying" else "") +
         (wide?.let { "\nWide coverage: $amazonCatalogSearches/${it.catalogFamilies} families · $ebayQueries/${it.ebaySearches} searches · $searchedTargetCount Amazon targets searched\nExact identity: $identityLaneSearches searches · $identityLanePromising promising summary hits\nFirst seen in retained history: ${qualified.count { !ScanRuntime.previouslySeen(it) }} qualifying · previously seen: ${qualified.count { ScanRuntime.previouslySeen(it) }}\nOverlap: $prefetchedReused primary pages reused · $learnedPriceSlots learned ASIN slots" } ?: "")
@@ -11647,7 +12003,7 @@ private object ScanRuntime {
         " $scanDirection · $amazonCatalogSearches initial catalog searches, $eligibleCatalog eligible unique ASINs, $sampled sampled ($priceBatches pricing batches), " +
         "$pricedAsins live offers, $withoutOffer without a current offer, $noBuyingRoom without buying room. " +
         hybridAllocationSummary + hybridSummary + scarcitySummary + eligibility.summary() + ". " +
-        (wide?.let { "Wide budget: ${it.catalogFamilies} catalog families, ${it.initialPrices} initial ASINs ($initialRequested requested), ${it.ebaySearches} eBay search pages, $plannedSupplyPages planned supply pages, ${it.supplyDetails} supply checks, ${it.supplyLookups} targeted catalog lookups, ${it.followUpPrices} follow-up ASINs. Additional pages: $deeperSearches/${it.additionalPages}, $deeperPromising promising summary hits (pages selected from profit evidence or multiple credible recovery candidates). Exact identity lane: $identityLaneSearches searches ($identityLaneBarcodeSearches barcode, $identityLaneModelSearches model), $identityLanePromising promising summary hits, $exactRecoverySelected exact-ID detail recovery checks selected. Freshness: ${verifiedListingKeys.count { !ScanRuntime.previouslySeen(it) }} verified listings first seen in retained history, ${qualified.count { !ScanRuntime.previouslySeen(it) }} qualifying first seen, ${qualified.count { ScanRuntime.previouslySeen(it) }} previously seen qualifying (90-day bounded history plus saved/archived listings; 24h search rotation). Overlap: $prefetchedSearches primary pages prefetched, $prefetchedReused consumed during complete-catalog screening (${prefetchMs / 1000}s lane duration); $learnedPriceSlots ASINs from learned profitable families. " } ?: "") +
+        (wide?.let { "Wide budget: ${it.catalogFamilies} catalog families, ${it.initialPrices} initial ASINs ($initialRequested requested), ${it.ebaySearches} eBay search pages, $plannedSupplyPages planned supply pages, ${it.supplyDetails} supply checks, ${it.supplyLookups} targeted catalog lookups, ${it.followUpPrices} follow-up ASINs. Additional pages: $deeperSearches/${it.additionalPages}, $deeperPromising promising summary hits (pages selected from profit evidence or multiple credible recovery candidates). Exact identity lane: $identityLaneSearches searches ($identityLaneBarcodeSearches barcode, $identityLaneModelSearches model), $identityLanePromising promising summary hits, $exactRecoverySelected exact-ID detail recovery checks selected. Freshness: ${verifiedListingKeys.count { !ScanRuntime.previouslySeen(it) }} verified listings first seen in retained history, ${qualified.count { !ScanRuntime.previouslySeen(it) }} qualifying first seen, ${qualified.count { ScanRuntime.previouslySeen(it) }} previously seen qualifying (90-day bounded history plus saved/archived listings; automatic category discovery uses a 7-day cooldown). Overlap: $prefetchedSearches primary pages prefetched, $prefetchedReused consumed during complete-catalog screening (${prefetchMs / 1000}s lane duration); $learnedPriceSlots ASINs from learned profitable families. " } ?: "") +
         (if (!stopRequested && haltReason.isBlank()) "Stage time (s): catalog/pricing ${catalogStageMs / 1000}, " +
           (if (hybridEnabled) "supply ${supplyStageMs / 1000} (parallel stages overlap), " else "") +
           "reverse search ${reverseSearchMs / 1000}, verification ${reverseVerifyMs / 1000}, follow-up ${followUpMs / 1000}" +
@@ -11747,6 +12103,9 @@ private object ScanRuntime {
     val priceStore = PriceObservationStore(context)
     val verifiedListingKeys = mutableSetOf<String>()
     val recentListings = if (config.automatic) readRecentListings(context, System.currentTimeMillis()) else mutableMapOf<String, Long>()
+    val freshCooldown = if (config.automatic && !config.cloudOnly) readDiscoveryCooldown(context, System.currentTimeMillis()) else emptyMap<String, Long>()
+    val coolingSkipped = mutableSetOf<String>()
+    val retailRejected = mutableSetOf<String>()
     val discoveredPages = mutableListOf<DiscoveredPage>()
     val coverage = linkedMapOf<String, Int>()
     var historyWarning = ""
@@ -11875,7 +12234,11 @@ private object ScanRuntime {
                 page.listings.map { listingKey(it) }.toSet(), page.hasMore))
               val previouslyChecked = if (config.automatic) discoveryProgress(context, query, offset) else emptySet()
               val accepted = page.listings.filter {
-                !config.automatic || (listingKey(it) !in recentListings && listingKey(it) !in previouslyChecked)
+                when {
+                  it.retailDisqualification != null -> { retailRejected.add(listingKey(it)); false }
+                  coolingDiscoveryListing(it, freshCooldown) -> { coolingSkipped.add(listingKey(it)); false }
+                  else -> !config.automatic || (listingKey(it) !in recentListings && listingKey(it) !in previouslyChecked)
+                }
               }.filter { listing ->
                 // One candidate per listing across all rounds, even when search
                 // terms overlap or a detail/pricing request previously failed.
@@ -12018,6 +12381,7 @@ private object ScanRuntime {
           }
           if (stopRequested) break
           rejectionMemory?.rememberDetail(summaryBeforeDetails, listing)
+          if (listing.retailDisqualification != null) { retailRejected.add(candidateKey); noMatch++; continue }
           if (hardComponentReason(listing.componentEvidence) != null) { noMatch++; continue }
           if (listing.restricted) {
             restrictedListings++
@@ -12270,6 +12634,7 @@ private object ScanRuntime {
         "$alternativeListings alternative/generic listings skipped, " +
         "$restrictedListings restricted listings skipped. " +
         "$detailSuccesses eBay details retrieved, $detailErrors eBay detail errors, " +
+        "Fresh discovery: ${coolingSkipped.size} returning listings skipped (7-day cooldown) · ${retailRejected.size} promotional/unpackaged listings rejected. " +
         "$catalogErrors Amazon catalog errors, " +
         "$pricingErrors Amazon pricing errors, $categoryErrors eBay search errors. $profitDiagnostic " + eligibility.summary() + "." +
         (if (connectionRetries > 0 || connectionPauses > 0)
@@ -12288,6 +12653,7 @@ private object ScanRuntime {
     } finally {
       runCatching { refreshTarget() }
       if (config.automatic) runCatching { saveDiscoveryMemory(context, discoveredPages, recentListings) }
+      runCatching { recordDiscoveryCooldown(context, verifiedListingKeys) }
       runCatching { persistKnownListingHistory(context, verifiedListingKeys) }
       runCatching { priceStore.close() }
       if (generation == runGeneration) {
