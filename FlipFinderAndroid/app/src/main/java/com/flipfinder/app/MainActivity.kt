@@ -1002,6 +1002,9 @@ data class ScannerDeal(
       accessoryHostConflict(ebay, amazon) || manufacturerIdentityConflict(ebay, amazon) ||
       functionalComponentConflict(ebay.componentEvidence, amazon.title) != null ||
       productFormConflict(ebay.identityFacts, amazon.identityFacts) != null ||
+      refrigeratorModelConflict(ebay.title, amazon.title) ||
+      retailContentsConflict(ebay.title, amazon.title, ebay.size, amazon.size) ||
+      (quantityPlan != null && retailPlanConflict(ebay.title, amazon.title, quantityPlan.ebayUnits, quantityPlan.amazonUnits, ebay.size, amazon.size)) ||
       explicitSaleCountConflict(ebay, quantityPlan?.ebayUnits ?: ebay.quantityEvidence.count) ||
       (quantityPlan != null && !ebay.quantityEvidence.textConfirmed)) return 0
     val identity = when (matchConfidence) {
@@ -1294,7 +1297,10 @@ private fun Deal.compositeEstimateNeedsRecheck(): Boolean =
     notes.lineSequence().firstOrNull { it.startsWith("eBay title at scan: ") }
       ?.let {
         val sourceTitle = it.removePrefix("eBay title at scan: ")
-        functionalComponentConflict(sourceTitle, name) != null || productFormConflict(sourceTitle, name) != null
+        val catalogTitle = name.substringBefore(" — per ")
+        functionalComponentConflict(sourceTitle, name) != null || productFormConflict(sourceTitle, name) != null ||
+          refrigeratorModelConflict(sourceTitle, catalogTitle) || retailContentsConflict(sourceTitle, catalogTitle) ||
+          retainedRetailPlanConflict(sourceTitle, catalogTitle, quantityLabel)
       } == true
 
 private fun sameSavedDeal(a: Deal, b: Deal): Boolean {
@@ -2129,6 +2135,25 @@ private fun modelValue(value: String): String {
     it.any { c -> c != '0' } } ?: ""
 }
 
+private val refrigeratorFilterModel = Regex(
+  """\b(?:WFCB|WF2CB|WF3CB|ULTRAWF)\b""",
+  RegexOption.IGNORE_CASE)
+private val refrigeratorFilterContext = Regex(
+  """\b(?:refrigerator|fridge|water)\s+(?:and\s+ice\s+|ice\s+)?filters?\b|\b(?:puresource|pureadvantage)\b""",
+  RegexOption.IGNORE_CASE)
+private fun offeredRefrigeratorModels(title: String): Set<String> {
+  if (!refrigeratorFilterContext.containsMatchIn(title)) return emptySet()
+  // A code in "fits..." or "replacement for..." names a host/reference,
+  // not independently the item being sold.
+  val offered = offeredIdentity(title).offered
+  return refrigeratorFilterModel.findAll(offered).map { normalized(it.value) }.toSet()
+}
+private fun refrigeratorModelConflict(a: String, b: String): Boolean {
+  val left = offeredRefrigeratorModels(a)
+  val right = offeredRefrigeratorModels(b)
+  return left.isNotEmpty() && right.isNotEmpty() && left != right
+}
+
 private fun primaryModelConflict(ebay: EbayListing, product: AmazonProduct): Boolean {
   val a = ebay.identityFacts.normalizedModel
   val b = product.identityFacts.normalizedModel
@@ -2300,6 +2325,100 @@ private fun componentKind(title: String): String? = when {
   else -> null
 }
 private fun componentPackageRisk(title: String): Boolean = componentKind(title) != null
+
+// Content counts and sellable retail packages are different levels. Scope
+// this to recognizable products ordinarily sold in a counted container.
+// Ordinary boxes of individually boxed filters, pens, bottles, etc. keep
+// the existing physical-unit conversion path.
+private val retailContentsKinds = listOf(
+  "adhesive strips" to Regex("""\bcommand\b.*\b(?:replacement|adhesive|mounting|hanging)\s+strips?\b|\b(?:adhesive|mounting|hanging)\s+strips?\b""", RegexOption.IGNORE_CASE),
+  "wipes" to Regex("""\b(?:disinfecting|disinfectant|cleaning|baby|facial|makeup\s+remover|flushable|sanitizing)\s+wipes?\b""", RegexOption.IGNORE_CASE),
+  "paper coffee filters" to Regex("""(?=.*\b(?:paper|unbleached|disposable)\b).*\bcoffee\s+(?:paper\s+)?filters?\b""", RegexOption.IGNORE_CASE),
+  "coffee pods" to Regex("""\b(?:coffee\s+(?:pods?|capsules?)|k[- ]?cups?)\b""", RegexOption.IGNORE_CASE),
+  "tea bags" to Regex("""\btea\s+bags?\b""", RegexOption.IGNORE_CASE),
+  "supplement doses" to Regex("""\b(?:vitamins?|supplements?|fish\s+oil|probiotics?|melatonin|magnesium)\b.*\b(?:capsules?|tablets?|caplets?|softgels?|gummies)\b""", RegexOption.IGNORE_CASE)
+)
+private val retailContentCount = Regex(
+  """(?<![\w./-])([1-9][0-9]{0,2})\s*[-‐‑– ]?\s*(?:counts?|ct|strips?|wipes?|(?:paper\s+|coffee\s+)?filters?|pods?|capsules?|k[- ]?cups?|tea\s+bags?|tablets?|caplets?|softgels?|gummies)\b""",
+  RegexOption.IGNORE_CASE)
+private val retailOuterPackage = Regex(
+  """\b([1-9][0-9]{0,2})\s+(?:(?:sealed|unopened|retail|identical|new)\s+)*(?:packs|packages|boxes|bottles|tubs|canisters)\b""",
+  RegexOption.IGNORE_CASE)
+private val retailSingleOuter = Regex(
+  """\b(?:1|one|single)\s*[-‐‑– ]?\s*(?:pack|package|box|bottle|tub|canister)\b""",
+  RegexOption.IGNORE_CASE)
+private val retailOuterNested = Regex(
+  """\b[1-9][0-9]{0,2}\s*[-‐‑– ]?\s*(?:counts?|ct|strips?|wipes?|filters?|pods?|capsules?|tablets?|caplets?|softgels?|gummies)\s*\(\s*pack\s+of\s+([1-9][0-9]{0,2})\s*\)""",
+  RegexOption.IGNORE_CASE)
+private val retailOuterClue = Regex(
+  """\b(?:lot|bulk|wholesale|case|carton|multipack|bundle)\b|\b(?:pack|box|case|lot|bundle)\s+of\s+[0-9]+\b|\b[0-9]+\s*[-‐‑– ]?\s*(?:packs?|pks?)\b|\b[0-9]+\s*[x×]\s*[0-9]+\b""",
+  RegexOption.IGNORE_CASE)
+private data class RetailContentsEvidence(val kind: String, val inside: Int?, val packages: Int?, val conflict: Boolean)
+private fun retailContentsEvidence(title: String, size: String = ""): RetailContentsEvidence? {
+  val kind = retailContentsKinds.firstOrNull { it.second.containsMatchIn(title) }?.first ?: return null
+  val titleCounts = retailContentCount.findAll(title).mapNotNull { countToken(it.groupValues[1]) }.toSet()
+  val sizeCounts = retailContentCount.findAll(size).mapNotNull { countToken(it.groupValues[1]) }.toSet()
+  // A "1 Count" size may describe the single outer box. Require the
+  // actual contents from the title; don't promote a size-only inference.
+  val candidate = titleCounts.singleOrNull()
+  val outerNamed = (retailOuterPackage.findAll(title) + retailOuterNested.findAll(title) +
+    retailOuterNested.findAll(size)).mapNotNull { countToken(it.groupValues[1]) }.toSet() +
+    (if (retailSingleOuter.containsMatchIn(title) || retailSingleOuter.containsMatchIn(size)) setOf(1) else emptySet())
+  val packages = outerNamed.singleOrNull() ?: 1
+  val unexplained = (explicitCounts(title, includeLeading = false) +
+    explicitCounts(size, includeLeading = false)).any { it != 1 && it != candidate && it != packages }
+  val ambiguousOuter = outerNamed.isEmpty() && (retailOuterClue.containsMatchIn(title) ||
+    retailOuterClue.containsMatchIn(size))
+  // If the title says "lot/bulk" with no outer-package count, never
+  // interpret the inner count as the lot size. An explicit pack of N
+  // counts inside a pack is supported only with distinct outer wording.
+  val bad = titleCounts.size != 1 || sizeCounts.any { it != 1 && it != candidate } ||
+    outerNamed.size > 1 || (packages > 1 && packages == candidate) || unexplained || ambiguousOuter ||
+    mixedLot.containsMatchIn(title) || ambiguousQuantityText(title) && outerNamed.isEmpty()
+  return RetailContentsEvidence(kind, candidate, packages.takeUnless { bad }, bad)
+}
+private fun retailContentsQuantity(title: String, fields: List<Int>, size: String,
+  description: String = ""): QuantityEvidence? {
+  val e = retailContentsEvidence(title, size) ?: return null
+  // When the title has no explicit inner count, allow normal single item
+  // identity review, but not unverified quantity multiplication.
+  if (e.inside == null && !retailContentCount.containsMatchIn(title) && !retailOuterClue.containsMatchIn(title) &&
+      !retailOuterClue.containsMatchIn(size) && fields.none { it > 1 } &&
+      explicitCounts(title).none { it > 1 } && explicitCounts(size).none { it > 1 })
+    return QuantityEvidence(null)
+  val (described, descriptionConflict) = soldDescriptionCounts(description)
+  val permitted = listOfNotNull(1, e.inside, e.packages).toSet()
+  if (e.conflict || descriptionConflict || (fields + described).any { it !in permitted } ||
+      (e.packages == 1 && described.any { it > 1 && it != e.inside }) ||
+      (e.packages == 1 && retailOuterPackage.containsMatchIn(description) &&
+        retailOuterPackage.findAll(description).any { (countToken(it.groupValues[1]) ?: 0) > 1 }))
+    return QuantityEvidence(null, true)
+  return QuantityEvidence(e.packages, textConfirmed = e.packages != null)
+}
+private fun retailContentsConflict(a: String, b: String, sizeA: String = "", sizeB: String = ""): Boolean {
+  val left = retailContentsEvidence(a, sizeA) ?: return false
+  val right = retailContentsEvidence(b, sizeB) ?: return false
+  return left.kind == right.kind && left.inside != null && right.inside != null && left.inside != right.inside
+}
+private fun retailPlanConflict(a: String, b: String, units: Int, pack: Int,
+  sizeA: String = "", sizeB: String = ""): Boolean {
+  val left = retailContentsEvidence(a, sizeA)
+  val right = retailContentsEvidence(b, sizeB)
+  if (left == null && right == null) return false
+  return left == null || right == null || left.conflict || right.conflict ||
+    left.kind != right.kind || left.inside == null || left.inside != right.inside ||
+    left.packages != units || right.packages != pack
+}
+private val savedQuantityPlanPattern = Regex("""^([0-9]+) units → [0-9]+ × ([0-9]+)-pack""")
+private fun retainedRetailPlanConflict(a: String, b: String, label: String): Boolean {
+  if (label.isBlank()) return false
+  val plan = savedQuantityPlanPattern.find(label)
+  if (plan == null) return retailContentsEvidence(a) != null || retailContentsEvidence(b) != null
+  val units = plan.groupValues[1].toIntOrNull() ?: return true
+  val pack = plan.groupValues[2].toIntOrNull() ?: return true
+  return retailPlanConflict(a, b, units, pack)
+}
+
 private fun componentRetailLotAmbiguous(title: String): Boolean =
   if (compositeCartridge(title)) {
     val colorCount = cartridgeComponentColors(title).size
@@ -2820,6 +2939,8 @@ private fun explicitProductVariantReason(ebay: EbayListing, product: AmazonProdu
   val a = ebay.identityFacts
   val b = product.identityFacts
   productFormConflict(a, b)?.let { return it }
+  if (refrigeratorModelConflict(ebay.title, product.title)) return "explicit refrigerator filter model conflict"
+  if (retailContentsConflict(ebay.title, product.title, ebay.size, product.size)) return "retail package contents conflict"
   apparelVariantReason(a.apparel, b.apparel)?.let { return it }
   val countA = ebay.quantityEvidence.count.takeIf { ebay.quantityEvidence.textConfirmed && !ebay.quantityEvidence.conflict }
   val countB = product.quantityEvidence.count.takeIf { product.quantityEvidence.textConfirmed && !product.quantityEvidence.conflict }
@@ -3031,6 +3152,7 @@ private fun explicitCounts(title: String, includeLeading: Boolean = true): Set<I
 }
 private fun resolveQuantityEvidence(title: String, structured: List<Int>,
   size: String = ""): QuantityEvidence {
+  retailContentsQuantity(title, structured, size)?.let { return it }
   if (compositeCartridge(title)) return compositeCartridgeQuantity(title, structured, size)
   if (componentPackageRisk(title))
     return QuantityEvidence(null, componentRetailLotAmbiguous(title))
@@ -3081,6 +3203,7 @@ private fun normalizedAmazonCountText(text: String): String =
   }
 private fun resolveAmazonQuantityEvidence(title: String, structured: List<Int>,
   size: String = ""): QuantityEvidence {
+  retailContentsQuantity(title, structured, size)?.let { return it }
   if (compositeCartridge(title)) return compositeCartridgeQuantity(title, structured, size)
   if (amazonRetailCountAmbiguous(title) || amazonRetailCountAmbiguous(size))
     return QuantityEvidence(null, true)
@@ -3156,6 +3279,7 @@ private fun parseListingDetailEvidence(fullDescription: String): ListingDetailEv
 
 private fun resolveEbayQuantityEvidence(title: String, structured: List<Int>,
   size: String = "", description: String = ""): QuantityEvidence {
+  retailContentsQuantity(title, structured, size, description)?.let { return it }
   if (compositeCartridge(title)) return compositeCartridgeQuantity(title, structured, size, description)
   if (componentPackageRisk(title))
     return QuantityEvidence(null, componentRetailLotAmbiguous(title))
@@ -3212,7 +3336,10 @@ private fun stripQuantity(title: String, removeLeading: Boolean = true): String 
     .replace(Regex("""\s+"""), " ").trim(' ', '-', ',', ':', '(', ')')
 }
 private fun AmazonProduct.quantityPlanTitleCount(): Int? =
-  if (componentPackageRisk(title)) null
+  if (retailContentsEvidence(title) != null) resolveAmazonQuantityEvidence(title, emptyList()).let {
+    it.count.takeIf { _ -> !it.conflict && it.textConfirmed }
+  }
+  else if (componentPackageRisk(title)) null
   else if (amazonRetailCountAmbiguous(title) || ambiguousQuantityText(title)) null
   else explicitCounts(normalizedAmazonCountText(title)).singleOrNull()
 
@@ -3360,7 +3487,11 @@ private fun explicitSaleCountConflict(listing: EbayListing, expected: Int? = lis
   if (expected == listing.quantityEvidence.count) listing.saleCountConflict
   else explicitSaleCountConflictUncached(listing, expected)
 private fun explicitSaleCountConflictUncached(listing: EbayListing, expected: Int?): Boolean {
-  if (listing.quantityEvidence.conflict || ambiguousQuantityText(listing.title)) return true
+  if (listing.quantityEvidence.conflict) return true
+  retailContentsQuantity(listing.title, emptyList(), listing.size)?.let {
+    return it.conflict || (expected != null && it.count != expected)
+  }
+  if (ambiguousQuantityText(listing.title)) return true
   if ((listing.identityFacts.kind != null)) return componentRetailLotAmbiguous(listing.title)
   val counts = explicitCounts(listing.title, includeLeading = false)
   return counts.size > 1 || (expected != null && counts.any { it != expected })
@@ -3795,6 +3926,8 @@ private fun findQuantityMatches(ebay: EbayListing, products: List<AmazonProduct>
     if (p.quantityEvidence.conflict || pack < 1 || p.explicitPhysicalPackCount() != pack)
       return@mapNotNull reject(p, "Amazon physical pack not confirmed")
     if (pack >= units) return@mapNotNull reject(p, "eBay lot not larger than Amazon pack")
+    if (retailPlanConflict(ebay.title, p.title, units, pack, ebay.size, p.size))
+      return@mapNotNull reject(p, "retail contents/outer package count unverified")
     if (!titleCorroboratesIdentity(ebay, p)) return@mapNotNull reject(p, "insufficient title identity")
     if (!exactBrand && !titleBrand) return@mapNotNull reject(p, "brand not verified")
     explicitProductVariantReason(ebay, p)?.let { return@mapNotNull reject(p, it) }
@@ -5680,7 +5813,10 @@ private object CloudIntelligence {
       .map { it.amazon.asin to listingKey(it.ebay) }.toSet()
     deals.filter { it.ebay.detailed && !rejects(it.amazon.asin, it.ebay) &&
       functionalComponentConflict(it.ebay.componentEvidence, it.amazon.title) == null &&
-      productFormConflict(it.ebay.identityFacts, it.amazon.identityFacts) == null }.forEach { deal ->
+      productFormConflict(it.ebay.identityFacts, it.amazon.identityFacts) == null &&
+      !refrigeratorModelConflict(it.ebay.title, it.amazon.title) &&
+      !retailContentsConflict(it.ebay.title, it.amazon.title, it.ebay.size, it.amazon.size) &&
+      (it.quantityPlan == null || !retailPlanConflict(it.ebay.title, it.amazon.title, it.quantityPlan.ebayUnits, it.quantityPlan.amazonUnits, it.ebay.size, it.amazon.size)) }.forEach { deal ->
       val asin = deal.amazon.asin
       if (deal.matchConfidence == MatchConfidence.LOW) {
         add(CloudObservation(asin, "review", observedAt, candidates[asin]))
@@ -7262,7 +7398,8 @@ private fun selectResults(scannerResults: List<ScannerDeal>, criteria: ResultCri
         (primaryModelConflict(raw.ebay, raw.amazon) &&
           !(raw.quantityPlan != null && (verifiedPackUnitIdentity(raw.ebay, raw.amazon) ||
             (raw.matchConfidence == MatchConfidence.LOW && possiblePackSizeSku(raw.ebay, raw.amazon))))) ||
-        (raw.quantityPlan != null && (componentPackageRisk(raw.ebay.title) || componentPackageRisk(raw.amazon.title))) ||
+        (raw.quantityPlan != null && (componentPackageRisk(raw.ebay.title) || componentPackageRisk(raw.amazon.title) ||
+          retailPlanConflict(raw.ebay.title, raw.amazon.title, raw.quantityPlan.ebayUnits, raw.quantityPlan.amazonUnits, raw.ebay.size, raw.amazon.size))) ||
         explicitSaleCountConflict(raw.ebay, raw.quantityPlan?.ebayUnits ?: raw.ebay.quantityEvidence.count) ||
         (raw.quantityPlan != null && !raw.ebay.quantityEvidence.textConfirmed)) return@mapNotNull null
     if (quantityOnly && raw.quantityPlan == null) return@mapNotNull null
@@ -7346,7 +7483,10 @@ private fun persistScanHistory(context: Context, entries: List<ScanHistoryEntry>
 }
 private fun archiveEntry(row: ScannerDeal, timestamp: Long): ScanHistoryEntry? {
   if (!row.buyingTotal.isFinite() || row.buyingTotal < 0 ||
-      productFormConflict(row.ebay.identityFacts, row.amazon.identityFacts) != null) return null
+      productFormConflict(row.ebay.identityFacts, row.amazon.identityFacts) != null ||
+      refrigeratorModelConflict(row.ebay.title, row.amazon.title) ||
+      retailContentsConflict(row.ebay.title, row.amazon.title, row.ebay.size, row.amazon.size) ||
+      (row.quantityPlan != null && retailPlanConflict(row.ebay.title, row.amazon.title, row.quantityPlan.ebayUnits, row.quantityPlan.amazonUnits, row.ebay.size, row.amazon.size))) return null
   val priced = row.hasEstimate
   if (priced && listOf(row.sellingPrice,row.profitPerSale,row.margin,row.roi,row.cashSurplus)
       .any { !it.isFinite() }) return null
@@ -7447,7 +7587,10 @@ private fun ArchivedProductCard(entry: ScanHistoryEntry, expanded: Boolean, togg
   val invalidCompositeEstimate = (entry.quantity.isNotBlank() &&
     (componentPackageRisk(entry.title) || componentPackageRisk(entry.ebayTitle))) ||
     functionalComponentConflict(entry.ebayTitle, entry.title) != null ||
-    productFormConflict(entry.ebayTitle, entry.title) != null
+    productFormConflict(entry.ebayTitle, entry.title) != null ||
+    refrigeratorModelConflict(entry.ebayTitle, entry.title) ||
+    retailContentsConflict(entry.ebayTitle, entry.title) ||
+    retainedRetailPlanConflict(entry.ebayTitle, entry.title, entry.quantity)
   FinderCard(Modifier.fillMaxWidth()) {
     Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
       Row(Modifier.fillMaxWidth().clickable(onClick = toggle), verticalAlignment = Alignment.CenterVertically,
@@ -7671,6 +7814,7 @@ private fun retailFamilyRelated(seed: AmazonProduct, other: AmazonProduct): Bool
   val a = seed.identityFacts
   val b = other.identityFacts
   if (productFormConflict(a, b) != null) return false
+  if (refrigeratorModelConflict(seed.title, other.title) || retailContentsConflict(seed.title, other.title, seed.size, other.size)) return false
   if (a.brandKey.isBlank() || a.brandKey != b.brandKey ||
       a.brandKey !in a.brandPhrases || b.brandKey !in b.brandPhrases) return false
   val left = retailFamilyWords(seed)
@@ -10700,7 +10844,10 @@ private object ScanRuntime {
       var positiveMatch = false
       for (match in matches) {
         if (functionalComponentConflict(listing.componentEvidence, match.product.title) != null ||
-            productFormConflict(listing.identityFacts, match.product.identityFacts) != null) continue
+            productFormConflict(listing.identityFacts, match.product.identityFacts) != null ||
+            refrigeratorModelConflict(listing.title, match.product.title) ||
+            retailContentsConflict(listing.title, match.product.title, listing.size, match.product.size) ||
+            (match.quantityPlan != null && retailPlanConflict(listing.title, match.product.title, match.quantityPlan.ebayUnits, match.quantityPlan.amazonUnits, listing.size, match.product.size))) continue
         val matchedTarget = pricedTargets[match.product.asin] ?: continue
         val price = matchedTarget.pricing
         val offer = price.lowestOffer ?: continue
@@ -11043,7 +11190,7 @@ private object ScanRuntime {
           "${directSupplyKeys.size} identified single-item summaries; search intents: $supplyIntentSummary. " +
           (if (supplyExamples.isNotEmpty()) "Unmatched supply examples: ${supplyExamples.joinToString(" | ")}. " else "")
       else ""
-      ScanRuntime.compactReverseSummary = "${qualified.size} qualifying · ${reviewOnly.size} review only · ${scarcityKeys.size} scarcity research · ${elapsedSeconds / 60}m ${elapsedSeconds % 60}s\n" +
+      ScanRuntime.compactReverseSummary = "${qualified.size} qualifying listings · ${reviewOnly.size} review-only listings · ${scarcityKeys.size} scarcity research · ${elapsedSeconds / 60}m ${elapsedSeconds % 60}s\n" +
         "${initialRequested + followUpAsins} Amazon products requested · ${summaryKeys.size} eBay listings found\n" +
         "$checked checked / $limit allowed · $ebayAttempts eBay requests · $apiErrors API errors\n" +
         (if (haltReason.isNotBlank()) "Ended early: $haltReason\n" else "") +
@@ -13078,10 +13225,12 @@ class MainActivity : ComponentActivity() {
                   HorizontalDivider()
                   Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                     CompactHeader("Search Results", resultsExpanded, { resultsExpanded = !resultsExpanded },
-                      "${visibleScannerGroups.size}", Modifier.weight(1f))
+                      "${visibleScannerGroups.size} products", Modifier.weight(1f))
                     TextButton(onClick = { confirmAction = "results" }, enabled = !scanning && scannerResults.isNotEmpty()) { Text("Clear") }
                   }
                   if (resultsExpanded && scannerResults.isNotEmpty()) {
+                    Text("${visibleScannerResults.map { listingKey(it.ebay) }.distinct().size} unique eBay listings · ${visibleScannerResults.size} comparisons",
+                      style = MaterialTheme.typography.labelSmall)
                     Row(verticalAlignment = Alignment.CenterVertically,
                       horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
                       Text("${minOf(resultDisplayLimit, visibleScannerGroups.size)}/${visibleScannerGroups.size} products · ${visibleScannerResults.count { it.matchConfidence != MatchConfidence.LOW && it.hasEstimate }} priced · ${visibleScannerResults.count { it.matchConfidence == MatchConfidence.LOW && it.hasEstimate }} review · ${visibleScannerResults.count { !it.hasEstimate }} research",
