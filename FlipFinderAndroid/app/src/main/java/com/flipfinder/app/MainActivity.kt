@@ -837,7 +837,16 @@ data class AmazonProduct(
 ) {
   // Rank sorting uses the primary broad category rank, never a niche subcategory.
   val rank: Int? get() = mainCategoryRanks.firstOrNull()?.rank
-  internal val identityFacts by lazy { IdentityFacts(title, brand, model, models, identifiers, size) }
+  // Keep the original catalog size for display. Compare the explicitly
+  // stated per-unit measure when the catalog size describes one outer pack.
+  internal val measuredPackUnitSize: String? by lazy {
+    measuredAmazonOuterPack(title, size)?.takeIf {
+      !quantityEvidence.conflict && quantityEvidence.textConfirmed &&
+        quantityEvidence.count == it.count
+    }?.unitSize
+  }
+  internal val comparisonSize by lazy { measuredPackUnitSize ?: size }
+  internal val identityFacts by lazy { IdentityFacts(title, brand, model, models, identifiers, comparisonSize) }
   internal val physicalPackCount by lazy {
     resolveAmazonQuantityEvidence(title, emptyList(), size).let {
       if (!it.conflict && it.textConfirmed) it.count else null
@@ -2970,9 +2979,21 @@ private fun explicitProductVariantReason(ebay: EbayListing, product: AmazonProdu
   measurementConflictReason(unitAwareVariantMeasures(ebay.title, countA, a.titleMeasures),
     unitAwareVariantMeasures(product.title, countB, b.titleMeasures))?.let { return it }
   measurementConflictReason(unitAwareVariantMeasures(ebay.size, countA, a.sizeMeasures),
-    unitAwareVariantMeasures(product.size, countB, b.sizeMeasures))?.let { return it }
-  measurementConflictReason(unitAwareVariantMeasures(ebay.title + " " + ebay.size, countA, a.combinedMeasures),
-    unitAwareVariantMeasures(product.title + " " + product.size, countB, b.combinedMeasures))?.let { return it }
+    unitAwareVariantMeasures(product.comparisonSize, countB, b.sizeMeasures))?.let { return it }
+  val ebayMeasures = unitAwareVariantMeasures(ebay.title + " " + ebay.size, countA, a.combinedMeasures)
+  measurementConflictReason(ebayMeasures,
+    unitAwareVariantMeasures(product.title + " " + product.comparisonSize, countB, b.combinedMeasures))?.let { return it }
+  if (product.measuredPackUnitSize != null) {
+    val required = b.sizeMeasures.filterKeys { it == "weight" || it == "capacity" }
+    val supplied = ebayMeasures.filterKeys { it == "weight" || it == "capacity" }
+    // Allow a summary with no measure to reach details. A final result must
+    // corroborate the exact per-unit dimension and amount, not the outer
+    // pack total, or a similarly numbered measurement in another dimension.
+    if ((ebay.detailed || supplied.isNotEmpty()) &&
+        (required.keys != supplied.keys || required.any { (kind, values) ->
+          !matchingCapacitySets(values, supplied[kind].orEmpty())
+        })) return "measured pack per-unit size unverified or different"
+  }
   val spfA = explicitSpf(ebay.title + " " + ebay.size) + ebay.sellerDetail.spf
   val spfB = explicitSpf(product.title + " " + product.size)
   if (spfA.isNotEmpty() && spfB.isNotEmpty() && spfA != spfB) return "SPF specification conflict"
@@ -3224,12 +3245,68 @@ private fun normalizedAmazonCountText(text: String): String =
         "${maxOf(inside, packages)} count" else it.value
     }
   }
+// Some measured products describe the entire retail pack's net contents in
+// size while the title says how much EACH jar/bottle contains. One outer
+// package is not one physical unit. Recover only explicit, corroborated
+// measured multipacks; never multiply nested unknown counts or doses.
+private data class MeasuredOuterPack(val count: Int, val unitSize: String)
+private val measuredSingleOuter = Regex(
+  """^\s*\(\s*pack\s+of\s+(?:1|one)\s*\)\s*$""", RegexOption.IGNORE_CASE)
+private val measuredTitlePack = Regex(
+  """\b($QUANTITY_TOKEN|$PACK_ALIAS)\s*[-‐‑– ]?\s*(?:packs?|pks?)\b|\bpack\s+of\s+($QUANTITY_TOKEN)\b""",
+  RegexOption.IGNORE_CASE)
+private val measuredUnsafePack = Regex(
+  """\b(?:bundles?|kits?|samplers?|samples?|assorted|variety|mixed|different|refills?\s+and|bonus|free\s+(?:gift|item)|servings?|doses?|capsules?|tablets?|gummies|sachets?|wipes?|strips?)\b""",
+  RegexOption.IGNORE_CASE)
+private val measuredHairStyling = Regex(
+  """\bhair\s+styling\s+(?:putty|pomade|clay|paste|wax)\b""", RegexOption.IGNORE_CASE)
+private val measuredWeightOz = Regex("""^(?:oz|ounces?)$""", RegexOption.IGNORE_CASE)
+private val measuredFluidOz = Regex("""^(?:fl\.?\s*oz|fluid\s+ounces?)$""", RegexOption.IGNORE_CASE)
+private fun measuredAmazonOuterPack(title: String, size: String): MeasuredOuterPack? {
+  if (!size.contains("pack", ignoreCase = true)) return null
+  val cleanSize = normalizedMeasurementText(size).trim()
+  val aggregate = variantMeasurement.find(cleanSize) ?: return null
+  if (aggregate.range.first != 0 ||
+      !measuredSingleOuter.matches(cleanSize.substring(aggregate.range.last + 1))) return null
+  if (retailContentsEvidence(title, size) != null || componentPackageRisk(title) ||
+      compositeCartridge(title) || choiceListing(title) || mixedLot.containsMatchIn(title) ||
+      measuredUnsafePack.containsMatchIn(title) || ambiguousQuantityText(title) ||
+      amazonRetailCountAmbiguous(title) || amazonRetailCountAmbiguous(size)) return null
+  val count = explicitCounts(title).singleOrNull()?.takeIf { it in 2..24 } ?: return null
+  val named = measuredTitlePack.findAll(title).mapNotNull {
+    countToken(it.groupValues[1].ifBlank { it.groupValues[2] })
+  }.toSet()
+  if (named != setOf(count)) return null
+  val cleanTitle = normalizedMeasurementText(title)
+  val each = variantMeasurement.findAll(cleanTitle).singleOrNull() ?: return null
+  if (!statedEachMeasure.containsMatchIn(cleanTitle.substring(each.range.last + 1))) return null
+  val per = variantMeasure(each.groupValues[1], each.groupValues[2]) ?: return null
+  if (per.kind !in setOf("weight", "capacity")) return null
+  val total = variantMeasure(aggregate.groupValues[1], aggregate.groupValues[2]) ?: return null
+  // Exact aggregate arithmetic, not a loose size similarity heuristic.
+  val sameDimensionTotal = per.kind == total.kind &&
+    kotlin.math.abs(total.value - per.value * count) <= total.value * 0.0001 + 0.000001
+  // A narrow catalog-label correction for explicitly measured hair styling
+  // solids/pastes: the literal ounce numbers corroborate the number of jars.
+  // This is NOT a mass/volume conversion. Use only the title's actual unit
+  // and amount for eBay matching; never equate fluid ounces with ounces.
+  val hairOunceLabel = measuredHairStyling.containsMatchIn(title) &&
+    measuredWeightOz.matches(each.groupValues[2]) && measuredFluidOz.matches(aggregate.groupValues[2]) &&
+    kotlin.math.abs((variantNumber(aggregate.groupValues[1]) ?: return null) -
+      (variantNumber(each.groupValues[1]) ?: return null) * count) <= 0.000001
+  if (!sameDimensionTotal && !hairOunceLabel) return null
+  return MeasuredOuterPack(count, each.value)
+}
 private fun resolveAmazonQuantityEvidence(title: String, structured: List<Int>,
   size: String = ""): QuantityEvidence {
   retailContentsQuantity(title, structured, size)?.let { return it }
   if (compositeCartridge(title)) return compositeCartridgeQuantity(title, structured, size)
   if (amazonRetailCountAmbiguous(title) || amazonRetailCountAmbiguous(size))
     return QuantityEvidence(null, true)
+  measuredAmazonOuterPack(title, size)?.let { evidence ->
+    if (structured.any { it != 1 && it != evidence.count }) return QuantityEvidence(null, true)
+    return QuantityEvidence(evidence.count, textConfirmed = true)
+  }
   return resolveQuantityEvidence(normalizedAmazonCountText(title), structured,
     normalizedAmazonCountText(size))
 }
@@ -3681,8 +3758,9 @@ private fun variantConflict(ebay: EbayListing, product: AmazonProduct,
   fun conflict(a: String, b: String): Boolean =
     knownValue(a).isNotBlank() && knownValue(b).isNotBlank() &&
       knownValue(a) != knownValue(b)
-  val sizeA = if (allowQuantityDifference) stripQuantity(ebay.size, removeLeading = false) else ebay.size
-  val sizeB = if (allowQuantityDifference) stripQuantity(product.size, removeLeading = false) else product.size
+  val normalizePackSize = allowQuantityDifference || product.measuredPackUnitSize != null
+  val sizeA = if (normalizePackSize) stripQuantity(ebay.size, removeLeading = false) else ebay.size
+  val sizeB = if (normalizePackSize) stripQuantity(product.comparisonSize, removeLeading = false) else product.comparisonSize
   if (conflict(ebay.color, product.color) ||
       (conflict(sizeA, sizeB) && !equivalentPureCapacitySize(sizeA, sizeB))) return true
   val a = if (allowQuantityDifference) ebay.identityFacts.neutral else ebay.title
@@ -7962,7 +8040,9 @@ private fun retailDiscoveryRejection(product: AmazonProduct, allowSingle: Boolea
   if (componentPackageRisk(product.title)) return "retail contents/composite"
   if (pack > RETAIL_DISCOVERY_MAX_PACK) return "large count, outside retail-pack lane"
   if (pack < 2 && !allowSingle) return "single package, not a multipack seed"
-  val text = product.title + " " + product.size
+  // Only the validated measured multipack rule may discard the explicitly
+  // single outer package marker. All other products retain raw count wording.
+  val text = product.title + " " + (product.measuredPackUnitSize ?: product.size)
   // Check the RAW wording; normalizedAmazonCountText deliberately collapses
   // some one-factor nests for regular comparison, which is not sufficient
   // to establish an outer retail pack.
