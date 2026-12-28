@@ -1058,7 +1058,7 @@ private val promotionalRetailMark = Regex(
   """\b(?:promo(?:tional)?[-\s]+(?:imprints?|overprints?|logo(?:s)?|print(?:ed|ing)?)|(?:company|business|corporate|advertising|custom)[-\s]+(?:logos?|imprints?|overprints?)|(?:logo|name)[-\s]+imprinted|logoed|monogrammed|custom[-\s]+printed)\b""",
   RegexOption.IGNORE_CASE)
 private val explicitlyUnpackagedRetail = Regex(
-  """\b(?:no\s+(?:original|retail|manufacturer(?:'s)?|factory)\s+(?:packaging|boxes?|packs?)|without\s+(?:the\s+)?(?:original|retail|manufacturer(?:'s)?|factory)\s+(?:packaging|boxes?|packs?)|not\s+(?:individually\s+)?(?:retail[-\s]+)?(?:packaged|wrapped|boxed)|(?:loose|unpackaged|unboxed|unwrapped)\s+(?:markers?|pens?|pencils?|cartridges?|filters?|batteries|razors?|bars?|toothbrush(?:es)?|units|items)|(?:markers?|pens?|pencils?|cartridges?|filters?|batteries|razors?|bars?|toothbrush(?:es)?|units|items)\s+(?:are\s+|come\s+|sold\s+)?(?:loose|unpackaged|unboxed|unwrapped))\b""",
+  """\b(?:no\s+(?:original|retail|manufacturer(?:'s)?|factory)\s+(?:packaging|boxes?|packs?)|without\s+(?:the\s+)?(?:original|retail|manufacturer(?:'s)?|factory)\s+(?:packaging|boxes?|packs?)|not\s+(?:individually\s+)?(?:retail[-\s]+)?(?:packaged|wrapped|boxed)|(?:loose|unpackaged|unboxed|unwrapped)\s+(?:markers?|pens?|pencils?|cartridges?|filters?|batteries|razors?|bars?|toothbrush(?:es)?|bears|counters|beads|sanding\s+sheets|sanding\s+discs|flash\s*cards|units|items)|(?:markers?|pens?|pencils?|cartridges?|filters?|batteries|razors?|bars?|toothbrush(?:es)?|bears|counters|beads|sanding\s+sheets|sanding\s+discs|flash\s*cards|units|items)\s+(?:are\s+|come\s+|sold\s+)?(?:loose|unpackaged|unboxed|unwrapped))\b""",
   RegexOption.IGNORE_CASE)
 private fun retailSupplyDisqualification(vararg texts: String): String? {
   for (text in texts) {
@@ -2663,6 +2663,7 @@ private fun componentKind(title: String): String? = when {
   compositeCartridge(title) -> "composite cartridge set"
   dimensionedComponentSet(title) -> "dimensioned set"
   labelProduct.containsMatchIn(title) && !labelMachine.containsMatchIn(title) -> "labels"
+  countedSetKind(title) != null -> null // separate content and outer-package evidence below
   pieceSet.containsMatchIn(title) ||
     (Regex("""\bsets?\b""", RegexOption.IGNORE_CASE).containsMatchIn(title) &&
       Regex("""\b(?:measuring\s+(?:cups?|spoons?)|kitchen\s+utensils?)\b""", RegexOption.IGNORE_CASE).containsMatchIn(title)) -> "pieces"
@@ -2698,7 +2699,83 @@ private val retailOuterClue = Regex(
   """\b(?:lot|bulk|wholesale|case|carton|multipack|bundle)\b|\b(?:pack|box|case|lot|bundle)\s+of\s+[0-9]+\b|\b[0-9]+\s*[-‐‑– ]?\s*(?:packs?|pks?)\b|\b[0-9]+\s*[x×]\s*[0-9]+\b""",
   RegexOption.IGNORE_CASE)
 private data class RetailContentsEvidence(val kind: String, val inside: Int?, val packages: Int?, val conflict: Boolean)
+// Counted retail sets are sold as a whole, not as interchangeable pieces.
+// Scope this to product families where a count normally describes the
+// contents of one container or set. Do not change ordinary units such as
+// individually boxed cartridges, filters, pens, bottles or balls.
+private val countedSetKinds = listOf(
+  "educational counters" to Regex("""\b(?:three\s+bear\s+family|counting\s+bears?|bear\s+counters?|math\s+counters?|counting\s+cubes?|math\s+manipulatives?|learning\s+resources\b.*\bcounters?)\b""", RegexOption.IGNORE_CASE),
+  "craft beads" to Regex("""\b(?:craft|fuse|pony|perler|melty|ironing|seed)\s+beads?\b""", RegexOption.IGNORE_CASE),
+  "sanding sheets or discs" to Regex("""\b(?:sanding\s+(?:sheets?|discs?|disks?)|sandpaper\s+sheets?)\b""", RegexOption.IGNORE_CASE),
+  "furniture felt pads" to Regex("""\b(?:furniture\s+felt\s+pads?|self[- ]adhesive\s+felt\s+pads?|felt\s+furniture\s+pads?)\b""", RegexOption.IGNORE_CASE),
+  "educational flash cards" to Regex("""\bflash\s*cards?\b""", RegexOption.IGNORE_CASE),
+  "fastener assortment" to Regex("""\b(?:screws?|bolts?|nuts?|fasteners?|wall\s+anchors?)\s+(?:assortments?|kits?|sets?)\b|\b(?:assortments?|kits?|sets?)\s+of\s+(?:screws?|bolts?|nuts?|fasteners?|wall\s+anchors?)\b""", RegexOption.IGNORE_CASE)
+)
+private fun countedSetKind(title: String): String? =
+  countedSetKinds.firstOrNull { it.second.containsMatchIn(title) }?.first
+
+private val countedContentCount = Regex(
+  """(?<![\w.,/\-])([1-9][0-9]{0,2})\s*[-‐‑– ]?\s*(?:counts?|ct|pieces?|pcs|pc|bears?|counters?|cubes?|beads?|(?:sanding\s+)?(?:sheets?|discs?|disks?)|pads?|cards?|screws?|bolts?|nuts?|fasteners?|anchors?)\b""",
+  RegexOption.IGNORE_CASE)
+private val countedNestedOuter = Regex(
+  """\b[1-9][0-9]{0,2}\s*[-‐‑– ]?\s*(?:counts?|ct|pieces?|pcs|pc|bears?|counters?|cubes?|beads?|sheets?|discs?|disks?|pads?|cards?|screws?|bolts?|nuts?|fasteners?|anchors?)\s*\(\s*(?:pack\s+of\s+([1-9][0-9]{0,2})|([1-9][0-9]{0,2})\s*[- ]?\s*packs?)\s*\)""",
+  RegexOption.IGNORE_CASE)
+private val countedNamedOuter = Regex(
+  """\b([1-9][0-9]{0,2})\s+(?:(?:factory[- ]sealed|sealed|unopened|retail|identical|new|complete)\s+)*(?:boxes|packages|packs|sets|tubs|containers|kits)\b""",
+  RegexOption.IGNORE_CASE)
+private val countedOuterOfContents = Regex(
+  """\b[1-9][0-9]{0,2}\s+(?:(?:factory[- ]sealed|sealed|unopened|retail|identical|new|complete)\s+)*(?:boxes|packages|packs|sets|tubs|containers|kits)\s+of\s+[1-9][0-9]{0,2}\s*[-‐‑– ]?\s*(?:counts?|ct|pieces?|pcs|pc|bears?|counters?|cubes?|beads?|sheets?|discs?|disks?|pads?|cards?|screws?|bolts?|nuts?|fasteners?|anchors?)\b""",
+  RegexOption.IGNORE_CASE)
+private val countedEachContents = Regex(
+  """\b[1-9][0-9]{0,2}\s*[-‐‑– ]?\s*(?:counts?|ct|pieces?|pcs|pc|bears?|counters?|cubes?|beads?|sheets?|discs?|disks?|pads?|cards?|screws?|bolts?|nuts?|fasteners?|anchors?)\s+(?:in\s+)?(?:each|per\s+(?:pack|box|set|tub|container|kit))\b""",
+  RegexOption.IGNORE_CASE)
+private val countedSingleOuter = Regex(
+  """\b(?:1|one|single)\s*[-‐‑– ]?\s*(?:pack|package|box|set|tub|container|kit)\b""",
+  RegexOption.IGNORE_CASE)
+private val countedKitPhrase = Regex(
+  """\b(?:activity|science|craft|educational|game|hardware|tool|jigsaw)\s+(?:kits?|sets?|puzzles?)\b""",
+  RegexOption.IGNORE_CASE)
+private val countedPieceSize = Regex("""\b[1-9][0-9]{0,2}\s*[- ]?\s*(?:pieces?|pcs|pc)\b""", RegexOption.IGNORE_CASE)
+private val countedAmbiguousLot = Regex(
+  """\b(?:lots?|bulk|wholesale|case|carton|multipack|bundle)\b|\b(?:packs?|boxes|sets?|kits?|cases?|lots?|bundles?)\s+of\s+[0-9]+\b|\b[0-9]+\s*[-‐‑– ]?\s*(?:packs?|pks?)\b|\b[0-9]+\s*[x×]\s*[0-9]+\b""",
+  RegexOption.IGNORE_CASE)
+private fun countedSetEvidence(title: String, size: String): RetailContentsEvidence? {
+  val kind = countedSetKind(title) ?: if (countedKitPhrase.containsMatchIn(title) &&
+    (countedPieceSize.containsMatchIn(title) || countedPieceSize.containsMatchIn(size))) "counted kit" else return null
+  val titleCounts = countedContentCount.findAll(title).mapNotNull { countToken(it.groupValues[1]) }.toSet()
+  val sizeCounts = countedContentCount.findAll(size).mapNotNull { countToken(it.groupValues[1]) }.toSet()
+  // "1 Count" in a size field commonly means a single retail container.
+  // The size field can independently disclose actual contents, e.g.
+  // "102 Pieces (1 Pack)" where the catalog title omits 102.
+  val allContents = titleCounts + (if (size.trim().matches(Regex("""1\s*(?:count|ct)""", RegexOption.IGNORE_CASE)) &&
+    titleCounts.isNotEmpty()) emptySet<Int>() else sizeCounts)
+  val inside = allContents.singleOrNull()
+  val outer = (countedNamedOuter.findAll(title) + countedNamedOuter.findAll(size))
+    .mapNotNull { countToken(it.groupValues[1]) }.toSet() +
+    (countedNestedOuter.findAll(title) + countedNestedOuter.findAll(size))
+      .mapNotNull { countToken(it.groupValues[1].ifBlank { it.groupValues[2] }) }.toSet() +
+    (if (countedSingleOuter.containsMatchIn(title) || countedSingleOuter.containsMatchIn(size)) setOf(1) else emptySet())
+  val packages = outer.singleOrNull() ?: 1
+  val permitted = listOfNotNull(1, inside, packages).toSet()
+  val unexplained = (explicitCounts(title, includeLeading = false) +
+    explicitCounts(size, includeLeading = false)).any { it !in permitted }
+  // A lot/pack count with no independent per-container contents is
+  // ambiguous, never proof of multiple sellable products. Likewise do not
+  // divide loose counts, conflicting counts, or heterogeneous bulk lots.
+  val ambiguousOuter = outer.isEmpty() &&
+    (countedAmbiguousLot.containsMatchIn(title) || countedAmbiguousLot.containsMatchIn(size))
+  val independentLevels = countedNestedOuter.containsMatchIn(title) || countedNestedOuter.containsMatchIn(size) ||
+    countedOuterOfContents.containsMatchIn(title) || countedOuterOfContents.containsMatchIn(size) ||
+    countedEachContents.containsMatchIn(title) || countedEachContents.containsMatchIn(size)
+  val bad = allContents.size > 1 || outer.size > 1 || unexplained || ambiguousOuter ||
+    (packages > 1 && (inside == null || !independentLevels || mixedLot.containsMatchIn(title))) ||
+    (inside == null && outer.isNotEmpty()) ||
+    (outer.isEmpty() && (ambiguousQuantityText(title) || ambiguousQuantityText(size)))
+  return RetailContentsEvidence(kind, inside, packages.takeUnless { bad || inside == null }, bad)
+}
+
 private fun retailContentsEvidence(title: String, size: String = ""): RetailContentsEvidence? {
+  countedSetEvidence(title, size)?.let { return it }
   val kind = retailContentsKinds.firstOrNull { it.second.containsMatchIn(title) }?.first ?: return null
   val titleCounts = retailContentCount.findAll(title).mapNotNull { countToken(it.groupValues[1]) }.toSet()
   val sizeCounts = retailContentCount.findAll(size).mapNotNull { countToken(it.groupValues[1]) }.toSet()
@@ -2726,6 +2803,7 @@ private fun retailContentsQuantity(title: String, fields: List<Int>, size: Strin
   val e = retailContentsEvidence(title, size) ?: return null
   // When the title has no explicit inner count, allow normal single item
   // identity review, but not unverified quantity multiplication.
+  if (e.conflict && countedSetEvidence(title, size) != null) return QuantityEvidence(null, true)
   if (e.inside == null && !retailContentCount.containsMatchIn(title) && !retailOuterClue.containsMatchIn(title) &&
       !retailOuterClue.containsMatchIn(size) && fields.none { it > 1 } &&
       explicitCounts(title).none { it > 1 } && explicitCounts(size).none { it > 1 })
@@ -2742,6 +2820,8 @@ private fun retailContentsQuantity(title: String, fields: List<Int>, size: Strin
 private fun retailContentsConflict(a: String, b: String, sizeA: String = "", sizeB: String = ""): Boolean {
   val left = retailContentsEvidence(a, sizeA) ?: return false
   val right = retailContentsEvidence(b, sizeB) ?: return false
+  if ((countedSetEvidence(a, sizeA) != null || countedSetEvidence(b, sizeB) != null) &&
+      left.kind != right.kind) return true
   return left.kind == right.kind && left.inside != null && right.inside != null && left.inside != right.inside
 }
 private fun retailPlanConflict(a: String, b: String, units: Int, pack: Int,
@@ -3285,6 +3365,24 @@ private fun explicitProductVariantReason(ebay: EbayListing, product: AmazonProdu
   productFormConflict(a, b)?.let { return it }
   if (refrigeratorModelConflict(ebay.title, product.title)) return "explicit refrigerator filter model conflict"
   if (retailContentsConflict(ebay.title, product.title, ebay.size, product.size)) return "retail package contents conflict"
+  val countedA = countedSetEvidence(ebay.title, ebay.size)
+  val countedB = countedSetEvidence(product.title, product.size)
+  if (countedA != null || countedB != null) {
+    val innerA = countedA?.inside
+    val innerB = countedB?.inside
+    if (countedA?.conflict == true || countedB?.conflict == true ||
+        (innerA != null && product.pieceCount != null && innerA != product.pieceCount) ||
+        (innerB != null && ebay.pieceCount != null && innerB != ebay.pieceCount))
+      return "counted retail set contents conflict"
+    // Summary evidence may be supplemented by full details, but no final
+    // comparison (including low-confidence review) can monetize unverified
+    // product contents or incompatible sellable package levels.
+    if (ebay.detailed && (countedA == null || countedB == null || innerA == null ||
+        innerB == null || innerA != innerB || countedA.kind != countedB.kind ||
+        countedA.packages != ebay.quantityEvidence.count ||
+        countedB.packages != product.quantityEvidence.count))
+      return "counted retail set contents or outer package unverified"
+  }
   apparelVariantReason(a.apparel, b.apparel)?.let { return it }
   val countA = ebay.quantityEvidence.count.takeIf { ebay.quantityEvidence.textConfirmed && !ebay.quantityEvidence.conflict }
   val countB = product.quantityEvidence.count.takeIf { product.quantityEvidence.textConfirmed && !product.quantityEvidence.conflict }
