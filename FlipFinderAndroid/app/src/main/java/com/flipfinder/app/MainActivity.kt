@@ -316,7 +316,7 @@ private fun hybridLaneSignature(config: ScanConfig): String =
     config.targetCriteria.toString(), config.fbaExtra, config.extraCosts, config.deliveryZip,
     config.usOriginOnly, config.cloudCandidates, config.cloudDiscovery, config.scarcityDiscovery,
     // Don't compare wide searches against tiny pilot runs.
-    config.limit >= 100).joinToString("|")
+    config.limit >= 100, "eligibility_approval_included_v2").joinToString("|")
 
 private fun loadHybridLaneEvidence(context: Context, signature: String): HybridLaneEvidence {
   val p = discoveryPrefs(context)
@@ -944,10 +944,14 @@ data class SellerEligibility(val status: String = "unknown", val checkedAt: Long
       expiresAt - checkedAt <= 3L * 24 * 60 * 60 * 1000) status else "unknown"
   }
   val clear: Boolean get() = currentStatus == "clear"
-  val blocked: Boolean get() = currentStatus in listOf("approval_required", "restricted")
+  val approvalRequired: Boolean get() = currentStatus == "approval_required"
+  // Approval is a potentially obtainable permission, not an outright ban.
+  // Both are ASIN/account-level New-condition evidence, not FBA clearance.
+  val discoverable: Boolean get() = clear || approvalRequired
+  val blocked: Boolean get() = currentStatus == "restricted"
   val label: String get() = when (currentStatus) {
     "clear" -> "No listing restrictions returned"
-    "approval_required" -> "Amazon approval required"
+    "approval_required" -> "Amazon approval required · obtain before purchase/listing"
     "restricted" -> "Amazon listing restricted"
     else -> if (status == "unknown") "Eligibility unknown · review only" else "Eligibility check expired · review only"
   }
@@ -983,7 +987,7 @@ data class ScannerDeal(
   val sourceAtScan: String = "",
   val sellerEligibility: SellerEligibility = SellerEligibility()
 ) {
-  val eligibleConfidence: Boolean get() = matchConfidence != MatchConfidence.LOW && sellerEligibility.clear
+  val eligibleConfidence: Boolean get() = matchConfidence != MatchConfidence.LOW && sellerEligibility.discoverable
   // The whole listing is purchased once. Only the cost of the units in
   // complete sellable packs is allocated to their estimated profit.
   val sales: Int get() = quantityPlan?.sellablePacks ?: 1
@@ -2976,8 +2980,27 @@ private fun explicitProductVariantReason(ebay: EbayListing, product: AmazonProdu
   apparelVariantReason(a.apparel, b.apparel)?.let { return it }
   val countA = ebay.quantityEvidence.count.takeIf { ebay.quantityEvidence.textConfirmed && !ebay.quantityEvidence.conflict }
   val countB = product.quantityEvidence.count.takeIf { product.quantityEvidence.textConfirmed && !product.quantityEvidence.conflict }
-  measurementConflictReason(unitAwareVariantMeasures(ebay.title, countA, a.titleMeasures),
-    unitAwareVariantMeasures(product.title, countB, b.titleMeasures))?.let { return it }
+  val unitTitleA = unitAwareVariantMeasures(ebay.title, countA, a.titleMeasures)
+  val unitTitleB = unitAwareVariantMeasures(product.title, countB, b.titleMeasures)
+  // Overlap in only one size is unsafe for a heterogeneous lot. In
+  // particular, two 9.6-cup containers plus two 4.7-cup containers cannot
+  // be divided into two Amazon packs of identical 9.6-cup containers.
+  if (countA != null && countA > 1) {
+    fun multipleDistinct(values: Set<Double>): Boolean =
+      values.any { x -> values.any { y -> !equivalentVariantMeasure(x, y) } }
+    for (kind in listOf("capacity", "weight")) {
+      val left = unitTitleA[kind].orEmpty()
+      val right = unitTitleB[kind] ?: b.sizeMeasures[kind].orEmpty()
+      val conversion = countB != null && countA > countB
+      val mixedLeft = multipleDistinct(left)
+      val mixedRight = multipleDistinct(right)
+      if ((conversion && (mixedLeft || mixedRight)) ||
+          ((mixedLeft || mixedRight) && left.isNotEmpty() && right.isNotEmpty() &&
+            !matchingCapacitySets(left, right)))
+        return "mixed unit measurement lot conflict"
+    }
+  }
+  measurementConflictReason(unitTitleA, unitTitleB)?.let { return it }
   measurementConflictReason(unitAwareVariantMeasures(ebay.size, countA, a.sizeMeasures),
     unitAwareVariantMeasures(product.comparisonSize, countB, b.sizeMeasures))?.let { return it }
   val ebayMeasures = unitAwareVariantMeasures(ebay.title + " " + ebay.size, countA, a.combinedMeasures)
@@ -4234,7 +4257,7 @@ private fun listingEvidence(listing: EbayListing, preferQuantity: Boolean): Int 
 // Quantity candidates still need packaging verification. Review-only, low-confidence
 // rows and historical/no-offer rows earn no discovery-success credit.
 private fun profitReward(deal: ScannerDeal): Double {
-  if (!deal.sellerEligibility.clear || deal.basis != EstimateBasis.CURRENT || deal.profitPerSale <= 0.0 || deal.cashSurplus <= 0.0) return 0.0
+  if (!deal.sellerEligibility.discoverable || deal.basis != EstimateBasis.CURRENT || deal.profitPerSale <= 0.0 || deal.cashSurplus <= 0.0) return 0.0
   val confidence = when (deal.matchConfidence) {
     MatchConfidence.HIGH -> 1.0
     MatchConfidence.MEDIUM -> 0.8
@@ -5666,6 +5689,7 @@ private object CloudIntelligence {
     val eligibilityCounts = data.optJSONObject("sellerEligibilityCounts")
     sellerEligibilitySummary = when {
       sellerEligibilityVersion < 1 -> "Deploy the selling-eligibility Worker."
+      sellerEligibilityVersion < 2 -> "Update the Worker to retain approval-required database candidates."
       !sellerEligibilityConfigured -> "Add AMAZON_SELLER_ID as a Cloudflare Worker secret."
       else -> "${eligibilityCounts?.optInt("clear") ?: 0} clear · ${eligibilityCounts?.optInt("approval_required") ?: 0} approval required · ${eligibilityCounts?.optInt("restricted") ?: 0} restricted (fresh saved checks)"
     }
@@ -6009,7 +6033,7 @@ private object CloudIntelligence {
       (it.quantityPlan == null || !retailPlanConflict(it.ebay.title, it.amazon.title, it.quantityPlan.ebayUnits, it.quantityPlan.amazonUnits, it.ebay.size, it.amazon.size)) }.forEach { deal ->
       val asin = deal.amazon.asin
       if (deal.matchConfidence == MatchConfidence.LOW || deal.sellerEligibility.blocked ||
-        (!deal.sellerEligibility.clear && deal.profitPerSale > 0.0 && deal.cashSurplus > 0.0)) {
+        (!deal.sellerEligibility.discoverable && deal.profitPerSale > 0.0 && deal.cashSurplus > 0.0)) {
         add(CloudObservation(asin, "review", observedAt, candidates[asin]))
         return@forEach
       }
@@ -6079,7 +6103,9 @@ private class SellerEligibilitySession {
   private val cacheProbed = mutableSetOf<String>()
   private val liveRequested = mutableSetOf<String>()
   private val reviewRequested = mutableSetOf<String>()
+  private val preflightRequested = linkedSetOf<String>()
   private val skippedBeforePricing = mutableSetOf<String>()
+  private var preflightClearPromotions = 0
   private var consecutiveUnknown = 0
   val unavailable: Boolean get() = !CloudIntelligence.canCheckSellerEligibility || consecutiveUnknown >= 3
   val hasUnresolved: Boolean get() = reviewRequested.any { cached(it).currentStatus == "unknown" }
@@ -6105,6 +6131,32 @@ private class SellerEligibilitySession {
     return true
   }
 
+  fun noteClearPromotion() { preflightClearPromotions++ }
+
+  // Small account-specific discovery pilot. A live positive-result check
+  // still runs for unknown candidates; no brand-wide inference is made.
+  // The Worker accepts up to six live ASINs per request. Batches of three
+  // keep the request comfortably within the mobile timeout and let us
+  // stop on repeated unavailable responses.
+  suspend fun preflight(asins: List<String>, stop: () -> Boolean) {
+    val candidates = asins.map { it.uppercase(Locale.US) }.filter {
+      cloudValidAsin(it) && it !in preflightRequested && cached(it).currentStatus == "unknown"
+    }.distinct().take((12 - preflightRequested.size).coerceAtLeast(0))
+    for (batch in candidates.chunked(3)) {
+      if (stop() || unavailable) break
+      preflightRequested.addAll(batch)
+      val rows = CloudIntelligence.requestSellerEligibility(batch)
+      for (asin in batch) {
+        val evidence = rows[asin] ?: SellerEligibility()
+        if (evidence.currentStatus == "unknown") consecutiveUnknown++
+        else {
+          consecutiveUnknown = 0
+          values[asin] = evidence
+        }
+      }
+    }
+  }
+
   suspend fun checkPositive(asin: String, stop: () -> Boolean): SellerEligibility {
     val key = asin.uppercase(Locale.US)
     reviewRequested.add(key)
@@ -6119,9 +6171,13 @@ private class SellerEligibilitySession {
   }
 
   fun summary(): String {
-    val keys = reviewRequested + skippedBeforePricing
+    val keys = reviewRequested + skippedBeforePricing + preflightRequested
     val counts = keys.groupingBy { cached(it).currentStatus }.eachCount()
-    return "Selling eligibility (ASINs): ${counts["clear"] ?: 0} clear · ${counts["approval_required"] ?: 0} approval required · ${counts["restricted"] ?: 0} restricted · ${counts["unknown"] ?: 0} unknown · ${skippedBeforePricing.size} cached exclusions before pricing" +
+    val early = preflightRequested.groupingBy { cached(it).currentStatus }.eachCount()
+    return "Selling eligibility (ASINs): ${counts["clear"] ?: 0} clear · ${counts["approval_required"] ?: 0} approval required · ${counts["restricted"] ?: 0} restricted · ${counts["unknown"] ?: 0} unknown · ${skippedBeforePricing.size} outright restrictions screened before pricing (${skippedBeforePricing.count { it !in preflightRequested }} cached, ${skippedBeforePricing.count { it in preflightRequested }} early)" +
+      (if (preflightRequested.isNotEmpty() || preflightClearPromotions > 0)
+        " · early eligibility: ${preflightRequested.size}/12 ASINs requested, ${early["clear"] ?: 0} clear, ${early["approval_required"] ?: 0} approval required (retained), ${early["restricted"] ?: 0} restricted, ${early["unknown"] ?: 0} unknown; $preflightClearPromotions cached-clear price slots promoted"
+      else "") +
       when {
         !CloudIntelligence.canCheckSellerEligibility -> " · not configured or disconnected"
         consecutiveUnknown >= 3 -> " · checks paused after 3 unavailable responses"
@@ -6246,7 +6302,7 @@ private fun CloudIntelligencePanel(scanning: Boolean, compatible: Boolean) {
             if (cloud.canCheckSellerEligibility) "Configured" else "Not configured")
           if (eligibilityExpanded) {
             Text(cloud.sellerEligibilitySummary, style = MaterialTheme.typography.bodySmall)
-            Text("Checks your account's New-condition listing restrictions per ASIN. Restricted items are skipped; unknown status is review only. Recheck before buying.",
+            Text("Checks account-level New-condition listing restrictions per ASIN (not separate FBA/FBM eligibility). Outright restrictions are skipped. Approval-required opportunities are included and labeled; obtain approval before purchasing or listing. Unknown status is review only.",
               style = MaterialTheme.typography.labelSmall)
             OutlinedTextField(value = eligibilityAsin, onValueChange = {
               eligibilityAsin = it.uppercase(Locale.US).filter { c -> c.isLetterOrDigit() }.take(10)
@@ -7294,7 +7350,7 @@ fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Un
     MatchConfidence.MEDIUM -> Color(0xFFFBBF24)
     MatchConfidence.LOW -> MaterialTheme.colorScheme.error
   }
-  val profitColor = if (liveListingWarning.isNotBlank() || !result.eligibleConfidence) Color(0xFFFBBF24)
+  val profitColor = if (liveListingWarning.isNotBlank() || !result.eligibleConfidence || !result.sellerEligibility.clear) Color(0xFFFBBF24)
     else if (plan != null && result.profit >= 0) Color(0xFFFBBF24)
     else if (result.profit >= 0) Color(0xFF4ADE80) else MaterialTheme.colorScheme.error
   val ebayUnits = (plan?.ebayUnits ?: result.ebay.quantityEvidence.count ?: result.ebay.packQuantity)?.toString() ?: "Unknown"
@@ -7320,10 +7376,11 @@ fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Un
         Text(when {
           result.basis == EstimateBasis.UNPRICED -> "Research only · unpriced"
           !result.eligibleConfidence -> "Review only · $estimateLabel"
+          result.sellerEligibility.approvalRequired -> "Approval required · $estimateLabel"
           plan != null -> "Packaging review · $estimateLabel"
           else -> estimateLabel
         }, style = MaterialTheme.typography.labelMedium,
-          color = if (plan == null && result.eligibleConfidence && result.basis == EstimateBasis.CURRENT)
+          color = if (plan == null && result.eligibleConfidence && result.sellerEligibility.clear && result.basis == EstimateBasis.CURRENT)
             MaterialTheme.colorScheme.onSurfaceVariant else Color(0xFFFBBF24))
       }
       if (matchExpanded) {
@@ -7379,6 +7436,9 @@ fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Un
         color = if (result.sellerEligibility.clear) Color(0xFF4ADE80) else Color(0xFFFBBF24))
       if (result.sellerEligibility.clear) Text("Checked ${dateLabel(result.sellerEligibility.checkedAt)} · recheck eligibility, authenticity and FBA requirements before purchase.",
         style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+      if (result.sellerEligibility.approvalRequired)
+        Text("Potential opportunity, not currently approved. Obtain approval in Seller Central and recheck New-condition and FBA eligibility before buying.",
+          color = Color(0xFFFBBF24), style = MaterialTheme.typography.labelSmall)
       if (!result.sellerEligibility.clear && CloudIntelligence.canCheckSellerEligibility)
         TextButton(onClick = { CloudIntelligence.checkSellerAsin(result.amazon.asin) },
           enabled = !ScanRuntime.scanning && !CloudIntelligence.busy) { Text("Check selling eligibility") }
@@ -9834,16 +9894,85 @@ private object ScanRuntime {
       val relatedSample = if (retailFamilyMode)
         balancedReverseCatalog(groups.map { group -> group.filter { it.product.asin in retailFamilyDerived } }, amazonCap)
       else emptyList()
-      val plannedSample = (dueSample + relatedSample + normalSample).distinctBy { it.product.asin }.take(amazonCap)
-      eligibility.prime(plannedSample.map { it.product.asin }) { stopRequested }
+      val basePlanned = (dueSample + relatedSample + normalSample).distinctBy { it.product.asin }.take(amazonCap)
+      eligibility.prime(basePlanned.map { it.product.asin }) { stopRequested }
+      // Wide discovery only: bounded additional cache lookups and at most
+      // twelve live preflight ASINs per scan. Preserve due, supply-informed
+      // and first-family slots. Never exclude a product merely for being
+      // unknown and never infer permission for other products of a brand.
+      val eligibilityPilot = wide != null && config.automatic && CloudIntelligence.canCheckSellerEligibility &&
+        !stopRequested && !eligibility.unavailable
+      val originalKeys = basePlanned.map { it.product.asin }.toSet()
+      val cacheBackups = if (eligibilityPilot) balancedReverseCatalog(
+        groups.map { group -> group.filter { it.product.asin !in originalKeys } }, minOf(40, maxOf(12, amazonCap / 2)))
+      else emptyList()
+      if (eligibilityPilot) eligibility.prime(cacheBackups.map { it.product.asin }) { stopRequested }
+      val planned = basePlanned.toMutableList()
+      if (eligibilityPilot && !stopRequested) {
+        val familyLeaders = basePlanned.distinctBy { discoveryKey(it.source) }
+        val protectedAsins = (dueSample + relatedSample + supplyPreferred + familyLeaders)
+          .map { it.product.asin }.toSet()
+        // Promote at most six cached-clear replacements of unknown, non-
+        // reserved slots in the SAME family. The majority of the sample
+        // and all family coverage remain exploration, not stale repeats.
+        var promotions = 0
+        for (candidate in cacheBackups.filter { eligibility.cached(it.product.asin).clear }) {
+          if (promotions >= minOf(6, amazonCap / 10) || stopRequested) break
+          val index = planned.indexOfLast { row ->
+            discoveryKey(row.source) == discoveryKey(candidate.source) &&
+              row.product.asin !in protectedAsins &&
+              eligibility.cached(row.product.asin).currentStatus == "unknown"
+          }
+          if (index < 0 || planned.any { it.product.asin == candidate.product.asin }) continue
+          planned[index] = candidate
+          promotions++
+          eligibility.noteClearPromotion()
+        }
+        // Probe the highest-evidence unknowns: supply-informed targets
+        // first, due targets next, then explicit pack/identifier candidates
+        // across different families. Do not spend requests on cached rows.
+        val present = planned.map { it.product.asin }.toSet()
+        val preferred = (supplyPreferred + dueSample + planned.sortedWith(
+          compareByDescending<ReverseCatalogCandidate> { reverseHasPhysicalPack(it.product) &&
+            (reverseBarcode(it.product) != null || reverseModelQuery(it.product) != null) }
+            .thenByDescending { reverseHasPhysicalPack(it.product) }
+        )).distinctBy { it.product.asin }.filter {
+          it.product.asin in present && eligibility.cached(it.product.asin).currentStatus == "unknown"
+        }
+        val distinctFamilies = preferred.distinctBy { discoveryKey(it.source) }
+        val probes = (distinctFamilies + preferred).distinctBy { it.product.asin }.take(12)
+        if (probes.isNotEmpty()) {
+          searchMessage = "Checking selling eligibility before pricing · ${probes.size} ASINs"
+          eligibility.preflight(probes.map { it.product.asin }) { stopRequested }
+        }
+      }
+      val plannedSample = planned.toList()
       val initialAllowed = plannedSample.filterNot { eligibility.excludeBeforePricing(it.product.asin) }
       val excluded = plannedSample.size - initialAllowed.size
       val plannedKeys = plannedSample.map { it.product.asin }.toSet()
       val replacements = if (excluded > 0 && !stopRequested) {
-        val backup = balancedReverseCatalog(groups.map { group -> group.filter { it.product.asin !in plannedKeys } },
-          minOf(40, maxOf(excluded, excluded * 2)))
+        val backup = (cacheBackups + balancedReverseCatalog(groups.map { group ->
+          group.filter { it.product.asin !in plannedKeys }
+        }, minOf(40, maxOf(excluded, excluded * 2)))).distinctBy { it.product.asin }
+          .filter { it.product.asin !in plannedKeys }
         eligibility.prime(backup.map { it.product.asin }) { stopRequested }
-        backup.filterNot { eligibility.excludeBeforePricing(it.product.asin) }.take(excluded)
+        val allowed = backup.filterNot { eligibility.excludeBeforePricing(it.product.asin) }
+        // Prefer a replacement from the blocked product's family and
+        // account-cleared candidates within that family. Fall back to a
+        // different family only when necessary; never raise the price cap.
+        val used = mutableSetOf<String>()
+        val blockedRows = plannedSample.filter { eligibility.cached(it.product.asin).blocked }
+        blockedRows.mapNotNull { row ->
+          val family = discoveryKey(row.source)
+          val options = allowed.filter { it.product.asin !in used }
+          val next = options.firstOrNull { discoveryKey(it.source) == family && eligibility.cached(it.product.asin).clear }
+            ?: options.firstOrNull { discoveryKey(it.source) == family && eligibility.cached(it.product.asin).approvalRequired }
+            ?: options.firstOrNull { discoveryKey(it.source) == family }
+            ?: options.firstOrNull { eligibility.cached(it.product.asin).clear }
+            ?: options.firstOrNull { eligibility.cached(it.product.asin).approvalRequired }
+            ?: options.firstOrNull()
+          next?.also { used.add(it.product.asin) }
+        }.take(excluded)
       } else emptyList()
       val sample = (initialAllowed + replacements).distinctBy { it.product.asin }.take(amazonCap)
       cloudPricedCount = sample.count { it.product.asin in cloudChosen }
@@ -11132,6 +11261,7 @@ private object ScanRuntime {
       val imports = listing.importCost ?: return ReverseListingEvaluation("import costs unknown", 0)
       matchedKeys.add(key)
       var profitableMatch = false
+      var approvalRequiredMatch = false
       var reviewOnlyMatch = false
       var eligibilityBlockedMatch = false
       var positiveMatch = false
@@ -11177,6 +11307,7 @@ private object ScanRuntime {
           else if (deal.profitPerSale + 0.000001 >= targetProfit &&
               deal.cashSurplus + 0.000001 >= matchedTarget.economics.requiredLotProfit) {
             if (!deal.eligibleConfidence) reviewOnlyMatch = true
+            else if (evidence.approvalRequired) approvalRequiredMatch = true
             else profitableMatch = true
             scannerResults = scannerResults + deal
             ScanRuntime.checkpoint(context)
@@ -11186,9 +11317,10 @@ private object ScanRuntime {
         matchedRows.add(deal)
       }
       val evaluation = when {
-        profitableMatch -> ReverseListingEvaluation("passes scan-start profit (medium/high, eligibility clear)", 3)
+        profitableMatch -> ReverseListingEvaluation("passes scan-start profit (medium/high, listing restrictions clear)", 3)
+        approvalRequiredMatch -> ReverseListingEvaluation("passes scan-start profit (medium/high, Amazon approval required)", 3)
         reviewOnlyMatch -> ReverseListingEvaluation("review only (low identity or unknown eligibility)", 2)
-        eligibilityBlockedMatch -> ReverseListingEvaluation("positive comparison, Amazon selling restricted or approval required", 1)
+        eligibilityBlockedMatch -> ReverseListingEvaluation("positive comparison, Amazon listing outright restricted", 1)
         positiveMatch -> ReverseListingEvaluation("positive below requested profit filters", 1)
         else -> ReverseListingEvaluation("matched, no positive full-lot profit", 0)
       }
@@ -11452,6 +11584,10 @@ private object ScanRuntime {
       val allProfitCandidates = currentProfitCandidates()
       val qualifiedRows = allProfitCandidates.filter { it.eligibleConfidence && it.hasEstimate && it.basis == EstimateBasis.CURRENT }
       val qualified = qualifiedRows.map { listingKey(it.ebay) }.toSet()
+      val clearQualified = qualifiedRows.filter { it.sellerEligibility.clear }.map { listingKey(it.ebay) }.toSet()
+      // One unique listing can match more than one ASIN. Prefer the clear
+      // opportunity when reporting unique counts; approval is incremental.
+      val approvalQualified = qualified - clearQualified
       val reviewRows = allProfitCandidates.filter { !it.eligibleConfidence && !it.sellerEligibility.blocked && it.hasEstimate }
       val reviewOnly = reviewRows.map { listingKey(it.ebay) }.toSet() - qualified
       val best = qualifiedRows.maxByOrNull { it.profitPerSale }
@@ -11492,7 +11628,7 @@ private object ScanRuntime {
           "${directSupplyKeys.size} identified single-item summaries; search intents: $supplyIntentSummary. " +
           (if (supplyExamples.isNotEmpty()) "Unmatched supply examples: ${supplyExamples.joinToString(" | ")}. " else "")
       else ""
-      ScanRuntime.compactReverseSummary = "${qualified.size} qualifying listings · ${reviewOnly.size} review-only listings · ${scarcityKeys.size} scarcity research · ${elapsedSeconds / 60}m ${elapsedSeconds % 60}s\n" +
+      ScanRuntime.compactReverseSummary = "${qualified.size} qualifying listings (${clearQualified.size} clear · ${approvalQualified.size} approval required) · ${reviewOnly.size} review-only listings · ${scarcityKeys.size} scarcity research · ${elapsedSeconds / 60}m ${elapsedSeconds % 60}s\n" +
         "${initialRequested + followUpAsins} Amazon products requested · ${summaryKeys.size} eBay listings found\n" +
         "$checked checked / $limit allowed · $ebayAttempts eBay requests · $apiErrors API errors\n" +
         (if (haltReason.isNotBlank()) "Ended early: $haltReason\n" else "") +
@@ -11543,7 +11679,7 @@ private object ScanRuntime {
         "$recoveredShipping quotes recovered in details, $pickupOnly pickup-only, $unknownShipping unresolved. $unknownImports unknown import costs, $originSkipped non-US or unknown origins excluded; $unavailableFees ASINs without FBA fees. " +
         (if (criteria?.useMinimumLotProfit == true) "Scan-start minimum full-lot profit: ${money(criteria.lotProfitThreshold())}. " else "") +
         "Current-price funnel: ${matchedKeys.size} matched unique listings; ${uniquePositive.size} positive after full-lot cost; " +
-        "${qualified.size} medium/high listings meet scan-start profit criteria, $qualifiedProducts unique Amazon products; ${reviewOnly.size} additional unique listings are low-confidence or eligibility-unknown review only. " +
+        "${qualified.size} medium/high listings meet scan-start profit criteria (${clearQualified.size} clear, ${approvalQualified.size} approval required), $qualifiedProducts unique Amazon products; ${reviewOnly.size} additional unique listings are low-confidence or eligibility-unknown review only. " +
         "Discovery coverage: $confirmedPackSampled sampled ASINs with explicit pack counts, $confirmedPackTargets priced with buying room, " +
         "$searchedTargetCount targets searched, $bulkFocusedSearches lot-first and $packFirstSearches pack-first targets. " +
         (if (config.automatic && config.adaptiveDiscovery)
@@ -12096,6 +12232,9 @@ private object ScanRuntime {
       val currentProfitable = profitableRows.map { listingKey(it.ebay) }.toSet()
       val confidentProfitable = profitableRows.filter { it.eligibleConfidence }
         .map { listingKey(it.ebay) }.toSet()
+      val clearProfitable = profitableRows.filter { it.eligibleConfidence && it.sellerEligibility.clear }
+        .map { listingKey(it.ebay) }.toSet()
+      val approvalProfitable = confidentProfitable - clearProfitable
       val visibleCurrent = config.targetCriteria?.let { criteria ->
         // Use the scan-start filters and count real, current prices only.
         selectResults(scannerResults, criteria.copy(showHistoricalOpportunity = false, showNoOffer = false))
@@ -12106,7 +12245,7 @@ private object ScanRuntime {
         .maxByOrNull { it.profitPerSale }
       val profitDiagnostic = "Current-price funnel: ${currentPriced.size} unique listings priced; " +
         "${currentProfitable.size} positive price comparisons after estimated costs and full-lot purchase " +
-        "(${confidentProfitable.size} medium/high with eligibility clear, ${(currentProfitable - confidentProfitable).size} other theoretical or review comparisons); " +
+        "(${clearProfitable.size} medium/high clear, ${approvalProfitable.size} medium/high approval required, ${(currentProfitable - confidentProfitable).size} other theoretical or review comparisons); " +
         "${currentPriced.size - currentProfitable.size} without positive cash profit; " +
         "${(currentProfitable - visibleCurrent).size} positive but hidden by scan-start filters." +
         (bestCurrent?.let { " Best medium/high current net per Amazon pack: ${money(it.profitPerSale)}." } ?: "")
@@ -13562,9 +13701,9 @@ class MainActivity : ComponentActivity() {
                       style = MaterialTheme.typography.labelSmall)
                     Row(verticalAlignment = Alignment.CenterVertically,
                       horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
-                      Text("${minOf(resultDisplayLimit, visibleScannerGroups.size)}/${visibleScannerGroups.size} products · ${visibleScannerResults.count { it.eligibleConfidence && it.hasEstimate && it.basis == EstimateBasis.CURRENT }} eligible · ${visibleScannerResults.count { (!it.eligibleConfidence || it.basis != EstimateBasis.CURRENT) && it.hasEstimate }} review · ${visibleScannerResults.count { !it.hasEstimate }} research",
+                      Text("${minOf(resultDisplayLimit, visibleScannerGroups.size)}/${visibleScannerGroups.size} products · ${visibleScannerResults.count { it.eligibleConfidence && it.sellerEligibility.clear && it.hasEstimate && it.basis == EstimateBasis.CURRENT }} clear · ${visibleScannerResults.count { it.eligibleConfidence && it.sellerEligibility.approvalRequired && it.hasEstimate && it.basis == EstimateBasis.CURRENT }} approval required · ${visibleScannerResults.count { (!it.eligibleConfidence || it.basis != EstimateBasis.CURRENT) && it.hasEstimate }} review · ${visibleScannerResults.count { !it.hasEstimate }} research",
                         style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
-                      HelpTip("Result sorting", "Results are grouped by Amazon ASIN. The first comparison follows your selected sort; expand Other eBay listings to inspect alternatives. Changing filters or sorting does not rerun a scan. Target mode still counts qualifying unique listings. Profit / pack ranks per sellable pack; Total lot profit uses cash surplus after the entire purchase.")
+                      HelpTip("Result sorting", "Results are grouped by Amazon ASIN. The first comparison follows your selected sort; expand Other eBay listings to inspect alternatives. Changing filters or sorting does not rerun a scan. Target mode counts qualifying unique listings, including labeled approval-required opportunities; unknown eligibility is review only. Profit / pack ranks per sellable pack; Total lot profit uses cash surplus after the entire purchase.")
                       Box {
                         TextButton(onClick = { sortMenuExpanded = true }) { Text("Sort / Show ▼") }
                         DropdownMenu(sortMenuExpanded, { sortMenuExpanded = false }) {
