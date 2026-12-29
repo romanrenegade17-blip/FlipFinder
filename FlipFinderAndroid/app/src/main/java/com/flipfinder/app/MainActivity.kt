@@ -3668,6 +3668,10 @@ private class RejectedListingMemory(context: Context) {
 }
 
 private data class DueCloudProduct(val asin: String, val originalSource: String, val previouslyChecked: Boolean)
+private data class ValueFirstSeedBatch(
+  val rows: List<DueCloudProduct>, val profileCounts: Map<String, Int>,
+  val failedProfiles: Int, val refill: String
+)
 
 
 // Product form is a physical identity requirement, not a confidence signal.
@@ -6988,12 +6992,12 @@ private object CloudIntelligence {
     prefs(context).edit().putBoolean("autoDiscover", value).apply()
   }
 
-  private suspend fun discoverLocked(context: Context) {
+  private suspend fun discoverLocked(context: Context, forcedStrategy: String? = null) {
     val settings = prefs(context)
     val guided = databaseVersion >= 4
-    val auto = guided && discoveryStrategy == "auto"
+    val auto = guided && forcedStrategy == null && discoveryStrategy == "auto"
     val rotation = settings.getInt("finderStrategyIndex", 0).coerceIn(0, cloudDiscoveryRotation.lastIndex)
-    val key = if (!guided) "legacy" else if (auto) cloudDiscoveryRotation[rotation] else discoveryStrategy
+    val key = if (!guided) "legacy" else forcedStrategy ?: if (auto) cloudDiscoveryRotation[rotation] else discoveryStrategy
     val pageKey = if (guided) "finderPage_$key" else "finderPage"
     val page = settings.getInt(pageKey, 0).coerceIn(0, 199)
     val body = JSONObject().put("page", page)
@@ -7059,6 +7063,58 @@ private object CloudIntelligence {
       } catch (e: CancellationException) { throw e }
       catch (e: Exception) { checkAuthentication(e); status = errorMessage(e); null }
     }
+  }
+
+  // A dedicated rotating mix of the four existing Finder profiles. D1 supplies
+  // due candidates, not live prices. Refill once, through the same token budget,
+  // only when the distinct due pool cannot fill the requested sample.
+  suspend fun valueFirstSeeds(context: Context, cap: Int): ValueFirstSeedBatch {
+    val settings = prefs(context)
+    val size = cloudDiscoveryRotation.size
+    val cursor = Math.floorMod(settings.getInt("valueFirstProfileCursorV1", 0), size)
+    val order = (0 until size).map { cloudDiscoveryRotation[(cursor + it) % size] }
+    val lists = linkedMapOf<String, List<DueCloudProduct>>()
+    var failed = 0
+    for (profile in order) {
+      if (ScanRuntime.stopRequested || !connected) break
+      val rows = candidates(context, cap.coerceIn(1, 100), false, strategy = profile)
+      if (rows == null) failed++ else lists[profile] = rows
+    }
+    var refill = "not needed"
+    if (lists.values.flatten().distinctBy { it.asin }.size < cap &&
+        lists.isNotEmpty() && keepaConfigured && connected && !ScanRuntime.stopRequested) {
+      val profile = order.filter { it in lists }.minByOrNull { lists[it]?.size ?: 0 }
+      if (profile != null) {
+        try {
+          network.withLock { discoverLocked(context, forcedStrategy = profile) }
+          if (!ScanRuntime.stopRequested) {
+            val more = candidates(context, cap.coerceIn(1, 100), false, strategy = profile)
+            if (more != null) {
+              val before = lists.values.flatten().distinctBy { it.asin }.size
+              lists[profile] = more
+              val after = lists.values.flatten().distinctBy { it.asin }.size
+              refill = "${cloudDiscoveryLabels[profile]} · ${(after - before).coerceAtLeast(0)} additional due"
+            } else { failed++; refill = "refill completed; due reload unavailable" }
+          }
+        } catch (e: CancellationException) { throw e }
+        catch (e: Exception) {
+          checkAuthentication(e)
+          refill = "unavailable (existing Keepa budget/connection)"
+        }
+      }
+    }
+    val distinct = linkedMapOf<String, DueCloudProduct>()
+    for (depth in 0 until (lists.values.maxOfOrNull { it.size } ?: 0)) {
+      for (profile in order) {
+        val row = lists[profile]?.getOrNull(depth) ?: continue
+        distinct.putIfAbsent(row.asin, row)
+        if (distinct.size >= cap) break
+      }
+      if (distinct.size >= cap) break
+    }
+    if (distinct.isNotEmpty() && !ScanRuntime.stopRequested)
+      settings.edit().putInt("valueFirstProfileCursorV1", (cursor + 1) % size).apply()
+    return ValueFirstSeedBatch(distinct.values.toList(), lists.mapValues { it.value.size }, failed, refill)
   }
 
   // Called once at completion/stop, not every checkpoint. A replay uses the
@@ -9085,7 +9141,9 @@ private fun reverseRequiredProfit(criteria: ResultCriteria?, packPrice: Double):
   }
 }
 private fun reverseEconomics(product: AmazonProduct, pricing: AmazonPriceResult,
-  config: ScanConfig): ReverseEconomics? {
+  config: ScanConfig): ReverseEconomics? = reverseQuoteEconomics(pricing, config)
+
+private fun reverseQuoteEconomics(pricing: AmazonPriceResult, config: ScanConfig): ReverseEconomics? {
   val offer = pricing.lowestOffer ?: return null
   if (offer.currency != "USD" || offer.totalPrice <= 0.0) return null
   val fee = pricing.fbaFeeAt(offer.totalPrice)?.total ?: return null
@@ -9096,6 +9154,19 @@ private fun reverseEconomics(product: AmazonProduct, pricing: AmazonPriceResult,
   return economics.takeIf { it.ceilingPerPack >= 0.01 &&
     (config.quantityMode || it.fullLotCeiling(1, 1.0) >= 0.01) }
 }
+// Search caps are acquisition ceilings, not an assertion of the seller's
+// lot count. Shipping/imports and actual package count are checked later.
+private fun valueFirstCeiling(economics: ReverseEconomics, packs: Int, userMax: Double?): Double =
+  minOf(economics.fullLotCeiling(packs, 1.0), userMax ?: 1000000.0, 1000000.0)
+private fun valueFirstAffordable(ceiling: Double, userMin: Double?): Boolean =
+  ceiling.isFinite() && kotlin.math.floor(ceiling * 100.0) / 100.0 >= maxOf(0.01, userMin ?: 0.01)
+private fun valueFirstPriceCap(limit: Int): Int = when {
+  limit <= 100 -> 60
+  limit <= 200 -> 100
+  else -> 120
+}
+private const val VALUE_FIRST_BULK_PROBE_PACKS = 5
+
 private fun reverseBarcode(product: AmazonProduct): String? {
   val gtin = product.identifiers.distinct().singleOrNull() ?: return null
   if (!gtin.matches(Regex("[0-9]{14}"))) return null
@@ -10042,7 +10113,8 @@ private data class ScanConfig(
   val cloudOnly: Boolean = false,
   val cloudReplenishment: Boolean = false,
   val cloudProfile: String? = null,
-  val marketSweep: Boolean = false
+  val marketSweep: Boolean = false,
+  val valueFirst: Boolean = false
 )
 
 // One scan per process. UI can be recreated without restarting the scan.
@@ -10262,7 +10334,9 @@ private object ScanRuntime {
     private val benchmarkAsin = "B002FYCICW" // Diagnostic only; no special search or ranking.
     private val limit = config.limit
     private val criteria = config.targetCriteria
-    private val hybridEnabled = !config.cloudOnly && config.hybridDiscovery && config.automatic &&
+    private val valueEnabled = config.valueFirst && !config.cloudOnly && config.automatic &&
+      config.amazonFirst && config.adaptiveDiscovery
+    private val hybridEnabled = !config.valueFirst && !config.cloudOnly && config.hybridDiscovery && config.automatic &&
       config.quantityMode && config.adaptiveDiscovery
     private val wide = if (hybridEnabled) wideHybridBudget(limit) else null
     private val marketEnabled = config.marketSweep && hybridEnabled && wide != null
@@ -10287,7 +10361,7 @@ private object ScanRuntime {
     private var retailFamilyPriced = 0
     private var retailFamilyWholesaleSearches = 0
     private var retailFamilyClearanceSearches = 0
-    private val scanDirection = if (config.cloudProfile != null) "Strategy · ${cloudDiscoveryLabels[config.cloudProfile]}" else if (config.cloudOnly && config.cloudReplenishment) "Replenishment" else if (config.cloudOnly) "Database-only" else if (marketEnabled) "Market Sweep" else if (wide != null) "Hybrid wide" else if (hybridEnabled) "Hybrid" else "Amazon-first"
+    private val scanDirection = if (valueEnabled) "Value-First" else if (config.cloudProfile != null) "Strategy · ${cloudDiscoveryLabels[config.cloudProfile]}" else if (config.cloudOnly && config.cloudReplenishment) "Replenishment" else if (config.cloudOnly) "Database-only" else if (marketEnabled) "Market Sweep" else if (wide != null) "Hybrid wide" else if (hybridEnabled) "Hybrid" else "Amazon-first"
     private val hybridDetailCap = if (marketEnabled) marketSupplyDetails(limit) else wide?.supplyDetails ?: minOf(16, maxOf(1, limit / 5))
     private val hybridLookupCap = if (marketEnabled) marketSupplyLookups(limit) else wide?.supplyLookups ?: minOf(8, maxOf(1, limit / 10))
     private var deeperSearches = 0
@@ -10302,6 +10376,22 @@ private object ScanRuntime {
     private var directValueHits = 0
     private var guidedDueSelected = 0
     private var directSupplyPages = 0
+    private fun valueSummary(): String =
+      "Value-First: $valueSeeds distinct due seeds · $initialRequested priced requests · $pricedAsins live offers · $valueEligibleQuotes economically plausible quotes · $cloudLookupCount exact catalog lookups · $usablePricedTargets searchable targets. " +
+      "Identity skips: $valueNoIdentifier without exact ID · $valueNoPack without confirmed bulk pack. " +
+      "Price-capped pages: $valueBarcodePages barcode · $valueModelPages model · $valueBulkPages lot · $valuePromising promising summary hits. " +
+      "Profile pools: ${valueProfileSummary.ifBlank { "none" }} ($valueProfileFailures unavailable). Refill: $valueRefill."
+    private var valueSeeds = 0
+    private var valueProfileSummary = ""
+    private var valueRefill = "not attempted"
+    private var valueProfileFailures = 0
+    private var valueEligibleQuotes = 0
+    private var valueNoIdentifier = 0
+    private var valueNoPack = 0
+    private var valueBarcodePages = 0
+    private var valueModelPages = 0
+    private var valueBulkPages = 0
+    private var valuePromising = 0
     private var marketOpenPages = 0
     private var marketIntentPages = 0
     private var marketCategoryBlocks = 0
@@ -10407,7 +10497,7 @@ private object ScanRuntime {
           "scanner" -> "Scanner database"
           else -> "Personal database"
         }
-        return "$origin · ${if (due.previouslyChecked) "refresh" else "first check"}" +
+        return (if (valueEnabled) "Value-First · " else "") + "$origin · ${if (due.previouslyChecked) "refresh" else "first check"}" +
           (config.cloudProfile?.let { " · ${cloudDiscoveryLabels[it]}" } ?: "")
       }
       val seed = retailFamilyDerived[asin]
@@ -10461,7 +10551,7 @@ private object ScanRuntime {
     private val skippedKeys = mutableSetOf<String>()
     private val economicSkippedKeys = mutableSetOf<String>()
     private val processedAsins = mutableSetOf<String>()
-    private val freshDiscovery = config.automatic && !config.cloudOnly
+    private val freshDiscovery = config.automatic && !config.cloudOnly && !valueEnabled
     private val recentAsins = if (freshDiscovery && config.adaptiveDiscovery)
       reverseRecentAsins(context, System.currentTimeMillis(), windowMs = DISCOVERY_COOLDOWN_MS)
       else mutableMapOf<String, Long>()
@@ -10653,6 +10743,8 @@ private object ScanRuntime {
         if (config.cloudProfile != null && (!config.cloudOnly || config.cloudReplenishment))
           throw IllegalStateException("Strategy-only scan requires database-only mode.")
         if (config.marketSweep && !marketEnabled) throw IllegalStateException("Market Sweep requires automatic Hybrid with 100+ listings.")
+        if (config.valueFirst && (!valueEnabled || !CloudIntelligence.connected || criteria?.showCurrentOpportunity != true))
+          throw IllegalStateException("Value-First requires a connected database, Automatic, Profit-focused discovery and current offers.")
         checkCapabilities()
         if (config.cloudOnly && !stopRequested) {
           databaseOnlyDue = CloudIntelligence.candidates(context, minOf(30, maxOf(1, limit / 2)), false, config.cloudReplenishment, config.cloudProfile)
@@ -10670,14 +10762,17 @@ private object ScanRuntime {
         val requestedBudget = reverseSearchBudget()
         val budget = quota.planSearchBudget(requestedBudget, limit)
         plannedSupplyPages = supplySearchBudget(budget)
-        val prepared = if (hybridEnabled) prepareHybrid(budget) else {
+        val prepared = if (valueEnabled) {
+          val started = SystemClock.elapsedRealtime()
+          prepareValueFirst(budget).also { catalogStageMs = SystemClock.elapsedRealtime() - started }
+        } else if (hybridEnabled) prepareHybrid(budget) else {
           val started = SystemClock.elapsedRealtime()
           priceCatalog(collectCatalog(budget), budget, emptyList()).also {
             catalogStageMs = SystemClock.elapsedRealtime() - started
           }
         }
         var started = SystemClock.elapsedRealtime()
-        if (config.scarcityDiscovery && criteria?.showNoOffer == true) researchNoOffers(prepared)
+        if (!valueEnabled && config.scarcityDiscovery && criteria?.showNoOffer == true) researchNoOffers(prepared)
         val rows = discoverCandidates(prepared)
         reverseSearchMs = SystemClock.elapsedRealtime() - started
         started = SystemClock.elapsedRealtime()
@@ -10686,7 +10781,7 @@ private object ScanRuntime {
         started = SystemClock.elapsedRealtime()
         followUpPricing()
         followUpMs = SystemClock.elapsedRealtime() - started
-        if (hybridEnabled) {
+        if (hybridEnabled || valueEnabled) {
           started = SystemClock.elapsedRealtime()
           enrichResultFees()
           optionalFeeMs = SystemClock.elapsedRealtime() - started
@@ -10699,7 +10794,7 @@ private object ScanRuntime {
         if (wide != null && visitedCatalogQueries.isNotEmpty())
           runCatching { advanceReverseDiscovery(context, visitedCatalogQueries, config.adaptiveDiscovery,
             config.quantityMode, wide = true) }
-        if (config.automatic && config.adaptiveDiscovery) {
+        if (config.automatic && config.adaptiveDiscovery && !valueEnabled) {
           if (learned.isNotEmpty() && !eligibility.hasUnresolved && !eligibility.unavailable) runCatching { updateProfitYield(context, learned, scannerResults) }
           if (hybridEnabled && !marketEnabled && supplyIdentityObservations.isNotEmpty())
             runCatching { saveSupplyIdentityYield() }
@@ -10708,7 +10803,7 @@ private object ScanRuntime {
             saveReverseRecentAsins(context, recentReverseListings, verifiedListingKeys, "reverseRecentListings")
           }
         }
-        runCatching { recordDiscoveryCooldown(context, verifiedListingKeys) }
+        if (!valueEnabled) runCatching { recordDiscoveryCooldown(context, verifiedListingKeys) }
         runCatching { pageRotation.save() }
         runCatching { persistKnownListingHistory(context, verifiedListingKeys) }
         runCatching { priceStore.close() }
@@ -10735,7 +10830,10 @@ private object ScanRuntime {
         if (!stopRequested && haltReason.isBlank() && pricingNotice.isBlank() &&
             catalogErrors == 0 && pricingErrors == 0 && ebaySearchErrors == 0 && ebayDetailErrors == 0) {
           val hadEvidence = (matchedRows + scannerResults).map { it.amazon.asin }.toSet()
-          cloudSearchedWithoutMatch = cloudChosen.intersect(researchedTargets) - hadEvidence
+          // A price-capped search cannot establish that there is no supply
+          // at all. Temporarily defer these rows instead of poisoning the
+          // general database's no-supply learning.
+          cloudSearchedWithoutMatch = if (valueEnabled) emptySet() else cloudChosen.intersect(researchedTargets) - hadEvidence
           // Only successfully attempted, unresolved due targets are deferred.
           // Interrupted, throttled or errored scans cannot defer untested work.
           if (CloudIntelligence.databaseVersion >= 3) {
@@ -10770,7 +10868,7 @@ private object ScanRuntime {
           "Incomplete due attempts deferred: ${cloudDeferredChecks.size}."
     }
 
-    private fun reverseSearchBudget(): Int = if (config.cloudOnly) minOf(60, maxOf(8, limit * 2)) else wide?.ebaySearches ?: minOf(160, maxOf(8,
+    private fun reverseSearchBudget(): Int = if (valueEnabled) minOf(160, maxOf(20, limit)) else if (config.cloudOnly) minOf(60, maxOf(8, limit * 2)) else wide?.ebaySearches ?: minOf(160, maxOf(8,
       if (config.quantityMode && config.automatic) (limit * 3 + 4) / 5 else (limit + 1) / 2))
 
     private suspend fun checkCapabilities() {
@@ -10779,6 +10877,9 @@ private object ScanRuntime {
       catch (e: ScanStoppedException) { throw e }
       catch (e: CancellationException) { throw e }
       catch (e: Exception) { throw IllegalStateException("Deploy the reverse-search Worker before using Amazon-first.", e) }
+      if (valueEnabled && (capabilities.optInt("personalDatabaseVersion", 0) < 5 ||
+          !capabilities.optBoolean("databaseReady", false)))
+        throw IllegalStateException("Value-First requires the existing guided-discovery database. No eBay search started.")
       if (config.cloudProfile != null && capabilities.optInt("personalDatabaseVersion", 0) < 5)
         throw IllegalStateException("Deploy the strategy-scan Worker before scanning. No broad search started.")
       if (marketEnabled && capabilities.optInt("marketSweepVersion",0) < 1)
@@ -10789,7 +10890,7 @@ private object ScanRuntime {
         throw IllegalStateException("Deploy the shipping-context Worker before scanning.")
       if (capabilities.optInt("feeEstimationVersion", 0) < 1) throw IllegalStateException("Deploy the FBA fees Worker before scanning.")
       quota.initialize(capabilities)
-      if (config.automatic && wide == null && !config.cloudOnly)
+      if (config.automatic && wide == null && !config.cloudOnly && !valueEnabled)
         advanceReverseDiscovery(context, config.queries, config.adaptiveDiscovery, config.quantityMode)
     }
 
@@ -11229,6 +11330,160 @@ private object ScanRuntime {
         else -> "not in eligible catalog results"
       }
       return PreparedReverseScan(searchBudget, sampledAsins, targets, catalog.products)
+    }
+
+    // Price FIRST: the guided profile pool is sampled without family catalog
+    // searches. Only economics-qualified current quotes get exact ASIN catalog
+    // lookups; only catalog IDs with buying room get eBay requests.
+    private suspend fun prepareValueFirst(budget: Int): PreparedReverseScan {
+      val empty = PreparedReverseScan(budget, emptySet(), emptyList(), emptyList())
+      if (stopRequested || budget <= 0) return empty
+      searchMessage = "Value-First · loading due Keepa profiles..."
+      val seedCap = minOf(valueFirstPriceCap(limit), budget)
+      val seeds = CloudIntelligence.valueFirstSeeds(context, seedCap)
+      valueSeeds = seeds.rows.size
+      valueProfileFailures = seeds.failedProfiles
+      valueProfileSummary = seeds.profileCounts.entries.joinToString(" · ") {
+        "${cloudDiscoveryLabels[it.key]} ${it.value}"
+      }
+      valueRefill = seeds.refill
+      if (stopRequested) return empty
+      if (seeds.rows.isEmpty() && seeds.failedProfiles == cloudDiscoveryRotation.size)
+        throw IllegalStateException("Could not load guided due products. No broad search started.")
+      if (seeds.rows.isEmpty()) return empty
+      val userMax = criteria?.takeIf { it.useBuyingPriceRange }?.ebayPriceRange?.endInclusive?.toDouble()
+      val userMin = criteria?.takeIf { it.useBuyingPriceRange }?.ebayPriceRange?.start?.toDouble()
+      val quantityOnly = config.quantityMode && criteria?.quantityOnly == true
+      fun directRoom(e: ReverseEconomics): Boolean = !quantityOnly && valueFirstAffordable(valueFirstCeiling(e, 1, userMax), userMin)
+      fun bulkRoom(e: ReverseEconomics): Boolean = config.quantityMode &&
+        valueFirstAffordable(valueFirstCeiling(e, VALUE_FIRST_BULK_PROBE_PACKS, userMax), userMin)
+      eligibility.prime(seeds.rows.map { it.asin }) { stopRequested }
+      val sample = seeds.rows.filterNot { eligibility.excludeBeforePricing(it.asin) }
+      sampled = sample.size
+      val requested = linkedSetOf<String>()
+      val live = mutableListOf<Triple<DueCloudProduct, AmazonPriceResult, ReverseEconomics>>()
+      pricingStage = true
+      for ((index, rows) in sample.chunked(20).withIndex()) {
+        if (stopRequested || haltReason.isNotBlank() || pricingNotice.isNotBlank()) break
+        val label = "Value-First · live price/fees ${index + 1}/${(sample.size + 19) / 20}"
+        searchMessage = label
+        try {
+          priceBatches++
+          initialRequested += rows.size
+          requested.addAll(rows.map { it.asin })
+          val result = quotePrices(rows.map { it.asin }, label)
+          val quotes = quoteFees(result.prices, label, primaryOnly = true)
+          for (row in rows) {
+            val asin = row.asin
+            val price = quotes[asin]
+            if (price == null) {
+              pricingErrors++
+              lastError = result.errors[asin] ?: result.unassignedError.ifBlank { "No pricing response for $asin" }
+              continue
+            }
+            cloudAttempts.add(asin)
+            cloudProductSources[asin] = row
+            cloudPricedCount++
+            if (price.lowestOffer == null) {
+              withoutOffer++
+              if (price.noCurrentOffer) cloudConclusiveChecks[asin] = "review"
+              continue
+            }
+            pricedAsins++
+            if (price.fbaFeeAt(price.lowestOffer.totalPrice) == null) {
+              unavailableFees++
+              cloudAttemptReasons[asin] = "fees_unavailable"
+              continue
+            }
+            val econ = reverseQuoteEconomics(price, config)
+            if (econ == null || (!directRoom(econ) && !bulkRoom(econ))) {
+              noBuyingRoom++
+              // Discovery criteria can change, and a bounded five-pack
+              // probe is not proof of no profitable supply. Defer instead
+              // of recording a conclusive failed listing comparison.
+              cloudAttemptReasons[asin] = "unsearched"
+              continue
+            }
+            live.add(Triple(row, price, econ))
+          }
+          if (result.throttled) pricingNotice = "Amazon pricing throttled; only already priced ASINs were searched."
+        } catch (e: ScanStoppedException) { throw e }
+        catch (e: CancellationException) { throw e }
+        catch (e: Exception) {
+          pricingErrors += rows.size
+          lastError = e.message.orEmpty().take(180)
+          if (e is WorkerRequestException && e.throttled)
+            pricingNotice = "Amazon pricing allowance reached; only already priced ASINs were searched."
+        }
+      }
+      pricingStage = false
+      valueEligibleQuotes = live.size
+      // Direct-room targets first, then low live offer competition and room.
+      // Cache-only eligibility can reorder but never promotes inferred approval.
+      val ranked = live.sortedWith(compareByDescending<Triple<DueCloudProduct, AmazonPriceResult, ReverseEconomics>> {
+        eligibility.cached(it.first.asin).clear
+      }.thenByDescending { directRoom(it.third) }
+        .thenBy { if (it.second.offerCount > 0) it.second.offerCount else Int.MAX_VALUE }
+        .thenByDescending { it.third.ceilingPerPack })
+      if (!stopRequested) eligibility.preflight(ranked.map { it.first.asin }) { stopRequested }
+      val targets = mutableListOf<ReverseTarget>()
+      // Bound exact catalog requests independently of price batches.
+      val catalogCap = minOf(seedCap, 60, budget)
+      for ((row, price, econ) in ranked.filterNot { eligibility.excludeBeforePricing(it.first.asin) }.take(catalogCap)) {
+        if (stopRequested || haltReason.isNotBlank()) break
+        val asin = row.asin
+        val label = "Value-First · exact catalog $asin (${cloudLookupCount + 1}/$catalogCap)"
+        searchMessage = label
+        try {
+          amazonCatalogSearches++
+          cloudLookupCount++
+          val products = catalogLookup("amazon-search?identifier=$asin&identifierType=ASIN&details=1&limit=20", label, supply = false)
+          decodedCatalogAsins.addAll(products.map { it.asin })
+          val product = products.firstOrNull { it.asin == asin }
+          if (product == null) {
+            rejectedCatalog.getOrPut("no exact catalog record") { mutableSetOf() }.add(asin)
+            cloudConclusiveChecks[asin] = "review"
+            continue
+          }
+          val reason = reverseCatalogRejection(product, criteria)
+          if (reason != null) {
+            rejectedCatalog.getOrPut(reason) { mutableSetOf() }.add(asin)
+            catalogExample(product, reason)
+            cloudAttemptReasons[asin] = if (reason == "rank filter") "rank_filter" else "identity_unresolved"
+            continue
+          }
+          eligibleCatalog++
+          val barcode = reverseBarcode(product)
+          val model = reverseModelQuery(product)
+          if (barcode == null && model == null) {
+            valueNoIdentifier++
+            cloudAttemptReasons[asin] = "identity_unresolved"
+            continue
+          }
+          if (!directRoom(econ) && (!bulkRoom(econ) || !reverseHasPhysicalPack(product))) {
+            valueNoPack++
+            cloudAttemptReasons[asin] = "pack_unknown"
+            continue
+          }
+          val category = product.mainCategoryRanks.firstOrNull()?.category.orEmpty()
+          val source = DiscoveryQuery(model ?: barcode!!, productCategories.firstOrNull { it.equals(category, true) } ?: "Other")
+          targets.add(ReverseTarget(ReverseCatalogCandidate(product, source), price, econ))
+          cloudChosen.add(asin)
+          val ceiling = valueFirstCeiling(econ, 1, null)
+          cloudEconomics[asin] = if (ceiling.isFinite() && ceiling > 0.0)
+            kotlin.math.floor(ceiling * 100.0).toLong().coerceIn(0L, 100000000L) else null
+        } catch (e: ScanStoppedException) { throw e }
+        catch (e: CancellationException) { throw e }
+        catch (e: Exception) {
+          catalogErrors++
+          lastError = e.message.orEmpty().take(180)
+          if (e is WorkerRequestException && e.throttled) haltReason = "Amazon catalog request allowance reached."
+        }
+      }
+      usablePricedTargets = targets.size
+      confirmedPackSampled = targets.count { reverseHasPhysicalPack(it.product) }
+      confirmedPackTargets = confirmedPackSampled
+      return PreparedReverseScan(budget, requested, targets, targets.map { it.product })
     }
 
     private suspend fun prepareHybrid(budget: Int): PreparedReverseScan = coroutineScope {
@@ -12094,6 +12349,69 @@ private object ScanRuntime {
       return result
     }
 
+    private suspend fun discoverValueFirstPages(pool: ReverseSearchPool, targets: List<ReverseTarget>) {
+      val used = mutableSetOf<String>()
+      fun direct(target: ReverseTarget) = valueFirstCeiling(target.economics, 1, pool.userMax)
+      fun bulk(target: ReverseTarget) = valueFirstCeiling(target.economics, VALUE_FIRST_BULK_PROBE_PACKS, pool.userMax)
+      fun directAllowed(target: ReverseTarget) = !pool.quantityOnly && valueFirstAffordable(direct(target), pool.userMin)
+      fun bulkAllowed(target: ReverseTarget) = config.quantityMode && reverseHasPhysicalPack(target.product) &&
+        valueFirstAffordable(bulk(target), pool.userMin)
+      suspend fun search(target: ReverseTarget, code: String?, term: String, maximum: Double, lot: Boolean) {
+        if (stopRequested || haltReason.isNotBlank() || ebayQueries >= pool.searchBudget ||
+            !valueFirstAffordable(maximum, pool.userMin) || (code == null && term.isBlank())) return
+        val identity = "${target.product.asin}|$code|$term|$maximum"
+        if (!used.add(identity)) return
+        val label = "Value-First · ${if (lot) "lot" else if (code != null) "barcode" else "model"} · ${target.product.title.take(65)}"
+        searchMessage = label
+        val before = ebayQueries
+        valuePromising += discoverPage(pool, target, label, term, code, maximum, lot,
+          fixedPageSize = EBAY_PAGE_MAX, exactIdentityQuery = true)
+        val requests = ebayQueries - before
+        if (lot) valueBulkPages += requests
+        else if (code != null) valueBarcodePages += requests
+        else valueModelPages += requests
+      }
+      // Every target gets one affordable exact-ID query before additional
+      // calls. Bulk caps assume a five-pack probe solely for search discovery;
+      // actual full-lot economics and package evidence are never inferred.
+      for (pass in 0..2) {
+        for (target in targets) {
+          if (stopRequested || haltReason.isNotBlank() || ebayQueries >= pool.searchBudget) return
+          val barcode = reverseBarcode(target.product)
+          val model = reverseModelQuery(target.product)
+          when (pass) {
+            0 -> if (directAllowed(target)) {
+              if (barcode != null) search(target, barcode, "", direct(target), false)
+              else if (model != null) search(target, null, model, direct(target), false)
+            } else if (bulkAllowed(target)) {
+              if (model != null) search(target, null, "$model lot", bulk(target), true)
+              else if (barcode != null) search(target, barcode, "", bulk(target), true)
+            }
+            1 -> if (directAllowed(target) && bulkAllowed(target)) {
+              if (model != null) search(target, null, "$model lot", bulk(target), true)
+              else if (barcode != null && bulk(target) > direct(target)) search(target, barcode, "", bulk(target), true)
+            } else if (directAllowed(target) && barcode != null && model != null) {
+              search(target, null, model, direct(target), false)
+            } else if (bulkAllowed(target) && barcode != null && model != null) {
+              search(target, barcode, "", bulk(target), true)
+            }
+            2 -> if (directAllowed(target) && barcode != null && model != null)
+              search(target, null, model, direct(target), false)
+          }
+        }
+      }
+      // Use spare pages only for proven promising/credible exact-ID results.
+      for (probe in pool.deeperPages.values.sortedByDescending { it.hits }.distinctBy { it.target.product.asin }.take(8)) {
+        if (stopRequested || haltReason.isNotBlank() || ebayQueries >= pool.searchBudget) break
+        deeperSearches++
+        val before = ebayQueries
+        valuePromising += discoverPage(pool, probe.target, probe.label, probe.term, probe.code,
+          probe.max, probe.bulk, offset = probe.nextOffset, fixedPageSize = probe.pageSize, exactIdentityQuery = true)
+        val requests = ebayQueries - before
+        if (probe.bulk) valueBulkPages += requests else if (probe.code != null) valueBarcodePages += requests else valueModelPages += requests
+      }
+    }
+
     private suspend fun discoverCandidates(prepared: PreparedReverseScan): List<ReverseCheck> {
       val searchBudget = prepared.searchBudget
       val sampledAsins = prepared.sampledAsins
@@ -12110,7 +12428,7 @@ private object ScanRuntime {
       val identities = targets.associate { it.product.asin to reverseIdentity(it.product) }
       val queued = linkedMapOf<String, ReverseCheck>()
       val quantityOnly = config.quantityMode && criteria?.quantityOnly == true
-      val orderedTargets = if (config.adaptiveDiscovery && config.automatic) targets.sortedWith(
+      val orderedTargets = if (valueEnabled) targets else if (config.adaptiveDiscovery && config.automatic) targets.sortedWith(
         compareBy<ReverseTarget> { freshDiscovery && it.product.asin in recentAsins && it.product.asin !in cloudChosen }
           .thenByDescending {
           // Room per retail pack is a screening clue only. Use it within a
@@ -12138,7 +12456,7 @@ private object ScanRuntime {
       val packSearched = mutableSetOf<String>()
       val bulkSearched = mutableSetOf<String>()
       val fallbackSearched = mutableSetOf<String>()
-      for (pass in 0..5) {
+      if (valueEnabled) discoverValueFirstPages(pool, orderedTargets) else for (pass in 0..5) {
         if (wide != null && pass == 1 && !stopRequested && haltReason.isBlank()) {
           val probes = pool.deeperPages.values.sortedByDescending { it.hits }.distinctBy { it.target.product.asin }
             .take(minOf(wide.additionalPages, (searchBudget - ebayQueries).coerceAtLeast(0)))
@@ -12361,7 +12679,7 @@ private object ScanRuntime {
       if (config.automatic && benchmarkAsin in researchedTargets) pilotBenchmark = "sampled, priced and eBay searched"
       val rows = prioritizedReverseChecks(queued.values, (limit - checked).coerceAtLeast(0),
         config.automatic, config.quantityMode,
-        if (freshDiscovery) ScanRuntime.knownAtScanStart.keys + recentReverseListings.keys else emptySet(), config.cloudOnly)
+        if (freshDiscovery) ScanRuntime.knownAtScanStart.keys + recentReverseListings.keys else emptySet(), config.cloudOnly || valueEnabled)
       queuedSummaryCount = queued.size
       promisingQueued = queued.values.count { it.promising }
       promisingSelected = rows.count { it.promising }
@@ -12431,7 +12749,7 @@ private object ScanRuntime {
             // Bound raw page retention in wide scans. Queued evidence and
             // checked/summary keys remain intact; a re-request still consumes
             // the same search budget and provider pacing.
-            if (wide != null && searchCache.size >= 64) searchCache.remove(searchCache.keys.first())
+            if ((wide != null || valueEnabled) && searchCache.size >= 64) searchCache.remove(searchCache.keys.first())
             searchCache[cacheKey] = it
           }
         }
@@ -12594,14 +12912,14 @@ private object ScanRuntime {
             val recoveryTargets = if (config.automatic && config.adaptiveDiscovery && !isPromising)
               plausible.filter { reverseRecoverableDetail(listing, it, config.quantityMode, quantityOnly,
                 identity, identities.getValue(it.product.asin), estimateFor(it)) } else emptyList()
-            val identityRecovery = if ((wide != null || config.cloudOnly) && !isPromising && recoveryTargets.isEmpty() &&
+            val identityRecovery = if ((wide != null || config.cloudOnly || valueEnabled) && !isPromising && recoveryTargets.isEmpty() &&
                 uncertainBulk.isEmpty() && !listing.quantityEvidence.conflict &&
                 !knownMixedOrUncertainLot(listing))
               economicCandidates.filter { other ->
                 val b = identities.getValue(other.product.asin)
                 val barcode = identity.identifiers.size == 1 &&
                   identity.identifiers.intersect(b.identifiers).isNotEmpty()
-                val confirmedBulk = config.cloudOnly && config.quantityMode &&
+                val confirmedBulk = (config.cloudOnly || valueEnabled) && config.quantityMode &&
                   listing.quantityEvidence.textConfirmed && reverseHasPhysicalPack(other.product) &&
                   reverseIsBulkPlan(estimateFor(other)) && !explicitSaleCountConflict(listing)
                 val modelAgreement = identity.models.intersect(b.models).isNotEmpty()
@@ -12671,7 +12989,7 @@ private object ScanRuntime {
           pagePromising to pageRecovery
         }
         candidateCount = minOf(limit, checked + queued.size)
-        if (wide != null && offset == 0 && bulk && code == null && !exactIdentityQuery && page.hasMore &&
+        if (((wide != null && bulk && code == null && !exactIdentityQuery) || (valueEnabled && exactIdentityQuery)) && offset == 0 && page.hasMore &&
             (promising > 0 || recoveryHits >= 2))
           pool.deeperPages.putIfAbsent(cacheKey, ReversePageProbe(target, label, term, code, max, bulk,
             pageSize, promising * 100 + recoveryHits, actualOffset + pageSize))
@@ -13078,17 +13396,18 @@ private object ScanRuntime {
         "\nFresh discovery: $freshDiagnostic · ${retailRejected.size} promotional/unpackaged listings rejected" +
         (if (CloudIntelligence.connected) "\nDatabase evidence: ${cloudEconomics.size} priced candidate ASINs · ${detailedIdentityAsins.size} identity-matched ASINs · ${unpricedReviewAsins.size} unpriced review ASINs queued" else "") +
         (if (hybridEnabled) "\nHybrid supply: $supplySearches/$plannedSupplyPages searches · $supplyIdentityHits medium/high identity hits · $supplyQualified qualifying" else "") +
+        (if (valueEnabled) "\n" + valueSummary() else "") +
         (if (marketEnabled) "\nMarket Sweep: $marketOpenPages category-only · $marketIntentPages broad-intent searches · ${supplySummaryKeys.size} summaries · ${marketProbeKeys.size} model/identity recovery probes · $supplyCatalogLookups/$hybridLookupCap targeted lookups\nMarket recovery: $marketCategoryBlocks category blocks (${marketBlockedIds.joinToString(", ").ifBlank { "none" }}) · $marketKeywordSubstitutions keyword substitutions · $marketFallbackSuccess successful substitutes\nMarket verification: ${supplyCheckedKeys.size}/$hybridDetailCap supply checks · $marketReserveUsed/$marketReserveSize reserve used · $marketDetailedProbes detail identity probes · $marketValuePromotions live-value promotions · $marketBarcodeLookups barcode / $marketModelLookups model / $marketRecoveryLookups recovery lookups" else "") +
         (wide?.let { "\nWide coverage: $amazonCatalogSearches/${it.catalogFamilies} families · $ebayQueries/${it.ebaySearches} searches · $searchedTargetCount Amazon targets searched\nExact identity: $identityLaneSearches searches · $identityLanePromising promising summary hits · $identityLaneRecoveryHits credible recovery hits\nDiscovery rebalance: $identityLaneReallocated exact-ID slots released · $directValueSearches direct-value searches ($directValueHits promising) · $directSupplyPages single-item supply pages · $guidedDueSelected guided database seeds\nFirst seen in retained history: ${qualified.count { !ScanRuntime.previouslySeen(it) }} qualifying · previously seen: ${qualified.count { ScanRuntime.previouslySeen(it) }}\nOverlap: $prefetchedReused primary pages reused · $learnedPriceSlots learned ASIN slots" } ?: "")
       searchMessage = (if (stopRequested) "Scan stopped." else if (haltReason.isNotBlank()) "Scan ended early: $haltReason" else "Scan finished.") +
         " $scanDirection · $amazonCatalogSearches initial catalog searches, $eligibleCatalog eligible unique ASINs, $sampled sampled ($priceBatches pricing batches), " +
         "$pricedAsins live offers, $withoutOffer without a current offer, $noBuyingRoom without buying room. " +
-        hybridAllocationSummary + hybridSummary + scarcitySummary + eligibility.summary() + ". " +
+        (if (valueEnabled) valueSummary() + " " else "") + hybridAllocationSummary + hybridSummary + scarcitySummary + eligibility.summary() + ". " +
         (wide?.let { "Wide budget: ${it.catalogFamilies} catalog families, ${it.initialPrices} initial ASINs ($initialRequested requested), ${it.ebaySearches} eBay search pages, $plannedSupplyPages planned supply pages, $hybridDetailCap supply checks, $hybridLookupCap targeted catalog lookups, $followUpCap follow-up ASINs. Additional pages: $deeperSearches/${it.additionalPages}, $deeperPromising promising summary hits (pages selected from profit evidence or multiple credible recovery candidates). Exact identity lane: $identityLaneSearches searches ($identityLaneBarcodeSearches barcode, $identityLaneModelSearches model), $identityLanePromising promising summary hits, $identityLaneRecoveryHits credible recovery hits, $exactRecoverySelected exact-ID detail recovery checks selected; $identityLaneReallocated unused exact-ID slots released. Direct-value lane: $directValueSearches price-capped searches ($directValueHits promising); $directSupplyPages plain supply search pages; $guidedDueSelected previously discovered low-competition/scarcity database seeds. Freshness: ${verifiedListingKeys.count { !ScanRuntime.previouslySeen(it) }} verified listings first seen in retained history, ${qualified.count { !ScanRuntime.previouslySeen(it) }} qualifying first seen, ${qualified.count { ScanRuntime.previouslySeen(it) }} previously seen qualifying (90-day bounded history plus saved/archived listings; automatic category discovery uses a 7-day cooldown). Overlap: $prefetchedSearches primary pages prefetched, $prefetchedReused consumed during complete-catalog screening (${prefetchMs / 1000}s lane duration); $learnedPriceSlots ASINs from learned profitable families. " } ?: "") +
         (if (!stopRequested && haltReason.isBlank()) "Stage time (s): catalog/pricing ${catalogStageMs / 1000}, " +
           (if (hybridEnabled) "supply ${supplyStageMs / 1000} (parallel stages overlap), " else "") +
           "reverse search ${reverseSearchMs / 1000}, verification ${reverseVerifyMs / 1000}, follow-up ${followUpMs / 1000}" +
-          (if (hybridEnabled) ", optional fees ${optionalFeeMs / 1000}" else "") + ". " else "") +
+          (if (hybridEnabled || valueEnabled) ", optional fees ${optionalFeeMs / 1000}" else "") + ". " else "") +
         "API timing (operations / cumulative seconds, includes pacing): " +
         apiTimings.entries.joinToString(" · ") { "${it.key} ${it.value.calls}/${it.value.ms / 1000}" } + ". " +
         "Local matching (elapsed seconds): " +
@@ -14204,6 +14523,7 @@ class MainActivity : ComponentActivity() {
         var amazonFirst by remember { mutableStateOf(adoptHybrid || prefs.getBoolean("amazonFirst", false)) }
         var hybridDiscovery by remember { mutableStateOf(adoptHybrid || prefs.getBoolean("hybridDiscovery", false)) }
         var marketSweep by remember { mutableStateOf(prefs.getBoolean("marketSweepV1", false)) }
+        var valueFirst by remember { mutableStateOf(prefs.getBoolean("valueFirstV1", false)) }
         var advancedDirectionExpanded by remember { mutableStateOf(false) }
         var productSearch by remember { mutableStateOf(setting("productSearch", "")) }
         var selectedCategories by remember {
@@ -14416,7 +14736,7 @@ class MainActivity : ComponentActivity() {
         // Persist preferences after successful composition, including values for disabled filters.
         // Live scans and result cards are not restored as settings.
         val settingsSnapshot: List<Any> = listOf(
-          automaticMode, amazonFirst, hybridDiscovery, marketSweep, productSearch, selectedCategories, scanLimit, matchPriorityFilter,
+          automaticMode, amazonFirst, hybridDiscovery, marketSweep, valueFirst, productSearch, selectedCategories, scanLimit, matchPriorityFilter,
           targetScanMode, targetDealCount, targetRoundSize,
           scannerFee, scannerOtherCosts, autoReferralFees, adaptiveDiscovery, quantityOnly, useBuyingPriceRange, ebayPriceRange.start,
           ebayPriceRange.endInclusive, useMinimumProfit, minimumScannerProfit, useMinimumLotProfit, minimumLotProfit,
@@ -14435,6 +14755,7 @@ class MainActivity : ComponentActivity() {
               .putBoolean("amazonFirst", amazonFirst)
               .putBoolean("hybridDiscovery", hybridDiscovery)
               .putBoolean("marketSweepV1", marketSweep)
+              .putBoolean("valueFirstV1", valueFirst)
               .putString("productSearch", productSearch)
               .putStringSet("selectedCategories", selectedCategories.toSet())
               .putInt("scanLimit", scanLimit)
@@ -14497,6 +14818,7 @@ class MainActivity : ComponentActivity() {
             .put("amazonFirst", amazonFirst)
             .put("hybridDiscovery", hybridDiscovery)
             .put("marketSweepV1", marketSweep)
+            .put("valueFirstV1", valueFirst)
             .put("productSearch", productSearch)
             .put("selectedCategories", JSONArray(selectedCategories.sorted()))
             .put("scanLimit", scanLimit)
@@ -14539,6 +14861,8 @@ class MainActivity : ComponentActivity() {
           amazonFirst = value.optBoolean("amazonFirst", amazonFirst)
           hybridDiscovery = value.optBoolean("hybridDiscovery", hybridDiscovery)
           marketSweep = value.optBoolean("marketSweepV1", false)
+          valueFirst = value.optBoolean("valueFirstV1", false)
+          if (valueFirst) { hybridDiscovery = false; marketSweep = false; CloudIntelligence.updateDatabaseOnlyMode(false) }
           productSearch = value.optString("productSearch", productSearch)
           value.optJSONArray("selectedCategories")?.let { items ->
             selectedCategories = (0 until items.length()).map { items.optString(it) }.toSet().intersect(productCategories.toSet())
@@ -14690,7 +15014,7 @@ class MainActivity : ComponentActivity() {
         }
 
         val wideHybridSelected = amazonFirst && hybridDiscovery && automaticMode && includeQuantityMatches && adaptiveDiscovery
-        val allowedScanSizes = if (wideHybridSelected) hybridScanSizes else scanSizes
+        val allowedScanSizes = if (valueFirst) listOf(100, 200, 300, 500) else if (wideHybridSelected) hybridScanSizes else scanSizes
         val effectiveScanLimit = scanLimit.takeIf { it in allowedScanSizes } ?: scanSizes.last()
         val currentCriteria = ResultCriteria(useBuyingPriceRange, ebayPriceRange, useMinimumProfit, minimumScannerProfit,
           useMinimumMargin, minimumScannerMargin, requireBothFilters, matchPriorityFilter, includeQuantityMatches,
@@ -14809,13 +15133,13 @@ class MainActivity : ComponentActivity() {
                       automaticMode = false
                       // Hybrid is automatic. The keyword path remains available
                       // via Amazon-first, with its exact ASIN search support.
-                      if (hybridDiscovery) { amazonFirst = true; hybridDiscovery = false; marketSweep = false }
+                      if (hybridDiscovery || valueFirst) { amazonFirst = true; hybridDiscovery = false; marketSweep = false; valueFirst = false }
                     }, enabled = !scanning)
                     Text("Keyword")
                   }
                   FinderCard(Modifier.fillMaxWidth()) {
                     Column(Modifier.padding(horizontal = 10.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                      val direction = if (amazonFirst && hybridDiscovery && marketSweep) "Market Sweep" else if (amazonFirst && hybridDiscovery) "Hybrid" else if (amazonFirst) "Amazon-first" else "eBay-first"
+                      val direction = if (amazonFirst && valueFirst) "Value-First" else if (amazonFirst && hybridDiscovery && marketSweep) "Market Sweep" else if (amazonFirst && hybridDiscovery) "Hybrid" else if (amazonFirst) "Amazon-first" else "eBay-first"
                       Row(verticalAlignment = Alignment.CenterVertically) {
                         CompactHeader("Search engine", advancedDirectionExpanded,
                           { advancedDirectionExpanded = !advancedDirectionExpanded }, direction, Modifier.weight(1f))
@@ -14826,23 +15150,31 @@ class MainActivity : ComponentActivity() {
                           color = MaterialTheme.colorScheme.primary)
                       if (direction == "Market Sweep" && !advancedDirectionExpanded)
                         Text("Category & price-band discovery · 60% supply-led",style = MaterialTheme.typography.labelSmall,color = MaterialTheme.colorScheme.primary)
-                      if (direction != "Hybrid" && direction != "Market Sweep")
+                      if (direction == "Value-First" && !advancedDirectionExpanded)
+                        Text("Live Amazon price + fees → exact eBay searches", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                      if (direction != "Hybrid" && direction != "Market Sweep" && direction != "Value-First")
                         TextButton(onClick = {
-                          automaticMode = true; amazonFirst = true; hybridDiscovery = true; marketSweep = false
+                          automaticMode = true; amazonFirst = true; hybridDiscovery = true; marketSweep = false; valueFirst = false
                           includeQuantityMatches = true; adaptiveDiscovery = true
                         }, enabled = !scanning) { Text("Use Hybrid") }
                       if (advancedDirectionExpanded) {
                         Text("Advanced direction", style = MaterialTheme.typography.labelMedium)
-                        CompactDropdown(direction, listOf("Hybrid", "Market Sweep", "Amazon-first", "eBay-first"), {
+                        CompactDropdown(direction, listOf("Hybrid", "Market Sweep", "Value-First", "Amazon-first", "eBay-first"), {
                           amazonFirst = it != "eBay-first"
                           marketSweep = it == "Market Sweep"
+                          valueFirst = it == "Value-First"
                           hybridDiscovery = it == "Hybrid" || marketSweep
-                          if (marketSweep && scanLimit < 100) scanLimit = 100
-                          if (hybridDiscovery) {
+                          if ((marketSweep || valueFirst) && scanLimit < 100) scanLimit = 100
+                          if (valueFirst) {
+                            if (scanLimit !in listOf(100, 200, 300, 500)) scanLimit = 100
+                            selectedCategories = productCategories.toSet()
+                            CloudIntelligence.updateDatabaseOnlyMode(false)
+                          }
+                          if (hybridDiscovery || valueFirst) {
                             automaticMode = true; includeQuantityMatches = true; adaptiveDiscovery = true
                           }
                         }, enabled = !scanning)
-                        Text("Market Sweep uses broad category inventory and requires 100+ listings. Both automatic engines retain the same matching rules.", style = MaterialTheme.typography.labelSmall)
+                        Text("Value-First uses due discovery profiles and live FBA economics before searching eBay by exact barcode/model with price ceilings. Requires a connected database and all categories. Market Sweep remains available for broad inventory discovery.", style = MaterialTheme.typography.labelSmall)
                       }
                     }
                   }
@@ -14912,6 +15244,8 @@ class MainActivity : ComponentActivity() {
                         HelpTip("Listings to Check", if (amazonFirst) "Maximum unique eBay listings selected for detailed verification. Hybrid 100/200/300/500/1000/2000 scale to 60/120/160/240/400/640 initial Amazon ASINs and 100/190/270/400/700/1150 eBay search pages. Larger scans can take many minutes; the app retains provider pacing and may finish below the cap if no worthwhile candidates remain." else "Category searches share the scan limit. Unique listings are collected across pages. Large scans take longer; matches appear in groups.")
                       }
                       CompactDropdown(effectiveScanLimit.toString(), allowedScanSizes.map { it.toString() }, { scanLimit = it.toInt() }, enabled = !scanning)
+                      if (valueFirst) Text("Up to ${valueFirstPriceCap(effectiveScanLimit)} live ASIN prices · ${minOf(160, effectiveScanLimit)} exact-ID search pages",
+                        style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                       if (amazonFirst && hybridDiscovery && automaticMode && includeQuantityMatches && adaptiveDiscovery) {
                         wideHybridBudget(effectiveScanLimit)?.let { budget ->
                           Text(if (marketSweep) "${marketSupplyPages(budget.ebaySearches)} market pages · up to ${marketSupplyDetails(effectiveScanLimit)} supply checks" else "Up to ${budget.initialPrices} initial ASINs · ${budget.ebaySearches} searches",
@@ -15055,7 +15389,7 @@ class MainActivity : ComponentActivity() {
                         val continuousTarget = !cloudOnly && !amazonFirst && targetScanMode
                         val limit = if (cloudOnly) minOf(60, effectiveScanLimit) else if (continuousTarget) targetRoundSize else effectiveScanLimit
                         val quantityMode = includeQuantityMatches
-                        val queries = if (cloudOnly) emptyList() else if (mode && amazonFirst) reverseDiscoveryQueries(context, selectedCategories, limit, adaptiveDiscovery, quantityMode, wideHybrid = hybridDiscovery)
+                        val queries = if (cloudOnly || valueFirst) emptyList() else if (mode && amazonFirst) reverseDiscoveryQueries(context, selectedCategories, limit, adaptiveDiscovery, quantityMode, wideHybrid = hybridDiscovery)
                           else if (mode) automaticDiscovery(context, selectedCategories, limit, quantityMode,
                             completeCycle = continuousTarget, profitMode = adaptiveDiscovery)
                           else listOf(DiscoveryQuery(productSearch.trim(), "Other"))
@@ -15063,14 +15397,17 @@ class MainActivity : ComponentActivity() {
                         val extraCosts = nonnegative(scannerOtherCosts)
                         val fbaExtra = nonnegative(scannerFbaExtra)
                         val fbmExtra = 0.0
-                        if (cloudOnly && (!CloudIntelligence.connected || !mode || !amazonFirst ||
+                        if (valueFirst && (cloudOnly || !CloudIntelligence.connected || CloudIntelligence.databaseVersion < 5 ||
+                            !mode || !amazonFirst || !adaptiveDiscovery || selectedCategories.size != productCategories.size || !showCurrentOpportunity)) {
+                          ScanRuntime.searchMessage = "Value-First requires a connected database, Automatic, all categories, Profit-focused discovery and Currently profitable. Turn off Database-only scan. No broad scan started."
+                        } else if (cloudOnly && (!CloudIntelligence.connected || !mode || !amazonFirst ||
                             selectedCategories.size != productCategories.size)) {
                           ScanRuntime.searchMessage = "Database-only requires a connected database, Automatic, Hybrid or Amazon-first, and all categories. No broad scan started."
                         } else if (cloudProfile != null && (CloudIntelligence.databaseVersion < 5 || cloudProfile !in cloudDiscoveryRotation)) {
                           ScanRuntime.searchMessage = "Select one discovery strategy and deploy the strategy-scan Worker. No broad scan started."
                         } else if (cloudProfile != null && !showCurrentOpportunity) {
                           ScanRuntime.searchMessage = "Enable Currently profitable in Opportunity Types for comparable strategy tests."
-                        } else if (!cloudOnly && (queries.isEmpty() || queries.any { it.keyword.isBlank() })) {
+                        } else if (!cloudOnly && !valueFirst && (queries.isEmpty() || queries.any { it.keyword.isBlank() })) {
                           ScanRuntime.searchMessage = "Select at least one category or enter a keyword."
                         } else if (queries.any { excludedResearchTitle(it.keyword) }) {
                           ScanRuntime.searchMessage = "Only ordinary, non-restricted product research is supported."
@@ -15091,12 +15428,12 @@ class MainActivity : ComponentActivity() {
                         } else {
                           if (ScanRuntime.start(context, ScanConfig(queries, limit, quantityMode, feeRate, extraCosts,
                               mode, recordHistory, if (retainLifetime) null else 365, fbaExtra, fbmExtra, autoReferralFees, adaptiveDiscovery,
-                              if (continuousTarget) targetDealCount else 0, currentCriteria, amazonFirst, deliveryZip, usOriginOnly, !cloudOnly && amazonFirst && hybridDiscovery, scarcityDiscovery,
-                              CloudIntelligence.connected && (cloudOnly || (!marketSweep && CloudIntelligence.useCandidates)) && mode && amazonFirst &&
+                              if (continuousTarget) targetDealCount else 0, currentCriteria, amazonFirst, deliveryZip, usOriginOnly, !cloudOnly && !valueFirst && amazonFirst && hybridDiscovery, scarcityDiscovery && !valueFirst,
+                              CloudIntelligence.connected && (cloudOnly || (!marketSweep && !valueFirst && CloudIntelligence.useCandidates)) && mode && amazonFirst &&
                                 selectedCategories.size == productCategories.size,
-                              !cloudOnly && !marketSweep && CloudIntelligence.connected && CloudIntelligence.useCandidates && CloudIntelligence.autoDiscover &&
+                              !cloudOnly && !marketSweep && !valueFirst && CloudIntelligence.connected && CloudIntelligence.useCandidates && CloudIntelligence.autoDiscover &&
                                 mode && amazonFirst && selectedCategories.size == productCategories.size, cloudOnly,
-                              cloudOnly && CloudIntelligence.replenishmentOnly, cloudProfile, !cloudOnly && marketSweep))) {
+                              cloudOnly && CloudIntelligence.replenishmentOnly, cloudProfile, !cloudOnly && marketSweep, !cloudOnly && valueFirst))) {
                             if (Build.VERSION.SDK_INT >= 33 &&
                               context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED &&
                               !prefs.getBoolean("notificationPermissionAsked", false)) {
