@@ -6193,6 +6193,175 @@ private data class DiscoveryProfileRun(
   }
 }
 
+private data class CloudVerifiedRetailQuote(
+  val asin: String, val listingId: String, val zip: String, val checkedAt: Long,
+  val expiresAt: Long, val landed: Long, val sale: Long, val fees: Long,
+  val prep: Long, val buffer: Long, val profit: Long, val minimum: Long,
+  val eligibility: String
+) {
+  companion object {
+    fun read(row: JSONObject, now: Long): CloudVerifiedRetailQuote? {
+      val asin = row.optString("asin")
+      val id = row.optString("listing_id")
+      val zip = row.optString("zip")
+      val checkedAt = row.optLong("checked_ms", -1L)
+      val expires = row.optLong("expires_ms", -1L)
+      val eligibility = row.optString("eligibility")
+      val outcome = row.optString("outcome")
+      if (!cloudValidAsin(asin) || !cloudFeedbackIdPattern.matches(id) || !id.endsWith("|0") ||
+          !zip.matches(Regex("[0-9]{5}")) || checkedAt <= 0 || checkedAt > now + 60000L ||
+          expires <= now || expires > checkedAt + 2L * 60 * 60 * 1000L ||
+          (eligibility != "clear" && eligibility != "approval_required") ||
+          outcome != "qualified_$eligibility") return null
+      fun cents(key: String): Long? = row.optLong(key, -1L).takeIf { it in 0L..1_000_000_000L }
+      val landed = cents("landed_cents") ?: return null
+      val sale = cents("sell_cents") ?: return null
+      val fees = cents("fee_cents") ?: return null
+      val prep = cents("prep_cents") ?: return null
+      val buffer = cents("purchase_buffer_cents") ?: return null
+      val profit = cents("profit_cents") ?: return null
+      val minimum = cents("minimum_profit_cents") ?: return null
+      if (landed <= 0 || sale <= 0 || fees <= 0 || minimum <= 0 || profit < minimum ||
+          sale - landed - fees - prep - buffer != profit) return null
+      return CloudVerifiedRetailQuote(asin,id,zip,checkedAt,expires,landed,sale,fees,prep,buffer,profit,minimum,eligibility)
+    }
+  }
+}
+
+private data class CloudAutomationSnapshot(
+  val enabled: Boolean, val observedAt: Long, val scoutStatus: String,
+  val scoutFinished: Long, val recentNew: Int, val recentSearch: Int, val recentLeads: Int,
+  val activeLeads: Int, val verificationEnabled: Boolean, val verificationStatus: String,
+  val verificationFinished: Long, val detailChecks: Int, val reviewChecks: Int,
+  val belowProfit: Int, val currentClear: Int, val currentApproval: Int,
+  val minProfit: Long?, val prep: Long?, val bufferBps: Int?,
+  val outcomes: List<Pair<String, Int>>, val deals: List<CloudVerifiedRetailQuote>
+) {
+  companion object {
+    fun read(data: JSONObject): CloudAutomationSnapshot? {
+      val scout = data.optJSONObject("continuousDiscovery") ?: return null
+      if (scout.optInt("version") < 1) return null
+      val now = data.optLong("observedAt", System.currentTimeMillis())
+      val verify = scout.optJSONObject("verification")
+      val config = verify?.optJSONObject("config")
+      val rows = verify?.optJSONArray("deals") ?: JSONArray()
+      val counts = verify?.optJSONArray("outcomes") ?: JSONArray()
+      return CloudAutomationSnapshot(scout.optBoolean("enabled"),now,scout.optString("last_status","not_started"),
+        scout.optLong("last_finished_ms"),scout.optInt("last_new_products"),scout.optInt("last_search"),
+        scout.optInt("last_leads"),scout.optInt("freshLeads"),
+        verify?.optBoolean("enabled") == true,verify?.optString("last_status","not_started") ?: "not_started",
+        verify?.optLong("last_finished_ms") ?: 0L,verify?.optInt("last_details") ?: 0,
+        verify?.optInt("last_review") ?: 0,verify?.optInt("last_below") ?: 0,
+        verify?.optInt("freshClear") ?: 0,verify?.optInt("freshApproval") ?: 0,
+        config?.optLong("min",-1L)?.takeIf { it > 0 },config?.optLong("extra",-1L)?.takeIf { it >= 0 },
+        config?.optInt("tax",-1)?.takeIf { it >= 0 },
+        (0 until minOf(counts.length(), 5)).mapNotNull { n ->
+          val row = counts.optJSONObject(n) ?: return@mapNotNull null
+          val reason = row.optString("reason").take(100)
+          val count = row.optInt("count")
+          if (reason.isBlank() || count <= 0) null else reason.replace('_',' ') to count
+        },
+        (0 until minOf(rows.length(), 20)).mapNotNull { n ->
+          rows.optJSONObject(n)?.let { CloudVerifiedRetailQuote.read(it,now) }
+        }.distinctBy { it.asin to it.listingId })
+    }
+  }
+}
+
+@Composable
+private fun CloudAutomationPanel(snapshot: CloudAutomationSnapshot, enabled: Boolean, refresh: () -> Unit) {
+  var expanded by remember { mutableStateOf(true) }
+  var diagnostics by remember { mutableStateOf(false) }
+  var now by remember { mutableStateOf(System.currentTimeMillis()) }
+  LaunchedEffect(snapshot.observedAt) {
+    while (true) {
+      now = System.currentTimeMillis()
+      delay(15000L)
+    }
+  }
+  val active = snapshot.deals.filter { it.expiresAt > now }
+  val format = DateTimeFormatter.ofPattern("MMM d · h:mm a", Locale.US).withZone(ZoneId.systemDefault())
+  fun time(ms: Long): String = if (ms > 0) format.format(Instant.ofEpochMilli(ms)) else "Not run yet"
+  fun state(s: String): String = when (s) {
+    "ok" -> "Successful"
+    "not_started" -> "Pending first run"
+    "no_due_targets" -> "No due targets"
+    "no_due_leads" -> "No due leads"
+    "running" -> "Running"
+    else -> s.replace('_',' ').replaceFirstChar { it.uppercaseChar() }
+  }
+  fun amount(cents: Long): String = money(cents / 100.0)
+  val clear = active.count { it.eligibility == "clear" }
+  val approval = active.count { it.eligibility == "approval_required" }
+  FinderCard(Modifier.fillMaxWidth()) {
+    Column(Modifier.padding(10.dp),verticalArrangement=Arrangement.spacedBy(5.dp)) {
+      CompactHeader("Automatic cloud scanner",expanded,{expanded = !expanded},
+        if (!snapshot.enabled) "Paused" else "$clear clear · $approval approval")
+      if (expanded) {
+        Text(if (snapshot.enabled) "Discovery configured · runs independently of your phone" else "Cloud discovery disabled",
+          style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.primary)
+        Text("Discovery: ${state(snapshot.scoutStatus)} · ${time(snapshot.scoutFinished)}",
+          style=MaterialTheme.typography.bodySmall)
+        Text("Last run: ${snapshot.recentNew} new ASINs · ${snapshot.recentSearch} eBay searches · ${snapshot.recentLeads} sourcing leads",
+          style=MaterialTheme.typography.labelSmall)
+        Text("${snapshot.activeLeads} unexpired sourcing leads",style=MaterialTheme.typography.labelSmall)
+        if (snapshot.verificationEnabled) {
+          Text("Exact retail verification: ${state(snapshot.verificationStatus)} · ${time(snapshot.verificationFinished)}",
+            style=MaterialTheme.typography.bodySmall)
+          Text("Last run: ${snapshot.detailChecks} listing checks · ${snapshot.reviewChecks} unsupported/review · ${snapshot.belowProfit} below profit",
+            style=MaterialTheme.typography.labelSmall)
+          val settings = listOfNotNull(snapshot.minProfit?.let { "Minimum ${amount(it)}" },
+            snapshot.prep?.let { "${amount(it)} prep/inbound buffer" },
+            snapshot.bufferBps?.let { "${it / 100.0}% purchase-cost buffer" })
+          if (settings.isNotEmpty()) Text(settings.joinToString(" · "),style=MaterialTheme.typography.labelSmall)
+          Text("One seller-reported sealed retail package. Bulk conversion remains with the normal scanner.",
+            style=MaterialTheme.typography.labelSmall)
+          Text("Fresh quotes shown: $clear clear · $approval approval required",
+            color=MaterialTheme.colorScheme.primary,style=MaterialTheme.typography.titleSmall)
+          if (active.isEmpty()) Text("No fresh qualifying cloud quotes. Discovery continues in the background.",
+            style=MaterialTheme.typography.bodySmall)
+          for (quote in active) {
+            FinderCard(Modifier.fillMaxWidth()) {
+              Column(Modifier.padding(8.dp),verticalArrangement=Arrangement.spacedBy(3.dp)) {
+                Text("ASIN ${quote.asin}",style=MaterialTheme.typography.titleSmall,fontWeight=FontWeight.Bold)
+                Text("Estimated profit ${amount(quote.profit)}",
+                  color=if (quote.eligibility=="clear") Color(0xFF4BD184) else Color(0xFFFFC653),
+                  style=MaterialTheme.typography.titleMedium)
+                Text(if (quote.eligibility=="clear") "New-condition listing restriction check: clear"
+                  else "Amazon approval required before buying/listing",
+                  color=if (quote.eligibility=="clear") Color(0xFF4BD184) else Color(0xFFFFC653),
+                  style=MaterialTheme.typography.bodySmall)
+                Text("eBay delivered ${amount(quote.landed)} · Amazon offer ${amount(quote.sale)} · estimated FBA fees ${amount(quote.fees)}",
+                  style=MaterialTheme.typography.labelSmall)
+                Text("Prep/inbound ${amount(quote.prep)} · purchase buffer ${amount(quote.buffer)} · ZIP ${quote.zip}",
+                  style=MaterialTheme.typography.labelSmall)
+                Text("Checked ${time(quote.checkedAt)} · refresh before purchase",
+                  style=MaterialTheme.typography.labelSmall)
+                Row(horizontalArrangement=Arrangement.spacedBy(4.dp)) {
+                  ProductLink("Open eBay",canonicalEbayUrl(quote.listingId))
+                  ProductLink("Open Amazon","https://www.amazon.com/dp/${quote.asin}")
+                }
+              }
+            }
+          }
+          if (snapshot.currentClear+snapshot.currentApproval > active.size)
+            Text("Showing up to 20 fresh quotes from the most recent refresh.",style=MaterialTheme.typography.labelSmall)
+          if (snapshot.outcomes.isNotEmpty()) {
+            CompactHeader("Verification outcomes",diagnostics,{diagnostics = !diagnostics})
+            if (diagnostics) for ((reason,count) in snapshot.outcomes)
+              Text("$count · $reason",style=MaterialTheme.typography.labelSmall)
+          }
+          Text("Estimates are not guaranteed sales or FBA eligibility. Confirm seller packaging, actual costs and restrictions before purchase.",
+            style=MaterialTheme.typography.labelSmall)
+        } else Text("Scheduled verification is not enabled yet. Sourcing leads are not deals.",
+            style=MaterialTheme.typography.labelSmall)
+        Text("Updated ${time(snapshot.observedAt)}",style=MaterialTheme.typography.labelSmall)
+        OutlinedButton(onClick=refresh,enabled=enabled,modifier=Modifier.fillMaxWidth()) {Text("Refresh cloud results")}
+      }
+    }
+  }
+}
+
 private object CloudIntelligence {
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
   private val network = Mutex()
@@ -6200,6 +6369,8 @@ private object CloudIntelligence {
   private var loaded = false
   private val pending = linkedMapOf<String, JSONObject>()
   private val retentionMs = 6L * 24 * 60 * 60 * 1000
+  var continuousSnapshot by mutableStateOf<CloudAutomationSnapshot?>(null)
+    private set
   var connected by mutableStateOf(false)
     private set
   var busy by mutableStateOf(false)
@@ -6360,6 +6531,7 @@ private object CloudIntelligence {
   private fun updateStatus(data: JSONObject) {
     check(data.optInt("personalDatabaseVersion") >= 1)
     databaseVersion = data.optInt("personalDatabaseVersion")
+    continuousSnapshot = CloudAutomationSnapshot.read(data)
     sellerEligibilityVersion = data.optInt("sellerEligibilityVersion", 0)
     sellerEligibilityConfigured = sellerEligibilityVersion >= 1 && data.optBoolean("sellerEligibilityConfigured", false)
     val eligibilityCounts = data.optJSONObject("sellerEligibilityCounts")
@@ -6582,6 +6754,7 @@ private object CloudIntelligence {
         network.withLock {
           withContext(Dispatchers.IO) { CloudCredentialStore.forget(context.applicationContext) }
           token = ""; connected = false; databaseOnly = false; replenishmentOnly = false; strategyOnly = false; profileDue = emptyMap()
+          continuousSnapshot = null
           databaseVersion = 0; feedbackRows = emptyMap(); feedbackStatus = ""; learningSummary = ""; outcomeSummary = ""; productCount = null; budgetText = ""
           sellerEligibilityVersion = 0; sellerEligibilityConfigured = false; sellerEligibilitySummary = ""; sellerCheckMessage = ""
           ScanRuntime.scannerResults = ScanRuntime.scannerResults.map { it.copy(sellerEligibility = SellerEligibility()) }
@@ -6965,6 +7138,7 @@ private fun CloudIntelligencePanel(scanning: Boolean, compatible: Boolean) {
             style = MaterialTheme.typography.labelSmall)
         }
         if (cloud.connected) {
+          cloud.continuousSnapshot?.let { snapshot -> CloudAutomationPanel(snapshot,enabled) { cloud.refresh(context) } }
           Text("${cloud.matchedCount} verified algorithmic matches · ${cloud.watchCount} watch candidates · ${cloud.pendingCount} pending sync",
             style = MaterialTheme.typography.bodySmall)
           if (cloud.databaseVersion >= 2) {
@@ -7045,7 +7219,7 @@ private fun CloudIntelligencePanel(scanning: Boolean, compatible: Boolean) {
             TextButton(onClick = { cloud.refresh(context) }, enabled = enabled) { Text("Refresh & sync") }
             TextButton(onClick = { cloud.disconnect(context) }, enabled = enabled) { Text("Disconnect") }
           }
-          Text("Unattended cloud scanning is not enabled in this version.", style = MaterialTheme.typography.labelSmall)
+          if (cloud.continuousSnapshot == null) Text("Unattended cloud scanning is not enabled in this Worker version.", style = MaterialTheme.typography.labelSmall)
         } else {
           OutlinedButton(onClick = { input = ""; enterToken = true }, enabled = enabled,
             modifier = Modifier.fillMaxWidth()) { Text("Connect database") }
