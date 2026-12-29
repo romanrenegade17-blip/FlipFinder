@@ -1119,6 +1119,15 @@ data class EbayListing(
   internal val componentEvidence by lazy { componentAbsenceEvidence(title) + capturedComponentAbsence }
   internal val retailDisqualification by lazy { retailSupplyDisqualification(title) ?: capturedRetailDisqualification }
   internal val catalogPackReference by lazy { verifiedCatalogPack(title, brand, models + model, identifiers) }
+  private val variantReasons by lazy { java.util.IdentityHashMap<AmazonProduct, String?>() }
+  internal fun cachedVariantReason(product: AmazonProduct, compute: () -> String?): String? =
+    synchronized(variantReasons) {
+      if (variantReasons.containsKey(product)) variantReasons[product]
+      else {
+        if (variantReasons.size >= 64) variantReasons.clear()
+        compute().also { variantReasons[product] = it }
+      }
+    }
 }
 
 data class AmazonCategoryRank(val categoryId: String, val category: String, val rank: Int)
@@ -2688,12 +2697,17 @@ private fun componentPackageRisk(title: String): Boolean = componentKind(title) 
 // the existing physical-unit conversion path.
 private val retailContentsKinds = listOf(
   "adhesive strips" to Regex("""\bcommand\b.*\b(?:replacement|adhesive|mounting|hanging)\s+strips?\b|\b(?:adhesive|mounting|hanging)\s+strips?\b""", RegexOption.IGNORE_CASE),
-  "wipes" to Regex("""\b(?:disinfecting|disinfectant|cleaning|baby|facial|makeup\s+remover|flushable|sanitizing)\s+wipes?\b""", RegexOption.IGNORE_CASE),
+  "wipes" to Regex("""\b(?:disinfecting|disinfectant|cleaning|baby|facial|makeup\s+remover|flushable|sanitizing)\s+wipes?\b|\b(?:face|facial|makeup|skin|daily\s+facials)\b.{0,90}\b(?:cleansing|makeup\s+remover)\s+(?:cloths?|wipes?)\b|\b(?:cleansing|makeup\s+remover)\s+cloths?\b.{0,90}\b(?:face|facial|makeup|skin|daily\s+facials)\b""", RegexOption.IGNORE_CASE),
   "paper coffee filters" to Regex("""(?=.*\b(?:paper|unbleached|disposable)\b).*\bcoffee\s+(?:paper\s+)?filters?\b""", RegexOption.IGNORE_CASE),
   "coffee pods" to Regex("""\b(?:coffee\s+(?:pods?|capsules?)|k[- ]?cups?)\b""", RegexOption.IGNORE_CASE),
   "tea bags" to Regex("""\btea\s+bags?\b""", RegexOption.IGNORE_CASE),
   "supplement doses" to Regex("""\b(?:vitamins?|supplements?|fish\s+oil|probiotics?|melatonin|magnesium)\b.*\b(?:capsules?|tablets?|caplets?|softgels?|gummies)\b""", RegexOption.IGNORE_CASE)
 )
+// Only a positively identified disposable-wipe product can interpret
+// "60 Each" as contents. Never apply this to ordinary 60-unit lots.
+private val wipeEachContents = Regex("""(?<![\w./-])([1-9][0-9]{0,2})\s+each\b""", RegexOption.IGNORE_CASE)
+private val wipeTitlePackCount = Regex("""\b([1-9][0-9]{0,2})\s*[-‐‑– ]?\s*packs?\b(?!\s+of\b)""", RegexOption.IGNORE_CASE)
+private val wipeReusableCloth = Regex("""\b(?:reusable|microfib(?:er|re)|washable\s+cloths?)\b""", RegexOption.IGNORE_CASE)
 private val retailContentCount = Regex(
   """(?<![\w./-])([1-9][0-9]{0,2})\s*[-‐‑– ]?\s*(?:counts?|ct|strips?|wipes?|(?:paper\s+|coffee\s+)?filters?|pods?|capsules?|k[- ]?cups?|tea\s+bags?|tablets?|caplets?|softgels?|gummies)\b""",
   RegexOption.IGNORE_CASE)
@@ -2710,6 +2724,33 @@ private val retailOuterClue = Regex(
   """\b(?:lot|bulk|wholesale|case|carton|multipack|bundle)\b|\b(?:pack|box|case|lot|bundle)\s+of\s+[0-9]+\b|\b[0-9]+\s*[-‐‑– ]?\s*(?:packs?|pks?)\b|\b[0-9]+\s*[x×]\s*[0-9]+\b""",
   RegexOption.IGNORE_CASE)
 private data class RetailContentsEvidence(val kind: String, val inside: Int?, val packages: Int?, val conflict: Boolean)
+
+// Only pure title/size parsing is cached. Do not cache price, approval,
+// condition, shipping, seller descriptions, or listing availability here.
+// A miss (null) is an actual cached result, not a reason to repeat regex work.
+private class BoundedTextEvidence<K, V>(private val capacity: Int = 4096) {
+  private val values = LinkedHashMap<K, V>(16, 0.75f, true)
+  fun get(key: K, compute: () -> V): V {
+    synchronized(values) {
+      if (values.containsKey(key)) {
+        @Suppress("UNCHECKED_CAST")
+        return values[key] as V
+      }
+    }
+    val result = compute()
+    synchronized(values) {
+      values[key] = result
+      while (values.size > capacity) values.remove(values.keys.first())
+    }
+    return result
+  }
+}
+private val supplyKindCache = BoundedTextEvidence<String, String?>()
+private val setKindCache = BoundedTextEvidence<String, String?>()
+private val supplyContentsCache = BoundedTextEvidence<Pair<String, String>, RetailContentsEvidence?>()
+private val countedContentsCache = BoundedTextEvidence<Pair<String, String>, RetailContentsEvidence?>()
+private val retailContentsCache = BoundedTextEvidence<Pair<String, String>, RetailContentsEvidence?>()
+private val explicitCountsCache = BoundedTextEvidence<Pair<String, Boolean>, Set<Int>>()
 // Counted retail sets are sold as a whole, not as interchangeable pieces.
 // Scope this to product families where a count normally describes the
 // contents of one container or set. Do not change ordinary units such as
@@ -2722,8 +2763,9 @@ private val countedSetKinds = listOf(
   "educational flash cards" to Regex("""\bflash\s*cards?\b""", RegexOption.IGNORE_CASE),
   "fastener assortment" to Regex("""\b(?:screws?|bolts?|nuts?|fasteners?|wall\s+anchors?)\s+(?:assortments?|kits?|sets?)\b|\b(?:assortments?|kits?|sets?)\s+of\s+(?:screws?|bolts?|nuts?|fasteners?|wall\s+anchors?)\b""", RegexOption.IGNORE_CASE)
 )
-private fun countedSetKind(title: String): String? =
+private fun countedSetKind(title: String): String? = setKindCache.get(title) {
   countedSupplyKind(title) ?: countedSetKinds.firstOrNull { it.second.containsMatchIn(title) }?.first
+}
 
 private val countedContentCount = Regex(
   """(?<![\w.,/\-])([1-9][0-9]{0,2})\s*[-‐‑– ]?\s*(?:counts?|ct|pieces?|pcs|pc|bears?|counters?|cubes?|beads?|(?:sanding\s+)?(?:sheets?|discs?|disks?)|pads?|cards?|screws?|bolts?|nuts?|fasteners?|anchors?)\b""",
@@ -2764,7 +2806,10 @@ private val countedSupplyKinds = listOf(
   "sheet protectors" to Regex("""\b(?:sheet\s+protectors?|document\s+(?:protectors?|sleeves?))\b""", RegexOption.IGNORE_CASE),
   "staples" to Regex("""\b(?:staples\b(?!\s+(?:guns?|removers?|dispensers?|stores?|brand|office))|(?:stapler|staple\s+gun)\s+refills?)\b""", RegexOption.IGNORE_CASE)
 )
-private fun countedSupplyKind(title: String): String? {
+private fun countedSupplyKind(title: String): String? =
+  supplyKindCache.get(title) { countedSupplyKindUncached(title) }
+
+private fun countedSupplyKindUncached(title: String): String? {
   // Staples is also a retailer/brand; do not label a Staples-branded
   // unrelated product as staple contents.
   val kind = countedSupplyKinds.firstOrNull { it.second.containsMatchIn(title) }?.first
@@ -2834,7 +2879,10 @@ private fun supplyCountText(text: String): SupplyCountText {
   val ambiguous = lotClue && outer.none { it > 1 }
   return SupplyCountText(inside, outer, independent, ambiguous)
 }
-private fun supplyContentsEvidence(title: String, size: String): RetailContentsEvidence? {
+private fun supplyContentsEvidence(title: String, size: String): RetailContentsEvidence? =
+  supplyContentsCache.get(title to size) { supplyContentsEvidenceUncached(title, size) }
+
+private fun supplyContentsEvidenceUncached(title: String, size: String): RetailContentsEvidence? {
   val kind = countedSupplyKind(title) ?: return null
   val t = supplyCountText(title)
   val z = supplyCountText(size)
@@ -2926,7 +2974,10 @@ private fun supplySealedPackagingClaim(text: String): Boolean =
     !sellerBoxDisqualifier.containsMatchIn(text) && !supplyLoosePack.containsMatchIn(text) &&
     !explicitMixedDescription.containsMatchIn(text)
 
-private fun countedSetEvidence(title: String, size: String): RetailContentsEvidence? {
+private fun countedSetEvidence(title: String, size: String): RetailContentsEvidence? =
+  countedContentsCache.get(title to size) { countedSetEvidenceUncached(title, size) }
+
+private fun countedSetEvidenceUncached(title: String, size: String): RetailContentsEvidence? {
   supplyContentsEvidence(title, size)?.let { return it }
   val kind = countedSetKind(title) ?: if (countedKitPhrase.containsMatchIn(title) &&
     (countedPieceSize.containsMatchIn(title) || countedPieceSize.containsMatchIn(size))) "counted kit" else return null
@@ -2962,16 +3013,30 @@ private fun countedSetEvidence(title: String, size: String): RetailContentsEvide
   return RetailContentsEvidence(kind, inside, packages.takeUnless { bad || inside == null }, bad)
 }
 
-private fun retailContentsEvidence(title: String, size: String = ""): RetailContentsEvidence? {
+private fun retailContentsEvidence(title: String, size: String = ""): RetailContentsEvidence? =
+  retailContentsCache.get(title to size) { retailContentsEvidenceUncached(title, size) }
+
+private fun retailContentsEvidenceUncached(title: String, size: String): RetailContentsEvidence? {
   countedSetEvidence(title, size)?.let { return it }
   val kind = retailContentsKinds.firstOrNull { it.second.containsMatchIn(title) }?.first ?: return null
-  val titleCounts = retailContentCount.findAll(title).mapNotNull { countToken(it.groupValues[1]) }.toSet()
+  val wipes = kind == "wipes"
+  if (wipes && wipeReusableCloth.containsMatchIn(title)) return RetailContentsEvidence(kind, null, null, true)
+  val normalizedWipeTitle = if (wipes) wipeEachContents.replace(title) { it.groupValues[1] + " Count" } else title
+  val nestedWipeCount = wipes && (retailOuterNested.containsMatchIn(size) ||
+    retailOuterNested.containsMatchIn(normalizedWipeTitle))
+  // "60 each" alone could also refer to 60 separate articles. Require
+  // explicit nested package evidence from title or size before using it.
+  if (wipes && wipeEachContents.containsMatchIn(title) && !nestedWipeCount)
+    return RetailContentsEvidence(kind, null, null, true)
+  val contentTitle = if (nestedWipeCount) normalizedWipeTitle else title
+  val titleCounts = retailContentCount.findAll(contentTitle).mapNotNull { countToken(it.groupValues[1]) }.toSet()
   val sizeCounts = retailContentCount.findAll(size).mapNotNull { countToken(it.groupValues[1]) }.toSet()
   // A "1 Count" size may describe the single outer box. Require the
   // actual contents from the title; don't promote a size-only inference.
   val candidate = titleCounts.singleOrNull()
-  val outerNamed = (retailOuterPackage.findAll(title) + retailOuterNested.findAll(title) +
-    retailOuterNested.findAll(size)).mapNotNull { countToken(it.groupValues[1]) }.toSet() +
+  val outerNamed = (retailOuterPackage.findAll(title) + retailOuterNested.findAll(contentTitle) +
+    retailOuterNested.findAll(size) + (if (nestedWipeCount) wipeTitlePackCount.findAll(title) else emptySequence()))
+    .mapNotNull { countToken(it.groupValues[1]) }.toSet() +
     (if (retailSingleOuter.containsMatchIn(title) || retailSingleOuter.containsMatchIn(size)) setOf(1) else emptySet())
   val packages = outerNamed.singleOrNull() ?: 1
   val unexplained = (explicitCounts(title, includeLeading = false) +
@@ -2992,6 +3057,9 @@ private fun retailContentsQuantity(title: String, fields: List<Int>, size: Strin
   // When the title has no explicit inner count, allow normal single item
   // identity review, but not unverified quantity multiplication.
   if (e.conflict && countedSetEvidence(title, size) != null) return QuantityEvidence(null, true)
+  if (e.conflict && e.kind == "wipes" &&
+      (wipeReusableCloth.containsMatchIn(title) || wipeEachContents.containsMatchIn(title)))
+    return QuantityEvidence(null, true)
   if (e.inside == null && !retailContentCount.containsMatchIn(title) && !retailOuterClue.containsMatchIn(title) &&
       !retailOuterClue.containsMatchIn(size) && fields.none { it > 1 } &&
       explicitCounts(title).none { it > 1 } && explicitCounts(size).none { it > 1 })
@@ -3549,7 +3617,10 @@ private fun productFormConflict(a: IdentityFacts, b: IdentityFacts): String? =
 private fun productFormConflict(a: String, b: String): String? =
   productFormConflict(explicitProductForms(a), explicitProductForms(b))
 
-private fun explicitProductVariantReason(ebay: EbayListing, product: AmazonProduct): String? {
+private fun explicitProductVariantReason(ebay: EbayListing, product: AmazonProduct): String? =
+  ebay.cachedVariantReason(product) { explicitProductVariantReasonUncached(ebay, product) }
+
+private fun explicitProductVariantReasonUncached(ebay: EbayListing, product: AmazonProduct): String? {
   functionalComponentConflict(ebay.componentEvidence, product.title)?.let { return it }
   val a = ebay.identityFacts
   val b = product.identityFacts
@@ -3802,7 +3873,10 @@ private fun countFromPattern(pattern: Regex, match: MatchResult, text: String): 
   }
   return count
 }
-private fun explicitCounts(title: String, includeLeading: Boolean = true): Set<Int> {
+private fun explicitCounts(title: String, includeLeading: Boolean = true): Set<Int> =
+  explicitCountsCache.get(title to includeLeading) { explicitCountsUncached(title, includeLeading) }
+
+private fun explicitCountsUncached(title: String, includeLeading: Boolean): Set<Int> {
   val values = dozenPattern.findAll(title).mapNotNull { physicalDozenCount(it) }.toMutableSet()
   val withoutDozens = dozenPattern.replace(title, " ")
   values.addAll(countPatterns.flatMap { pattern ->
@@ -3966,7 +4040,7 @@ private fun soldDescriptionCounts(description: String): Pair<Set<Int>, Boolean> 
   for (m in descriptionLotStatement.findAll(description)) {
     val clause = m.groupValues[1]
     if (ambiguousQuantityText(clause)) ambiguous = true
-    val explicit = explicitCounts(clause, includeLeading = false)
+    val explicit = explicitCountsUncached(clause, includeLeading = false)
     found.addAll(explicit)
   }
   for (marker in soldQuantityPrefix.findAll(description)) {
@@ -9832,6 +9906,12 @@ private object ScanRuntime {
     private var identityLanePromising = 0
     private var identityLaneBarcodeSearches = 0
     private var identityLaneModelSearches = 0
+    private var identityLaneRecoveryHits = 0
+    private var identityLaneReallocated = 0
+    private var directValueSearches = 0
+    private var directValueHits = 0
+    private var guidedDueSelected = 0
+    private var directSupplyPages = 0
     private var learnedPriceSlots = 0
     private var prefetchedSearches = 0
     private var prefetchedReused = 0
@@ -10321,8 +10401,17 @@ private object ScanRuntime {
           else if (hybridEnabled) minOf(32, maxOf(1, (config.queries.size * 15 + 50) / 100), config.queries.size - 1)
           else minOf(32, maxOf(1, config.queries.size / 4), config.queries.size - 1)
         searchMessage = "Personal database · loading due products..."
-        val due = if (config.cloudOnly) databaseOnlyDue.take(slots)
+        val generalDue = if (config.cloudOnly) databaseOnlyDue.take(slots)
           else CloudIntelligence.candidates(context, slots, config.cloudDiscovery).orEmpty()
+        val guidedDue = if (wide != null && config.scarcityDiscovery && !config.cloudOnly &&
+            CloudIntelligence.databaseVersion >= 5 && slots >= 3 && !stopRequested && haltReason.isBlank()) {
+          // Reuse existing Finder profile membership; never start another Finder
+          // page. Up to two of the existing due catalog slots, not extra ASINs.
+          val profile = if (wideFocusRotation == 0) "scarcity" else "low_competition"
+          CloudIntelligence.candidates(context, minOf(2, slots / 2), false, strategy = profile).orEmpty()
+        } else emptyList()
+        val due = (guidedDue + generalDue).distinctBy { it.asin }.take(slots)
+        val guidedKeys = guidedDue.map { it.asin }.toSet()
         // Trade at most six exact catalog lookups for related-family lookups.
         // If the first seeds are unusable, keep spending slots on exact due
         // ASINs until there is at least one eligible seed.
@@ -10376,6 +10465,7 @@ private object ScanRuntime {
             val source = DiscoveryQuery(keyword, productCategories.firstOrNull { it.equals(category, true) } ?: "Other")
             groups.add(listOf(ReverseCatalogCandidate(product, source)))
             cloudChosen.add(asin)
+            if (asin in guidedKeys) guidedDueSelected++
             cloudProductSources[asin] = candidate
             allCatalogAsins.add(asin)
           } catch (e: ScanStoppedException) { throw e }
@@ -10858,17 +10948,20 @@ private object ScanRuntime {
         !explicitAftermarketWording.containsMatchIn(listing.title) &&
         !alternativeListing(listing.title, listing.brand)
 
-    private fun directSupplyCandidate(listing: EbayListing): Boolean =
+    private fun directSupplyCandidate(listing: EbayListing, source: DiscoveryQuery? = null): Boolean =
       criteria?.quantityOnly != true && listingEvidence(listing, false) >= 0 &&
         !listing.quantityEvidence.conflict && (listing.quantityEvidence.count ?: 1) == 1 &&
         listing.identifiers.size <= 1 && !reversePossibleBulkHint(listing) &&
         !knownMixedOrUncertainLot(listing) && !explicitAftermarketWording.containsMatchIn(listing.title) &&
         !alternativeListing(listing.title, listing.brand) &&
         (listing.identifiers.size == 1 ||
-          (listing.identityFacts.brandKey.isNotBlank() && listing.identityFacts.modelKeys.size == 1))
+          (listing.identityFacts.brandKey.isNotBlank() && listing.identityFacts.modelKeys.size == 1) ||
+          (wide != null && source != null && source.keyword.isNotBlank() &&
+            meaningfulTitle(source.keyword).let { it.size >= 2 && listing.identityFacts.words.containsAll(it) } &&
+            listing.identityFacts.neutralCodes.count { code -> code.any { it.isLetter() } && code.any { it.isDigit() } } == 1))
 
-    private fun eligibleSupplyCandidate(listing: EbayListing): Boolean =
-      confirmedSupplyLot(listing) || scarcitySupplyCandidate(listing) || directSupplyCandidate(listing)
+    private fun eligibleSupplyCandidate(listing: EbayListing, source: DiscoveryQuery? = null): Boolean =
+      confirmedSupplyLot(listing) || scarcitySupplyCandidate(listing) || directSupplyCandidate(listing, source)
 
     private fun scarcitySupplyCandidate(listing: EbayListing): Boolean =
       config.scarcityDiscovery && scarcityWording.containsMatchIn(listing.title) &&
@@ -10903,13 +10996,16 @@ private object ScanRuntime {
       // wholesale/bulk/lot can surface true multi-unit sourcing opportunities.
       val terms = listOf("lot", "wholesale", "clearance", "bulk", "closeout")
       fun intent(index: Int): String = terms[(cursor + index) % terms.size]
+      val directBudget = if (wide != null && criteria?.quantityOnly != true) minOf(4, budget / 5) else 0
       val normal = rotating.mapIndexed { i, source -> source to intent(i) }
-      if (!config.scarcityDiscovery) return normal.take(budget)
-      val scarcityBudget = maxOf(1, budget / 3).coerceAtMost(budget)
+      val scarcityBudget = if (config.scarcityDiscovery) maxOf(1, budget / 3).coerceAtMost(budget) else 0
       val scarcity = rotating.take(scarcityBudget)
         .mapIndexed { i, source -> source to scarcityTerms[(cursor + i) % scarcityTerms.size] }
-      val scarcityFamilies = scarcity.map { discoveryKey(it.first) }.toSet()
-      return (scarcity + normal.filter { discoveryKey(it.first) !in scarcityFamilies }).distinct().take(budget)
+      // Plain family searches permit expensive single items that never use
+      // lot/wholesale/clearance terminology; rotate them across fresh families.
+      val direct = rotating.drop(scarcityBudget).take(directBudget).map { it to "" }
+      val reservedFamilies = (scarcity + direct).map { discoveryKey(it.first) }.toSet()
+      return (scarcity + direct + normal.filter { discoveryKey(it.first) !in reservedFamilies }).distinct().take(budget)
     }
 
     private suspend fun discoverSupplyGroups(searchBudget: Int): List<List<SupplyCandidate>> {
@@ -10920,13 +11016,15 @@ private object ScanRuntime {
       if (userMax != null && userMax < 0.01) return emptyList()
       for ((source, suffix) in supplySearchStreams(budget)) {
         if (stopRequested || haltReason.isNotBlank() || ebayQueries >= searchBudget) break
-        val keyword = "${source.keyword} $suffix"
+        val keyword = "${source.keyword} $suffix".trim()
         if (excludedResearchTitle(keyword)) continue
         val label = "Hybrid · eBay-led search ${supplySearches + 1}/$budget: $keyword"
         searchMessage = label
         try {
           supplySearches++
-          supplyTermsUsed[suffix] = (supplyTermsUsed[suffix] ?: 0) + 1
+          val intentLabel = suffix.ifBlank { "single-item" }
+          supplyTermsUsed[intentLabel] = (supplyTermsUsed[intentLabel] ?: 0) + 1
+          if (suffix.isBlank()) directSupplyPages++
           ebayQueries++
           if (suffix in listOf("lot", "bulk", "wholesale")) lotSearches++
           val query = source.copy(keyword = keyword)
@@ -10945,8 +11043,8 @@ private object ScanRuntime {
             if (rejectRetailSupply(listing) || skipReturning(listing)) return@filter false
             if (userMin != null && listing.price < userMin) return@filter false
             if (userMax != null && listing.price > userMax) return@filter false
-            if (!eligibleSupplyCandidate(listing)) return@filter false
-            if (directSupplyCandidate(listing)) directSupplyKeys.add(key)
+            if (!eligibleSupplyCandidate(listing, source)) return@filter false
+            if (directSupplyCandidate(listing, source)) directSupplyKeys.add(key)
             supplyEligibleKeys.add(key)
             true
           }.distinctBy { listingKey(it) }
@@ -10979,7 +11077,7 @@ private object ScanRuntime {
       val listing = row.listing
       val identity = reverseIdentity(listing)
       val units = listing.quantityEvidence.count ?:
-        if (scarcitySupplyCandidate(listing) || directSupplyCandidate(listing)) 1 else return null
+        if (scarcitySupplyCandidate(listing) || directSupplyCandidate(listing, row.source)) 1 else return null
       val familyProducts = index.bySource[discoveryKey(row.source)].orEmpty()
       val inferredBrands = if (identity.brand.isBlank() && (wide != null || familyProducts.isEmpty()))
         index.byBrand.keys.filter { it in listing.identityFacts.brandPhrases }.let {
@@ -11040,6 +11138,9 @@ private object ScanRuntime {
           }
         }
       }
+      if (wide != null && criteria?.quantityOnly != true) addDiverse(ranked.map { group ->
+        group.filter { it.relatedAsins.isNotEmpty() && directSupplyCandidate(it.listing, it.source) }
+      }, minOf(3, hybridDetailCap - independentReserve))
       if (config.scarcityDiscovery) addDiverse(ranked.map { group ->
         group.filter { it.relatedAsins.isNotEmpty() && scarcitySupplyCandidate(it.listing) }
       }, minOf(hybridDetailCap - independentReserve, maxOf(1, hybridDetailCap / 5)))
@@ -11095,8 +11196,10 @@ private object ScanRuntime {
         !excludedResearchTitle(it) }
       // Search precise model early even when it would otherwise fall beyond
       // the first seven words. Actual matching still sees complete titles.
+      val content = retailContentsEvidence(listing.title, listing.size)
+        ?.takeIf { !it.conflict && it.inside != null }?.inside?.let { "$it count" }
       val keyword = (listOfNotNull(if (focusModel != null) listing.brand else brand, focusModel) +
-        words.filterNot { it.lowercase(Locale.US) in variantKeys }.take(7) + variants)
+        words.filterNot { it.lowercase(Locale.US) in variantKeys }.take(7) + variants + listOfNotNull(content))
         .distinctBy { it.lowercase(Locale.US) }.joinToString(" ").take(140)
       if (keyword.isBlank() || excludedResearchTitle(keyword)) return emptyList()
       val exactPath = listing.identifiers.singleOrNull()?.takeIf { directSupplyCandidate(listing) }
@@ -11145,7 +11248,7 @@ private object ScanRuntime {
         val sourceKey = "hybrid|${discoveryKey(row.source)}"
         val verified = verifyEbayCandidate(row.listing, row.source, sourceKey, "Hybrid supply")
         supplyCheckedKeys.add(key)
-        if (verified == null || !eligibleSupplyCandidate(verified)) {
+        if (verified == null || !eligibleSupplyCandidate(verified, row.source)) {
           if (verified != null) {
             supplyIdentityObservations.add(row.source to false)
             identityRejected++
@@ -11463,6 +11566,11 @@ private object ScanRuntime {
           for (target in identityTargets) {
             if (stopRequested || haltReason.isNotBlank() || ebayQueries >= searchBudget ||
                 identityLaneSearches >= laneCap) break
+            if (identityLaneSearches >= minOf(6, laneCap) && identityLanePromising == 0 &&
+                identityLaneRecoveryHits == 0) {
+              identityLaneReallocated = (laneCap - identityLaneSearches).coerceAtLeast(0)
+              break
+            }
             val product = target.product
             val ceiling = minOf(target.economics.fullLotCeiling(1, 1.0), userMax ?: 1000000.0, 1000000.0)
             val barcode = reverseBarcode(product).takeIf { !quantityOnly && ceiling >= 0.01 }
@@ -11478,13 +11586,45 @@ private object ScanRuntime {
             val label = "$scanDirection · exact identity: ${product.title.take(70)}"
             searchMessage = label
             val before = ebayQueries
+            val recoveredBefore = queued.values.count { it.recoveryEligible || it.exactIdentityRecovery || it.secondaryIdentityRecovery }
             val hits = discoverPage(pool, target, label, queryTerm, barcode, max, bulk,
               fixedPageSize = EBAY_PAGE_MAX, exactIdentityQuery = true)
             identityLaneSearches += ebayQueries - before
             if (barcode != null) identityLaneBarcodeSearches += ebayQueries - before
             else identityLaneModelSearches += ebayQueries - before
             identityLanePromising += hits
+            identityLaneRecoveryHits += (queued.values.count {
+              it.recoveryEligible || it.exactIdentityRecovery || it.secondaryIdentityRecovery
+            } - recoveredBefore).coerceAtLeast(0)
             if (barcode != null) exactSearched.add(product.asin)
+          }
+          // If exact ID underperforms, try a distinct, price-capped single
+          // retail-sale query. A live low offer count is only a priority clue,
+          // not proof of low competition or sales. Remaining budget is still
+          // available for normal variant/lot discovery.
+          if (!quantityOnly && identityLaneReallocated > 0) {
+            val cap = minOf(identityLaneReallocated, (searchBudget - ebayQueries).coerceAtLeast(0))
+            val directTargets = orderedTargets.filter {
+              it.economics.fullLotCeiling(1, 1.0) >= 0.01 &&
+                (pool.directHitsByAsin[it.product.asin] ?: 0) == 0
+            }.sortedWith(compareByDescending<ReverseTarget> {
+              config.scarcityDiscovery && it.pricing.offerCount in 1..3
+            }.thenByDescending { it.economics.fullLotCeiling(1, 1.0) })
+              .distinctBy { discoveryKey(it.candidate.source) }
+            for (target in directTargets) {
+              if (stopRequested || haltReason.isNotBlank() || ebayQueries >= searchBudget ||
+                  directValueSearches >= cap) break
+              val term = reversePrimaryVariant(target.product)
+              val ceiling = minOf(target.economics.fullLotCeiling(1, 1.0), userMax ?: 1000000.0, 1000000.0)
+              if (term.isBlank() || ceiling < 0.01) continue
+              val label = "$scanDirection · price-capped single-pack discovery: ${target.product.title.take(65)}"
+              searchMessage = label
+              val before = ebayQueries
+              val hits = discoverPage(pool, target, label, term, null, ceiling, false,
+                fixedPageSize = EBAY_PAGE_MAX)
+              directValueSearches += ebayQueries - before
+              directValueHits += hits
+            }
           }
         }
         // First round reaches diverse ASINs. Hybrid later alternates credible
@@ -11586,7 +11726,8 @@ private object ScanRuntime {
                 else if ((quantityHitsByAsin[asin] ?: 0) == 0 && broad.isNotBlank() && broad != variant &&
                   fallbackSearched.add(asin)) discoverPage(pool, target, label, broad, null, userMax, true)
                 else if (lotSearched.add(asin)) discoverPage(pool, target, label, "$variant lot", null, userMax, true)
-              2 -> if (!quantityOnly && barcode != null && directCeiling >= 0.01 && exactSearched.add(asin))
+              2 -> if (identityLaneReallocated == 0 && !quantityOnly && barcode != null &&
+                  directCeiling >= 0.01 && exactSearched.add(asin))
                 discoverPage(pool, target, label, "", barcode, directCeiling, false)
                 else if (bulkSearched.add(asin)) discoverPage(pool, target, label, "$variant bulk", null, userMax, true)
               3 -> if (lotSearched.add(asin)) discoverPage(pool, target, label, "$variant lot", null, userMax, true)
@@ -12333,12 +12474,12 @@ private object ScanRuntime {
         "\nFresh discovery: $freshDiagnostic · ${retailRejected.size} promotional/unpackaged listings rejected" +
         (if (CloudIntelligence.connected) "\nDatabase evidence: ${cloudEconomics.size} priced candidate ASINs · ${detailedIdentityAsins.size} identity-matched ASINs · ${unpricedReviewAsins.size} unpriced review ASINs queued" else "") +
         (if (hybridEnabled) "\nHybrid supply: $supplySearches/$plannedSupplyPages searches · $supplyIdentityHits medium/high identity hits · $supplyQualified qualifying" else "") +
-        (wide?.let { "\nWide coverage: $amazonCatalogSearches/${it.catalogFamilies} families · $ebayQueries/${it.ebaySearches} searches · $searchedTargetCount Amazon targets searched\nExact identity: $identityLaneSearches searches · $identityLanePromising promising summary hits\nFirst seen in retained history: ${qualified.count { !ScanRuntime.previouslySeen(it) }} qualifying · previously seen: ${qualified.count { ScanRuntime.previouslySeen(it) }}\nOverlap: $prefetchedReused primary pages reused · $learnedPriceSlots learned ASIN slots" } ?: "")
+        (wide?.let { "\nWide coverage: $amazonCatalogSearches/${it.catalogFamilies} families · $ebayQueries/${it.ebaySearches} searches · $searchedTargetCount Amazon targets searched\nExact identity: $identityLaneSearches searches · $identityLanePromising promising summary hits · $identityLaneRecoveryHits credible recovery hits\nDiscovery rebalance: $identityLaneReallocated exact-ID slots released · $directValueSearches direct-value searches ($directValueHits promising) · $directSupplyPages single-item supply pages · $guidedDueSelected guided database seeds\nFirst seen in retained history: ${qualified.count { !ScanRuntime.previouslySeen(it) }} qualifying · previously seen: ${qualified.count { ScanRuntime.previouslySeen(it) }}\nOverlap: $prefetchedReused primary pages reused · $learnedPriceSlots learned ASIN slots" } ?: "")
       searchMessage = (if (stopRequested) "Scan stopped." else if (haltReason.isNotBlank()) "Scan ended early: $haltReason" else "Scan finished.") +
         " $scanDirection · $amazonCatalogSearches initial catalog searches, $eligibleCatalog eligible unique ASINs, $sampled sampled ($priceBatches pricing batches), " +
         "$pricedAsins live offers, $withoutOffer without a current offer, $noBuyingRoom without buying room. " +
         hybridAllocationSummary + hybridSummary + scarcitySummary + eligibility.summary() + ". " +
-        (wide?.let { "Wide budget: ${it.catalogFamilies} catalog families, ${it.initialPrices} initial ASINs ($initialRequested requested), ${it.ebaySearches} eBay search pages, $plannedSupplyPages planned supply pages, ${it.supplyDetails} supply checks, ${it.supplyLookups} targeted catalog lookups, ${it.followUpPrices} follow-up ASINs. Additional pages: $deeperSearches/${it.additionalPages}, $deeperPromising promising summary hits (pages selected from profit evidence or multiple credible recovery candidates). Exact identity lane: $identityLaneSearches searches ($identityLaneBarcodeSearches barcode, $identityLaneModelSearches model), $identityLanePromising promising summary hits, $exactRecoverySelected exact-ID detail recovery checks selected. Freshness: ${verifiedListingKeys.count { !ScanRuntime.previouslySeen(it) }} verified listings first seen in retained history, ${qualified.count { !ScanRuntime.previouslySeen(it) }} qualifying first seen, ${qualified.count { ScanRuntime.previouslySeen(it) }} previously seen qualifying (90-day bounded history plus saved/archived listings; automatic category discovery uses a 7-day cooldown). Overlap: $prefetchedSearches primary pages prefetched, $prefetchedReused consumed during complete-catalog screening (${prefetchMs / 1000}s lane duration); $learnedPriceSlots ASINs from learned profitable families. " } ?: "") +
+        (wide?.let { "Wide budget: ${it.catalogFamilies} catalog families, ${it.initialPrices} initial ASINs ($initialRequested requested), ${it.ebaySearches} eBay search pages, $plannedSupplyPages planned supply pages, ${it.supplyDetails} supply checks, ${it.supplyLookups} targeted catalog lookups, ${it.followUpPrices} follow-up ASINs. Additional pages: $deeperSearches/${it.additionalPages}, $deeperPromising promising summary hits (pages selected from profit evidence or multiple credible recovery candidates). Exact identity lane: $identityLaneSearches searches ($identityLaneBarcodeSearches barcode, $identityLaneModelSearches model), $identityLanePromising promising summary hits, $identityLaneRecoveryHits credible recovery hits, $exactRecoverySelected exact-ID detail recovery checks selected; $identityLaneReallocated unused exact-ID slots released. Direct-value lane: $directValueSearches price-capped searches ($directValueHits promising); $directSupplyPages plain supply search pages; $guidedDueSelected previously discovered low-competition/scarcity database seeds. Freshness: ${verifiedListingKeys.count { !ScanRuntime.previouslySeen(it) }} verified listings first seen in retained history, ${qualified.count { !ScanRuntime.previouslySeen(it) }} qualifying first seen, ${qualified.count { ScanRuntime.previouslySeen(it) }} previously seen qualifying (90-day bounded history plus saved/archived listings; automatic category discovery uses a 7-day cooldown). Overlap: $prefetchedSearches primary pages prefetched, $prefetchedReused consumed during complete-catalog screening (${prefetchMs / 1000}s lane duration); $learnedPriceSlots ASINs from learned profitable families. " } ?: "") +
         (if (!stopRequested && haltReason.isBlank()) "Stage time (s): catalog/pricing ${catalogStageMs / 1000}, " +
           (if (hybridEnabled) "supply ${supplyStageMs / 1000} (parallel stages overlap), " else "") +
           "reverse search ${reverseSearchMs / 1000}, verification ${reverseVerifyMs / 1000}, follow-up ${followUpMs / 1000}" +
