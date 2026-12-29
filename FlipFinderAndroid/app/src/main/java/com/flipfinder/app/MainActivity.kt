@@ -6197,10 +6197,11 @@ private data class CloudVerifiedRetailQuote(
   val asin: String, val listingId: String, val zip: String, val checkedAt: Long,
   val expiresAt: Long, val landed: Long, val sale: Long, val fees: Long,
   val prep: Long, val buffer: Long, val profit: Long, val minimum: Long,
-  val eligibility: String
+  val eligibility: String, val packs: Int, val sourceAsin: String, val historical: Boolean,
+  val lastAttemptOutcome: String
 ) {
   companion object {
-    fun read(row: JSONObject, now: Long): CloudVerifiedRetailQuote? {
+    fun read(row: JSONObject, now: Long, historical: Boolean = false): CloudVerifiedRetailQuote? {
       val asin = row.optString("asin")
       val id = row.optString("listing_id")
       val zip = row.optString("zip")
@@ -6208,9 +6209,13 @@ private data class CloudVerifiedRetailQuote(
       val expires = row.optLong("expires_ms", -1L)
       val eligibility = row.optString("eligibility")
       val outcome = row.optString("outcome")
+      val packs = row.optInt("pack_count", 1)
+      val sourceAsin = row.optString("source_asin", asin)
+      if (packs !in 1..24 || !cloudValidAsin(sourceAsin) ||
+          (historical && (checkedAt < now - 30L * 24 * 60 * 60 * 1000L || row.optInt("historical_only") != 1))) return null
       if (!cloudValidAsin(asin) || !cloudFeedbackIdPattern.matches(id) || !id.endsWith("|0") ||
           !zip.matches(Regex("[0-9]{5}")) || checkedAt <= 0 || checkedAt > now + 60000L ||
-          expires <= now || expires > checkedAt + 2L * 60 * 60 * 1000L ||
+          (!historical && expires <= now) || expires <= checkedAt || expires > checkedAt + 2L * 60 * 60 * 1000L ||
           (eligibility != "clear" && eligibility != "approval_required") ||
           outcome != "qualified_$eligibility") return null
       fun cents(key: String): Long? = row.optLong(key, -1L).takeIf { it in 0L..1_000_000_000L }
@@ -6221,9 +6226,11 @@ private data class CloudVerifiedRetailQuote(
       val buffer = cents("purchase_buffer_cents") ?: return null
       val profit = cents("profit_cents") ?: return null
       val minimum = cents("minimum_profit_cents") ?: return null
+      val packMinimum = if (packs > 1) cents("minimum_pack_profit_cents") ?: return null else 0L
+      if (profit < packs * packMinimum || sale % packs != 0L || fees % packs != 0L || prep % packs != 0L) return null
       if (landed <= 0 || sale <= 0 || fees <= 0 || minimum <= 0 || profit < minimum ||
           sale - landed - fees - prep - buffer != profit) return null
-      return CloudVerifiedRetailQuote(asin,id,zip,checkedAt,expires,landed,sale,fees,prep,buffer,profit,minimum,eligibility)
+      return CloudVerifiedRetailQuote(asin,id,zip,checkedAt,expires,landed,sale,fees,prep,buffer,profit,minimum,eligibility,packs,sourceAsin,historical,row.optString("last_attempt_outcome",outcome))
     }
   }
 }
@@ -6235,7 +6242,9 @@ private data class CloudAutomationSnapshot(
   val verificationFinished: Long, val detailChecks: Int, val reviewChecks: Int,
   val belowProfit: Int, val currentClear: Int, val currentApproval: Int,
   val minProfit: Long?, val prep: Long?, val bufferBps: Int?,
-  val outcomes: List<Pair<String, Int>>, val deals: List<CloudVerifiedRetailQuote>
+  val outcomes: List<Pair<String, Int>>, val deals: List<CloudVerifiedRetailQuote>,
+  val recoveryEnabled: Boolean, val recoveryLookups: Int, val recovered: Int, val modelHints: Int, val sealedLots: Int,
+  val packMinimum: Long?, val history: List<CloudVerifiedRetailQuote>
 ) {
   companion object {
     fun read(data: JSONObject): CloudAutomationSnapshot? {
@@ -6244,7 +6253,9 @@ private data class CloudAutomationSnapshot(
       val now = data.optLong("observedAt", System.currentTimeMillis())
       val verify = scout.optJSONObject("verification")
       val config = verify?.optJSONObject("config")
-      val rows = verify?.optJSONArray("deals") ?: JSONArray()
+      val rows = verify?.optJSONArray("allDeals") ?: verify?.optJSONArray("deals") ?: JSONArray()
+      val historyRows = verify?.optJSONArray("history") ?: JSONArray()
+      val recovery = verify?.optJSONObject("recovery")
       val counts = verify?.optJSONArray("outcomes") ?: JSONArray()
       return CloudAutomationSnapshot(scout.optBoolean("enabled"),now,scout.optString("last_status","not_started"),
         scout.optLong("last_finished_ms"),scout.optInt("last_new_products"),scout.optInt("last_search"),
@@ -6255,7 +6266,7 @@ private data class CloudAutomationSnapshot(
         verify?.optInt("freshClear") ?: 0,verify?.optInt("freshApproval") ?: 0,
         config?.optLong("min",-1L)?.takeIf { it > 0 },config?.optLong("extra",-1L)?.takeIf { it >= 0 },
         config?.optInt("tax",-1)?.takeIf { it >= 0 },
-        (0 until minOf(counts.length(), 5)).mapNotNull { n ->
+        (0 until minOf(counts.length(), 30)).mapNotNull { n ->
           val row = counts.optJSONObject(n) ?: return@mapNotNull null
           val reason = row.optString("reason").take(100)
           val count = row.optInt("count")
@@ -6263,6 +6274,12 @@ private data class CloudAutomationSnapshot(
         },
         (0 until minOf(rows.length(), 20)).mapNotNull { n ->
           rows.optJSONObject(n)?.let { CloudVerifiedRetailQuote.read(it,now) }
+        }.distinctBy { it.asin to it.listingId },
+        (verify?.optInt("version") ?: 0) >= 2, recovery?.optInt("last_recovery") ?: 0,
+        recovery?.optInt("last_recovered") ?: 0, recovery?.optInt("last_model_hints") ?: 0,
+        recovery?.optInt("last_bulk") ?: 0, config?.optLong("packMin", -1L)?.takeIf { it >= 0 },
+        (0 until minOf(historyRows.length(), 20)).mapNotNull { n ->
+          historyRows.optJSONObject(n)?.let { CloudVerifiedRetailQuote.read(it, now, true) }
         }.distinctBy { it.asin to it.listingId })
     }
   }
@@ -6272,6 +6289,7 @@ private data class CloudAutomationSnapshot(
 private fun CloudAutomationPanel(snapshot: CloudAutomationSnapshot, enabled: Boolean, refresh: () -> Unit) {
   var expanded by remember { mutableStateOf(true) }
   var diagnostics by remember { mutableStateOf(false) }
+  var showHistory by remember { mutableStateOf(false) }
   var now by remember { mutableStateOf(System.currentTimeMillis()) }
   LaunchedEffect(snapshot.observedAt) {
     while (true) {
@@ -6280,6 +6298,11 @@ private fun CloudAutomationPanel(snapshot: CloudAutomationSnapshot, enabled: Boo
     }
   }
   val active = snapshot.deals.filter { it.expiresAt > now }
+  val history = (snapshot.deals.filter { it.expiresAt <= now } + snapshot.history)
+    .distinctBy { it.asin to it.listingId }
+    .filter { old -> active.none { it.asin == old.asin && it.listingId == old.listingId } }
+    .filter { it.checkedAt >= now - 30L * 24 * 60 * 60 * 1000L }
+    .sortedByDescending { it.checkedAt }
   val format = DateTimeFormatter.ofPattern("MMM d · h:mm a", Locale.US).withZone(ZoneId.systemDefault())
   fun time(ms: Long): String = if (ms > 0) format.format(Instant.ofEpochMilli(ms)) else "Not run yet"
   fun state(s: String): String = when (s) {
@@ -6311,10 +6334,16 @@ private fun CloudAutomationPanel(snapshot: CloudAutomationSnapshot, enabled: Boo
           Text("Last run: ${snapshot.detailChecks} listing checks · ${snapshot.reviewChecks} unsupported/review · ${snapshot.belowProfit} below profit",
             style=MaterialTheme.typography.labelSmall)
           val settings = listOfNotNull(snapshot.minProfit?.let { "Minimum ${amount(it)}" },
-            snapshot.prep?.let { "${amount(it)} prep/inbound buffer" },
+            snapshot.prep?.let { "${amount(it)} prep/inbound per pack" },
             snapshot.bufferBps?.let { "${it / 100.0}% purchase-cost buffer" })
           if (settings.isNotEmpty()) Text(settings.joinToString(" · "),style=MaterialTheme.typography.labelSmall)
-          Text("One seller-reported sealed retail package. Bulk conversion remains with the normal scanner.",
+          if (snapshot.recoveryEnabled) {
+            Text("Recovery: ${snapshot.recoveryLookups} lookups · ${snapshot.recovered} exact recoveries · ${snapshot.modelHints} unverified model hints · ${snapshot.sealedLots} documented lots",
+              style=MaterialTheme.typography.labelSmall)
+            Text("Original sealed retail packages only. Documented identical lots supported; no splitting or repackaging.",
+              style=MaterialTheme.typography.labelSmall)
+            snapshot.packMinimum?.let { Text("Lots must also earn ${amount(it)} per retail pack.",style=MaterialTheme.typography.labelSmall) }
+          } else Text("One seller-reported sealed retail package. Bulk conversion remains with the normal scanner.",
             style=MaterialTheme.typography.labelSmall)
           Text("Fresh quotes shown: $clear clear · $approval approval required",
             color=MaterialTheme.colorScheme.primary,style=MaterialTheme.typography.titleSmall)
@@ -6324,14 +6353,19 @@ private fun CloudAutomationPanel(snapshot: CloudAutomationSnapshot, enabled: Boo
             FinderCard(Modifier.fillMaxWidth()) {
               Column(Modifier.padding(8.dp),verticalArrangement=Arrangement.spacedBy(3.dp)) {
                 Text("ASIN ${quote.asin}",style=MaterialTheme.typography.titleSmall,fontWeight=FontWeight.Bold)
-                Text("Estimated profit ${amount(quote.profit)}",
+                if (quote.sourceAsin != quote.asin)
+                  Text("Recovered from ASIN ${quote.sourceAsin}",style=MaterialTheme.typography.labelSmall)
+                Text("Estimated ${if (quote.packs > 1) "lot" else "net"} profit ${amount(quote.profit)}",
                   color=if (quote.eligibility=="clear") Color(0xFF4BD184) else Color(0xFFFFC653),
                   style=MaterialTheme.typography.titleMedium)
                 Text(if (quote.eligibility=="clear") "New-condition listing restriction check: clear"
                   else "Amazon approval required before buying/listing",
                   color=if (quote.eligibility=="clear") Color(0xFF4BD184) else Color(0xFFFFC653),
                   style=MaterialTheme.typography.bodySmall)
-                Text("eBay delivered ${amount(quote.landed)} · Amazon offer ${amount(quote.sale)} · estimated FBA fees ${amount(quote.fees)}",
+                if (quote.packs > 1)
+                  Text("${quote.packs} original retail packs · ${money(quote.profit / 100.0 / quote.packs)} profit per pack · ${money(quote.sale / 100.0 / quote.packs)} Amazon price per pack",
+                    style=MaterialTheme.typography.labelSmall)
+                Text("eBay delivered ${amount(quote.landed)} · total revenue ${amount(quote.sale)} · estimated FBA fees ${amount(quote.fees)}",
                   style=MaterialTheme.typography.labelSmall)
                 Text("Prep/inbound ${amount(quote.prep)} · purchase buffer ${amount(quote.buffer)} · ZIP ${quote.zip}",
                   style=MaterialTheme.typography.labelSmall)
@@ -6346,6 +6380,28 @@ private fun CloudAutomationPanel(snapshot: CloudAutomationSnapshot, enabled: Boo
           }
           if (snapshot.currentClear+snapshot.currentApproval > active.size)
             Text("Showing up to 20 fresh quotes from the most recent refresh.",style=MaterialTheme.typography.labelSmall)
+          if (snapshot.recoveryEnabled) {
+            CompactHeader("Previous opportunities",showHistory,{showHistory = !showHistory},"${history.size} shown")
+            if (showHistory) {
+              Text("Past estimates only — not current offers or approval. Recent opportunities are automatically rechecked.",
+                style=MaterialTheme.typography.labelSmall,color=Color(0xFFFFC653))
+              if (history.isEmpty()) Text("No previous qualifying quotes retained yet.",style=MaterialTheme.typography.bodySmall)
+              for (quote in history.take(20)) {
+                FinderCard(Modifier.fillMaxWidth()) {
+                  Column(Modifier.padding(8.dp),verticalArrangement=Arrangement.spacedBy(3.dp)) {
+                    Text("ASIN ${quote.asin}",style=MaterialTheme.typography.titleSmall)
+                    Text("Past estimated profit ${amount(quote.profit)} · ${quote.packs} retail pack(s)",style=MaterialTheme.typography.bodySmall)
+                    Text("Quote from ${time(quote.checkedAt)} · last recorded outcome: ${quote.lastAttemptOutcome.replace('_',' ')}",
+                      style=MaterialTheme.typography.labelSmall)
+                    Row(horizontalArrangement=Arrangement.spacedBy(4.dp)) {
+                      ProductLink("Check eBay",canonicalEbayUrl(quote.listingId))
+                      ProductLink("Check Amazon","https://www.amazon.com/dp/${quote.asin}")
+                    }
+                  }
+                }
+              }
+            }
+          }
           if (snapshot.outcomes.isNotEmpty()) {
             CompactHeader("Verification outcomes",diagnostics,{diagnostics = !diagnostics})
             if (diagnostics) for ((reason,count) in snapshot.outcomes)
