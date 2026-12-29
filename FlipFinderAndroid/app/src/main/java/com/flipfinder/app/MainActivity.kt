@@ -6448,8 +6448,7 @@ private data class CloudAutomationSnapshot(
 }
 
 @Composable
-private fun CloudAutomationPanel(snapshot: CloudAutomationSnapshot, enabled: Boolean, refresh: () -> Unit) {
-  var expanded by remember { mutableStateOf(true) }
+private fun CloudAutomationPanel(snapshot: CloudAutomationSnapshot) {
   var diagnostics by remember { mutableStateOf(false) }
   var showHistory by remember { mutableStateOf(false) }
   var now by remember { mutableStateOf(System.currentTimeMillis()) }
@@ -6478,104 +6477,100 @@ private fun CloudAutomationPanel(snapshot: CloudAutomationSnapshot, enabled: Boo
   fun amount(cents: Long): String = money(cents / 100.0)
   val clear = active.count { it.eligibility == "clear" }
   val approval = active.count { it.eligibility == "approval_required" }
-  FinderCard(Modifier.fillMaxWidth()) {
-    Column(Modifier.padding(10.dp),verticalArrangement=Arrangement.spacedBy(5.dp)) {
-      CompactHeader("Automatic cloud scanner",expanded,{expanded = !expanded},
-        if (!snapshot.enabled) "Paused" else "$clear clear · $approval approval")
-      if (expanded) {
-        Text(if (snapshot.enabled) "Discovery configured · runs independently of your phone" else "Cloud discovery disabled",
-          style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.primary)
-        Text("Discovery: ${state(snapshot.scoutStatus)} · ${time(snapshot.scoutFinished)}",
-          style=MaterialTheme.typography.bodySmall)
-        Text("Last run: ${snapshot.recentNew} new ASINs · ${snapshot.recentSearch} eBay searches · ${snapshot.recentLeads} sourcing leads",
-          style=MaterialTheme.typography.labelSmall)
-        Text("${snapshot.activeLeads} unexpired sourcing leads",style=MaterialTheme.typography.labelSmall)
-        if (snapshot.verificationEnabled) {
-          Text("Exact retail verification: ${state(snapshot.verificationStatus)} · ${time(snapshot.verificationFinished)}",
+  Text(if (snapshot.enabled) "Discovery configured · runs independently of your phone" else "Cloud discovery disabled",
+    style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.primary)
+  Text("Discovery: ${state(snapshot.scoutStatus)} · ${time(snapshot.scoutFinished)}",
+    style=MaterialTheme.typography.bodySmall)
+  if (snapshot.verificationEnabled) {
+    Text("Verification: ${state(snapshot.verificationStatus)} · ${time(snapshot.verificationFinished)}",
+      style=MaterialTheme.typography.bodySmall)
+    Text("Fresh quotes shown: $clear clear · $approval approval required",
+      color=MaterialTheme.colorScheme.primary,style=MaterialTheme.typography.titleSmall)
+    if (active.isEmpty()) Text("No fresh qualifying cloud quotes. Discovery continues in the background.",
+      style=MaterialTheme.typography.bodySmall)
+    for (quote in active) {
+      FinderCard(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(8.dp),verticalArrangement=Arrangement.spacedBy(3.dp)) {
+          Text("ASIN ${quote.asin}",style=MaterialTheme.typography.titleSmall,fontWeight=FontWeight.Bold)
+          if (quote.sourceAsin != quote.asin)
+            Text("Recovered from ASIN ${quote.sourceAsin}",style=MaterialTheme.typography.labelSmall)
+          Text("Estimated ${if (quote.packs > 1) "lot" else "net"} profit ${amount(quote.profit)}",
+            color=if (quote.eligibility=="clear") Color(0xFF4BD184) else Color(0xFFFFC653),
+            style=MaterialTheme.typography.titleMedium)
+          Text(if (quote.eligibility=="clear") "New-condition listing restriction check: clear"
+            else "Amazon approval required before buying/listing",
+            color=if (quote.eligibility=="clear") Color(0xFF4BD184) else Color(0xFFFFC653),
             style=MaterialTheme.typography.bodySmall)
-          Text("Last run: ${snapshot.detailChecks} listing checks · ${snapshot.reviewChecks} unsupported/review · ${snapshot.belowProfit} below profit",
-            style=MaterialTheme.typography.labelSmall)
-          val settings = listOfNotNull(snapshot.minProfit?.let { "Minimum ${amount(it)}" },
-            snapshot.prep?.let { "${amount(it)} prep/inbound per pack" },
-            snapshot.bufferBps?.let { "${it / 100.0}% purchase-cost buffer" })
-          if (settings.isNotEmpty()) Text(settings.joinToString(" · "),style=MaterialTheme.typography.labelSmall)
-          if (snapshot.recoveryEnabled) {
-            Text("Recovery: ${snapshot.recoveryLookups} lookups · ${snapshot.recovered} exact recoveries · ${snapshot.modelHints} unverified model hints · ${snapshot.sealedLots} documented lots",
+          if (quote.packs > 1)
+            Text("${quote.packs} original retail packs · ${money(quote.profit / 100.0 / quote.packs)} profit per pack · ${money(quote.sale / 100.0 / quote.packs)} Amazon price per pack",
               style=MaterialTheme.typography.labelSmall)
-            Text("Original sealed retail packages only. Documented identical lots supported; no splitting or repackaging.",
-              style=MaterialTheme.typography.labelSmall)
-            snapshot.packMinimum?.let { Text("Lots must also earn ${amount(it)} per retail pack.",style=MaterialTheme.typography.labelSmall) }
-          } else Text("One seller-reported sealed retail package. Bulk conversion remains with the normal scanner.",
+          Text("eBay delivered ${amount(quote.landed)} · total revenue ${amount(quote.sale)} · estimated FBA fees ${amount(quote.fees)}",
             style=MaterialTheme.typography.labelSmall)
-          Text("Fresh quotes shown: $clear clear · $approval approval required",
-            color=MaterialTheme.colorScheme.primary,style=MaterialTheme.typography.titleSmall)
-          if (active.isEmpty()) Text("No fresh qualifying cloud quotes. Discovery continues in the background.",
-            style=MaterialTheme.typography.bodySmall)
-          for (quote in active) {
-            FinderCard(Modifier.fillMaxWidth()) {
-              Column(Modifier.padding(8.dp),verticalArrangement=Arrangement.spacedBy(3.dp)) {
-                Text("ASIN ${quote.asin}",style=MaterialTheme.typography.titleSmall,fontWeight=FontWeight.Bold)
-                if (quote.sourceAsin != quote.asin)
-                  Text("Recovered from ASIN ${quote.sourceAsin}",style=MaterialTheme.typography.labelSmall)
-                Text("Estimated ${if (quote.packs > 1) "lot" else "net"} profit ${amount(quote.profit)}",
-                  color=if (quote.eligibility=="clear") Color(0xFF4BD184) else Color(0xFFFFC653),
-                  style=MaterialTheme.typography.titleMedium)
-                Text(if (quote.eligibility=="clear") "New-condition listing restriction check: clear"
-                  else "Amazon approval required before buying/listing",
-                  color=if (quote.eligibility=="clear") Color(0xFF4BD184) else Color(0xFFFFC653),
-                  style=MaterialTheme.typography.bodySmall)
-                if (quote.packs > 1)
-                  Text("${quote.packs} original retail packs · ${money(quote.profit / 100.0 / quote.packs)} profit per pack · ${money(quote.sale / 100.0 / quote.packs)} Amazon price per pack",
-                    style=MaterialTheme.typography.labelSmall)
-                Text("eBay delivered ${amount(quote.landed)} · total revenue ${amount(quote.sale)} · estimated FBA fees ${amount(quote.fees)}",
-                  style=MaterialTheme.typography.labelSmall)
-                Text("Prep/inbound ${amount(quote.prep)} · purchase buffer ${amount(quote.buffer)} · ZIP ${quote.zip}",
-                  style=MaterialTheme.typography.labelSmall)
-                Text("Checked ${time(quote.checkedAt)} · refresh before purchase",
-                  style=MaterialTheme.typography.labelSmall)
-                Row(horizontalArrangement=Arrangement.spacedBy(4.dp)) {
-                  ProductLink("Open eBay",canonicalEbayUrl(quote.listingId))
-                  ProductLink("Open Amazon","https://www.amazon.com/dp/${quote.asin}")
-                }
-              }
-            }
-          }
-          if (snapshot.currentClear+snapshot.currentApproval > active.size)
-            Text("Showing up to 20 fresh quotes from the most recent refresh.",style=MaterialTheme.typography.labelSmall)
-          if (snapshot.recoveryEnabled) {
-            CompactHeader("Previous opportunities",showHistory,{showHistory = !showHistory},"${history.size} shown")
-            if (showHistory) {
-              Text("Past estimates only — not current offers or approval. Recent opportunities are automatically rechecked.",
-                style=MaterialTheme.typography.labelSmall,color=Color(0xFFFFC653))
-              if (history.isEmpty()) Text("No previous qualifying quotes retained yet.",style=MaterialTheme.typography.bodySmall)
-              for (quote in history.take(20)) {
-                FinderCard(Modifier.fillMaxWidth()) {
-                  Column(Modifier.padding(8.dp),verticalArrangement=Arrangement.spacedBy(3.dp)) {
-                    Text("ASIN ${quote.asin}",style=MaterialTheme.typography.titleSmall)
-                    Text("Past estimated profit ${amount(quote.profit)} · ${quote.packs} retail pack(s)",style=MaterialTheme.typography.bodySmall)
-                    Text("Quote from ${time(quote.checkedAt)} · last recorded outcome: ${quote.lastAttemptOutcome.replace('_',' ')}",
-                      style=MaterialTheme.typography.labelSmall)
-                    Row(horizontalArrangement=Arrangement.spacedBy(4.dp)) {
-                      ProductLink("Check eBay",canonicalEbayUrl(quote.listingId))
-                      ProductLink("Check Amazon","https://www.amazon.com/dp/${quote.asin}")
-                    }
-                  }
-                }
-              }
-            }
-          }
-          if (snapshot.outcomes.isNotEmpty()) {
-            CompactHeader("Verification outcomes",diagnostics,{diagnostics = !diagnostics})
-            if (diagnostics) for ((reason,count) in snapshot.outcomes)
-              Text("$count · $reason",style=MaterialTheme.typography.labelSmall)
-          }
-          Text("Estimates are not guaranteed sales or FBA eligibility. Confirm seller packaging, actual costs and restrictions before purchase.",
+          Text("Prep/inbound ${amount(quote.prep)} · purchase buffer ${amount(quote.buffer)} · ZIP ${quote.zip}",
             style=MaterialTheme.typography.labelSmall)
-        } else Text("Scheduled verification is not enabled yet. Sourcing leads are not deals.",
+          Text("Checked ${time(quote.checkedAt)} · refresh before purchase",
             style=MaterialTheme.typography.labelSmall)
-        Text("Updated ${time(snapshot.observedAt)}",style=MaterialTheme.typography.labelSmall)
-        OutlinedButton(onClick=refresh,enabled=enabled,modifier=Modifier.fillMaxWidth()) {Text("Refresh cloud results")}
+          Row(horizontalArrangement=Arrangement.spacedBy(4.dp)) {
+            ProductLink("Open eBay",canonicalEbayUrl(quote.listingId))
+            ProductLink("Open Amazon","https://www.amazon.com/dp/${quote.asin}")
+          }
+        }
       }
+    }
+    if (snapshot.currentClear+snapshot.currentApproval > active.size)
+      Text("Showing up to 20 fresh quotes from the most recent refresh.",style=MaterialTheme.typography.labelSmall)
+    if (snapshot.recoveryEnabled) {
+      CompactHeader("Previous opportunities",showHistory,{showHistory = !showHistory},"${history.size} shown")
+      if (showHistory) {
+        Text("Past estimates only — not current offers or approval. Recent opportunities are automatically rechecked.",
+          style=MaterialTheme.typography.labelSmall,color=Color(0xFFFFC653))
+        if (history.isEmpty()) Text("No previous qualifying quotes retained yet.",style=MaterialTheme.typography.bodySmall)
+        for (quote in history.take(20)) {
+          FinderCard(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(8.dp),verticalArrangement=Arrangement.spacedBy(3.dp)) {
+              Text("ASIN ${quote.asin}",style=MaterialTheme.typography.titleSmall)
+              Text("Past estimated profit ${amount(quote.profit)} · ${quote.packs} retail pack(s)",style=MaterialTheme.typography.bodySmall)
+              Text("Quote from ${time(quote.checkedAt)} · last recorded outcome: ${quote.lastAttemptOutcome.replace('_',' ')}",
+                style=MaterialTheme.typography.labelSmall)
+              Row(horizontalArrangement=Arrangement.spacedBy(4.dp)) {
+                ProductLink("Check eBay",canonicalEbayUrl(quote.listingId))
+                ProductLink("Check Amazon","https://www.amazon.com/dp/${quote.asin}")
+              }
+            }
+          }
+        }
+      }
+    }
+    Text("Estimates are not guaranteed sales or FBA eligibility. Confirm seller packaging, actual costs and restrictions before purchase.",
+      style=MaterialTheme.typography.labelSmall)
+  } else Text("Scheduled verification is not enabled yet. Sourcing leads are not deals.",
+      style=MaterialTheme.typography.labelSmall)
+  Text("Updated ${time(snapshot.observedAt)}",style=MaterialTheme.typography.labelSmall)
+  CompactHeader("Cloud diagnostics",diagnostics,{diagnostics = !diagnostics})
+  if (diagnostics) {
+    Text("Last run: ${snapshot.recentNew} new ASINs · ${snapshot.recentSearch} eBay searches · ${snapshot.recentLeads} sourcing leads",
+      style=MaterialTheme.typography.labelSmall)
+    Text("${snapshot.activeLeads} unexpired sourcing leads",style=MaterialTheme.typography.labelSmall)
+    if (snapshot.verificationEnabled) {
+      Text("Last run: ${snapshot.detailChecks} listing checks · ${snapshot.reviewChecks} unsupported/review · ${snapshot.belowProfit} below profit",
+        style=MaterialTheme.typography.labelSmall)
+      val settings = listOfNotNull(snapshot.minProfit?.let { "Minimum ${amount(it)}" },
+        snapshot.prep?.let { "${amount(it)} prep/inbound per pack" },
+        snapshot.bufferBps?.let { "${it / 100.0}% purchase-cost buffer" })
+      if (settings.isNotEmpty()) Text(settings.joinToString(" · "),style=MaterialTheme.typography.labelSmall)
+      if (snapshot.recoveryEnabled) {
+        Text("Recovery: ${snapshot.recoveryLookups} lookups · ${snapshot.recovered} exact recoveries · ${snapshot.modelHints} unverified model hints · ${snapshot.sealedLots} documented lots",
+          style=MaterialTheme.typography.labelSmall)
+        Text("Original sealed retail packages only. Documented identical lots supported; no splitting or repackaging.",
+          style=MaterialTheme.typography.labelSmall)
+        snapshot.packMinimum?.let { Text("Lots must also earn ${amount(it)} per retail pack.",style=MaterialTheme.typography.labelSmall) }
+      } else Text("One seller-reported sealed retail package. Bulk conversion remains with the normal scanner.",
+        style=MaterialTheme.typography.labelSmall)
+    }
+    if (snapshot.outcomes.isNotEmpty()) {
+      Text("Verification outcomes",style=MaterialTheme.typography.labelMedium)
+      for ((reason,count) in snapshot.outcomes)
+        Text("$count · $reason",style=MaterialTheme.typography.labelSmall)
     }
   }
 }
@@ -7363,6 +7358,7 @@ private fun DiscoveryPerformancePanel(cloud: CloudIntelligence) {
 private fun CloudIntelligencePanel(scanning: Boolean, compatible: Boolean) {
   val context = LocalContext.current
   var expanded by remember { mutableStateOf(false) }
+  var databaseSettingsExpanded by remember { mutableStateOf(false) }
   var enterToken by remember { mutableStateOf(false) }
   var input by remember { mutableStateOf("") }
   var feedbackExpanded by remember { mutableStateOf(false) }
@@ -7374,123 +7370,129 @@ private fun CloudIntelligencePanel(scanning: Boolean, compatible: Boolean) {
   val enabled = !scanning && !cloud.busy
   FinderCard(Modifier.fillMaxWidth()) {
     Column(Modifier.padding(horizontal = 10.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-      CompactHeader("Personal database", expanded, { expanded = !expanded },
+      CompactHeader("Cloud scanner & database", expanded, { expanded = !expanded },
         if (cloud.connected) "${cloud.productCount ?: 0} products" else "Not connected")
-      if (!expanded && cloud.connected) Text(
-        if (cloud.strategyOnly) "${cloudDiscoveryLabels[cloud.discoveryStrategy]} only" else if (cloud.replenishmentOnly) "Replenishment scan selected" else if (cloud.databaseOnly) "Database-only scan selected" else if (cloud.pendingCount > 0) "${cloud.pendingCount} outcomes pending sync" else "Learns from completed scans",
+      if (cloud.connected) Text(
+        if (cloud.strategyOnly) "${cloudDiscoveryLabels[cloud.discoveryStrategy]} only" else if (cloud.replenishmentOnly) "Replenishment scan selected" else if (cloud.databaseOnly) "Database-only scan selected" else if (cloud.pendingCount > 0) "${cloud.pendingCount} outcomes pending sync" else cloud.continuousSnapshot?.let { if (!it.enabled) "Cloud discovery disabled" else "${it.currentClear} clear · ${it.currentApproval} approval at last refresh" } ?: "Database connected",
         style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
       if (expanded) {
         Text(cloud.status, style = MaterialTheme.typography.bodySmall)
         if (cloud.syncStatus.isNotBlank()) Text(cloud.syncStatus, style = MaterialTheme.typography.labelSmall)
-        if (cloud.connected || cloud.databaseOnly) {
-          CompactCheck("Database-only scan", cloud.databaseOnly,
-            { cloud.updateDatabaseOnlyMode(it) }, enabled && (compatible || cloud.databaseOnly))
-          if (cloud.databaseOnly) Text("Up to 30 due products · 60 eBay searches · 60 listing checks. No category discovery or new Keepa page.",
-            style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
-          if (cloud.databaseOnly && cloud.databaseVersion >= 2) {
-            CompactCheck("Replenishment only", cloud.replenishmentOnly,
-              { cloud.updateReplenishmentMode(it) }, enabled && compatible)
-            if (cloud.replenishmentOnly) Text("Recheck due products with a previous qualifying match; no new candidate discovery.",
-              style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
-          }
-          if (cloud.databaseOnly && cloud.databaseVersion >= 5) {
-            CompactCheck("Selected discovery strategy only", cloud.strategyOnly,
-              { cloud.updateStrategyOnlyMode(it) }, enabled && compatible && cloud.discoveryStrategy in cloudDiscoveryRotation)
-            if (cloud.discoveryStrategy !in cloudDiscoveryRotation)
-              Text("Choose a specific discovery strategy below to enable strategy-only scanning.", style = MaterialTheme.typography.labelSmall)
-            if (cloud.strategyOnly) Text("${cloudDiscoveryLabels[cloud.discoveryStrategy]} · " +
-              (cloud.profileDue[cloud.discoveryStrategy]?.let { "${it.first} due (${it.second} first check)" } ?: "due count unavailable") +
-              " · no fallback to other profiles.", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
-            if (cloud.strategyOnly && cloud.discoveryStrategy == "multipack")
-              Text("With quantity matching enabled: within the 30 catalog lookup cap, up to 6 searches for related pack sizes. No new Keepa page.", style = MaterialTheme.typography.labelSmall)
-          }
-          if (cloud.databaseOnly && !compatible) Text("Select Automatic, Hybrid or Amazon-first, and all categories; or turn off database-only.",
-            style = MaterialTheme.typography.labelSmall)
-        }
         if (cloud.connected) {
-          cloud.continuousSnapshot?.let { snapshot -> CloudAutomationPanel(snapshot,enabled) { cloud.refresh(context) } }
-          Text("${cloud.matchedCount} verified algorithmic matches · ${cloud.watchCount} watch candidates · ${cloud.pendingCount} pending sync",
-            style = MaterialTheme.typography.bodySmall)
-          if (cloud.databaseVersion >= 2) {
-            if (cloud.learningSummary.isNotBlank()) Text(cloud.learningSummary,
-              style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
-            if (cloud.outcomeSummary.isNotBlank()) Text(cloud.outcomeSummary, style = MaterialTheme.typography.labelSmall)
-            Text("Fresh products prioritized above routine retries. Previous matches and near misses receive faster rechecks.",
-              style = MaterialTheme.typography.labelSmall)
-          }
-          CompactHeader("Selling eligibility", eligibilityExpanded, { eligibilityExpanded = !eligibilityExpanded },
-            if (cloud.canCheckSellerEligibility) "Configured" else "Not configured")
-          if (eligibilityExpanded) {
-            Text(cloud.sellerEligibilitySummary, style = MaterialTheme.typography.bodySmall)
-            Text("Checks account-level New-condition listing restrictions per ASIN (not separate FBA/FBM eligibility). Outright restrictions are skipped. Approval-required opportunities are included and labeled; obtain approval before purchasing or listing. Unknown status is review only.",
-              style = MaterialTheme.typography.labelSmall)
-            OutlinedTextField(value = eligibilityAsin, onValueChange = {
-              eligibilityAsin = it.uppercase(Locale.US).filter { c -> c.isLetterOrDigit() }.take(10)
-            }, label = { Text("Amazon ASIN") }, singleLine = true, modifier = Modifier.fillMaxWidth(), enabled = enabled)
-            TextButton(onClick = { cloud.checkSellerAsin(eligibilityAsin) },
-              enabled = enabled && cloud.canCheckSellerEligibility && cloudValidAsin(eligibilityAsin)) {
-              Text("Check selling eligibility")
+          OutlinedButton(onClick = { cloud.refresh(context) }, enabled = enabled,
+            modifier = Modifier.fillMaxWidth()) { Text("Refresh & sync") }
+          cloud.continuousSnapshot?.let { snapshot -> CloudAutomationPanel(snapshot) }
+          if (cloud.continuousSnapshot == null) Text("No cloud scanner status available. Refresh to check.", style = MaterialTheme.typography.labelSmall)
+        }
+        if (cloud.connected || cloud.databaseOnly)
+          CompactHeader("Database settings", databaseSettingsExpanded, { databaseSettingsExpanded = !databaseSettingsExpanded })
+        if (databaseSettingsExpanded && (cloud.connected || cloud.databaseOnly)) {
+          if (cloud.connected || cloud.databaseOnly) {
+            CompactCheck("Database-only scan", cloud.databaseOnly,
+              { cloud.updateDatabaseOnlyMode(it) }, enabled && (compatible || cloud.databaseOnly))
+            if (cloud.databaseOnly) Text("Up to 30 due products · 60 eBay searches · 60 listing checks. No category discovery or new Keepa page.",
+              style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+            if (cloud.databaseOnly && cloud.databaseVersion >= 2) {
+              CompactCheck("Replenishment only", cloud.replenishmentOnly,
+                { cloud.updateReplenishmentMode(it) }, enabled && compatible)
+              if (cloud.replenishmentOnly) Text("Recheck due products with a previous qualifying match; no new candidate discovery.",
+                style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
             }
-            if (cloud.sellerCheckMessage.isNotBlank()) Text(cloud.sellerCheckMessage,
-              color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodySmall)
+            if (cloud.databaseOnly && cloud.databaseVersion >= 5) {
+              CompactCheck("Selected discovery strategy only", cloud.strategyOnly,
+                { cloud.updateStrategyOnlyMode(it) }, enabled && compatible && cloud.discoveryStrategy in cloudDiscoveryRotation)
+              if (cloud.discoveryStrategy !in cloudDiscoveryRotation)
+                Text("Choose a specific discovery strategy below to enable strategy-only scanning.", style = MaterialTheme.typography.labelSmall)
+              if (cloud.strategyOnly) Text("${cloudDiscoveryLabels[cloud.discoveryStrategy]} · " +
+                (cloud.profileDue[cloud.discoveryStrategy]?.let { "${it.first} due (${it.second} first check)" } ?: "due count unavailable") +
+                " · no fallback to other profiles.", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+              if (cloud.strategyOnly && cloud.discoveryStrategy == "multipack")
+                Text("With quantity matching enabled: within the 30 catalog lookup cap, up to 6 searches for related pack sizes. No new Keepa page.", style = MaterialTheme.typography.labelSmall)
+            }
+            if (cloud.databaseOnly && !compatible) Text("Select Automatic, Hybrid or Amazon-first, and all categories; or turn off database-only.",
+              style = MaterialTheme.typography.labelSmall)
           }
-          if (cloud.databaseVersion >= 3) {
-            CompactHeader("Match feedback", feedbackExpanded, { feedbackExpanded = !feedbackExpanded },
-              "${cloud.feedbackRows.size} decisions")
-            if (feedbackExpanded) {
-              if (cloud.feedbackStatus.isNotBlank()) Text(cloud.feedbackStatus, style = MaterialTheme.typography.labelSmall)
-              Text("Approve or reject only product identity. Use selling eligibility for Amazon restrictions; clear any earlier rejection that was solely due to restricted selling.",
+          if (cloud.connected) {
+            Text("${cloud.matchedCount} verified algorithmic matches · ${cloud.watchCount} watch candidates · ${cloud.pendingCount} pending sync",
+              style = MaterialTheme.typography.bodySmall)
+            if (cloud.databaseVersion >= 2) {
+              if (cloud.learningSummary.isNotBlank()) Text(cloud.learningSummary,
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+              if (cloud.outcomeSummary.isNotBlank()) Text(cloud.outcomeSummary, style = MaterialTheme.typography.labelSmall)
+              Text("Fresh products prioritized above routine retries. Previous matches and near misses receive faster rechecks.",
                 style = MaterialTheme.typography.labelSmall)
-              val decisions = cloud.feedbackRows.values.toList()
-              val last = ((decisions.size - 1).coerceAtLeast(0)) / 10
-              val page = feedbackPage.coerceIn(0,last)
-              decisions.drop(page * 10).take(10).forEach { item ->
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                  Text("${item.asin} · ${item.listingId.replace("v1|", "")}\n${item.verdict}",
-                    modifier = Modifier.weight(1f), style = MaterialTheme.typography.labelSmall)
-                  TextButton(onClick = { cloud.submitFeedback(item.asin, item.listingId, "clear") },
-                    enabled = enabled) { Text("Clear") }
+            }
+            CompactHeader("Selling eligibility", eligibilityExpanded, { eligibilityExpanded = !eligibilityExpanded },
+              if (cloud.canCheckSellerEligibility) "Configured" else "Not configured")
+            if (eligibilityExpanded) {
+              Text(cloud.sellerEligibilitySummary, style = MaterialTheme.typography.bodySmall)
+              Text("Checks account-level New-condition listing restrictions per ASIN (not separate FBA/FBM eligibility). Outright restrictions are skipped. Approval-required opportunities are included and labeled; obtain approval before purchasing or listing. Unknown status is review only.",
+                style = MaterialTheme.typography.labelSmall)
+              OutlinedTextField(value = eligibilityAsin, onValueChange = {
+                eligibilityAsin = it.uppercase(Locale.US).filter { c -> c.isLetterOrDigit() }.take(10)
+              }, label = { Text("Amazon ASIN") }, singleLine = true, modifier = Modifier.fillMaxWidth(), enabled = enabled)
+              TextButton(onClick = { cloud.checkSellerAsin(eligibilityAsin) },
+                enabled = enabled && cloud.canCheckSellerEligibility && cloudValidAsin(eligibilityAsin)) {
+                Text("Check selling eligibility")
+              }
+              if (cloud.sellerCheckMessage.isNotBlank()) Text(cloud.sellerCheckMessage,
+                color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodySmall)
+            }
+            if (cloud.databaseVersion >= 3) {
+              CompactHeader("Match feedback", feedbackExpanded, { feedbackExpanded = !feedbackExpanded },
+                "${cloud.feedbackRows.size} decisions")
+              if (feedbackExpanded) {
+                if (cloud.feedbackStatus.isNotBlank()) Text(cloud.feedbackStatus, style = MaterialTheme.typography.labelSmall)
+                Text("Approve or reject only product identity. Use selling eligibility for Amazon restrictions; clear any earlier rejection that was solely due to restricted selling.",
+                  style = MaterialTheme.typography.labelSmall)
+                val decisions = cloud.feedbackRows.values.toList()
+                val last = ((decisions.size - 1).coerceAtLeast(0)) / 10
+                val page = feedbackPage.coerceIn(0,last)
+                decisions.drop(page * 10).take(10).forEach { item ->
+                  Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("${item.asin} · ${item.listingId.replace("v1|", "")}\n${item.verdict}",
+                      modifier = Modifier.weight(1f), style = MaterialTheme.typography.labelSmall)
+                    TextButton(onClick = { cloud.submitFeedback(item.asin, item.listingId, "clear") },
+                      enabled = enabled) { Text("Clear") }
+                  }
+                }
+                if (last > 0) Row(verticalAlignment = Alignment.CenterVertically) {
+                  TextButton(onClick = { feedbackPage = (page - 1).coerceAtLeast(0) }, enabled = page > 0) { Text("Previous") }
+                  Text("${page + 1}/${last + 1}", style = MaterialTheme.typography.labelSmall)
+                  TextButton(onClick = { feedbackPage = (page + 1).coerceAtMost(last) }, enabled = page < last) { Text("Next") }
                 }
               }
-              if (last > 0) Row(verticalAlignment = Alignment.CenterVertically) {
-                TextButton(onClick = { feedbackPage = (page - 1).coerceAtLeast(0) }, enabled = page > 0) { Text("Previous") }
-                Text("${page + 1}/${last + 1}", style = MaterialTheme.typography.labelSmall)
-                TextButton(onClick = { feedbackPage = (page + 1).coerceAtMost(last) }, enabled = page < last) { Text("Next") }
-              }
             }
-          }
-          Text("Matches are not verified sales. Cloud discovery does not establish profit.",
-            style = MaterialTheme.typography.labelSmall)
-          if (cloud.budgetText.isNotBlank()) Text(cloud.budgetText, style = MaterialTheme.typography.labelSmall)
-          CompactCheck("Prioritize due database products", cloud.useCandidates,
-            { cloud.setUse(context, it) }, enabled && !cloud.databaseOnly)
-          if (!compatible) Text("Database targets are used in automatic Hybrid or Amazon-first searches with all categories selected. Other searches still record results.",
-            style = MaterialTheme.typography.labelSmall)
-          CompactCheck("Discover one Keepa page at scan start", cloud.autoDiscover,
-            { cloud.setAuto(context, it) }, enabled && cloud.useCandidates && cloud.keepaConfigured && !cloud.databaseOnly)
-          if (cloud.databaseVersion >= 4) {
-            Text("Discovery strategy", style = MaterialTheme.typography.labelMedium)
-            CompactDropdown(cloud.discoveryStrategy, cloudDiscoveryLabels.keys.toList(),
-              { cloud.updateDiscoveryStrategy(context, it) }, label = { cloudDiscoveryLabels[it] ?: it },
-              enabled = enabled && (cloud.keepaConfigured || cloud.databaseVersion >= 5))
-            Text(cloudDiscoveryDescription(cloud.discoveryStrategy), style = MaterialTheme.typography.labelSmall)
-            if (cloud.discoverySummary.isNotBlank()) Text(cloud.discoverySummary,
-              style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
-            Text("Up to 50 candidates per page. Profile counts can overlap; all matches still require live verification.",
+            Text("Matches are not verified sales. Cloud discovery does not establish profit.",
               style = MaterialTheme.typography.labelSmall)
-          } else {
-          Text("Keepa discovery: up to 50 ASINs; current price \$40–\$200, 90-day average new price at least \$40, estimated monthly sales 10+. Finder budget and token reserve enforced by Worker.",
-            style = MaterialTheme.typography.labelSmall)
-          }
-          if (cloud.databaseVersion >= 5 || cloud.profileRuns.isNotEmpty()) DiscoveryPerformancePanel(cloud)
-          OutlinedButton(onClick = { cloud.discover(context) }, enabled = enabled && cloud.keepaConfigured,
-            modifier = Modifier.fillMaxWidth()) { Text("Discover candidates") }
-          Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            TextButton(onClick = { cloud.refresh(context) }, enabled = enabled) { Text("Refresh & sync") }
+            if (cloud.budgetText.isNotBlank()) Text(cloud.budgetText, style = MaterialTheme.typography.labelSmall)
+            CompactCheck("Prioritize due database products", cloud.useCandidates,
+              { cloud.setUse(context, it) }, enabled && !cloud.databaseOnly)
+            if (!compatible) Text("Database targets are used in automatic Hybrid or Amazon-first searches with all categories selected. Other searches still record results.",
+              style = MaterialTheme.typography.labelSmall)
+            CompactCheck("Discover one Keepa page at scan start", cloud.autoDiscover,
+              { cloud.setAuto(context, it) }, enabled && cloud.useCandidates && cloud.keepaConfigured && !cloud.databaseOnly)
+            if (cloud.databaseVersion >= 4) {
+              Text("Discovery strategy", style = MaterialTheme.typography.labelMedium)
+              CompactDropdown(cloud.discoveryStrategy, cloudDiscoveryLabels.keys.toList(),
+                { cloud.updateDiscoveryStrategy(context, it) }, label = { cloudDiscoveryLabels[it] ?: it },
+                enabled = enabled && (cloud.keepaConfigured || cloud.databaseVersion >= 5))
+              Text(cloudDiscoveryDescription(cloud.discoveryStrategy), style = MaterialTheme.typography.labelSmall)
+              if (cloud.discoverySummary.isNotBlank()) Text(cloud.discoverySummary,
+                style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+              Text("Up to 50 candidates per page. Profile counts can overlap; all matches still require live verification.",
+                style = MaterialTheme.typography.labelSmall)
+            } else {
+            Text("Keepa discovery: up to 50 ASINs; current price \$40–\$200, 90-day average new price at least \$40, estimated monthly sales 10+. Finder budget and token reserve enforced by Worker.",
+              style = MaterialTheme.typography.labelSmall)
+            }
+            if (cloud.databaseVersion >= 5 || cloud.profileRuns.isNotEmpty()) DiscoveryPerformancePanel(cloud)
+            OutlinedButton(onClick = { cloud.discover(context) }, enabled = enabled && cloud.keepaConfigured,
+              modifier = Modifier.fillMaxWidth()) { Text("Discover candidates") }
             TextButton(onClick = { cloud.disconnect(context) }, enabled = enabled) { Text("Disconnect") }
           }
-          if (cloud.continuousSnapshot == null) Text("Unattended cloud scanning is not enabled in this Worker version.", style = MaterialTheme.typography.labelSmall)
-        } else {
+        }
+        if (!cloud.connected) {
           OutlinedButton(onClick = { input = ""; enterToken = true }, enabled = enabled,
             modifier = Modifier.fillMaxWidth()) { Text("Connect database") }
           if (cloud.pendingCount > 0) Text("${cloud.pendingCount} outcomes retained locally.", style = MaterialTheme.typography.labelSmall)
@@ -14433,10 +14435,23 @@ private fun CompactScanSummary(scanning: Boolean, paused: Boolean, stopping: Boo
         Text("Target not met · $qualified qualifying comparisons retained", color = Color(0xFFFBBF24),
           style = MaterialTheme.typography.labelMedium)
       if (!scanning && compactSummary.isNotBlank()) {
-        Text(compactSummary, style = MaterialTheme.typography.bodySmall)
+        val summaryLines = compactSummary.lines()
+        Text(summaryLines.take(3).joinToString("\n"), style = MaterialTheme.typography.bodySmall)
         if (expanded) {
           HorizontalDivider()
-          Text(message, style = MaterialTheme.typography.bodySmall)
+          val extraLines = summaryLines.drop(3).filter { it.isNotBlank() && !message.contains(it) }
+          if (extraLines.isNotEmpty()) Text(extraLines.joinToString("\n"), style = MaterialTheme.typography.bodySmall)
+          if (message.isNotBlank()) {
+            if (extraLines.isNotEmpty()) HorizontalDivider()
+            Text(message, style = MaterialTheme.typography.bodySmall)
+          }
+        } else {
+          summaryLines.drop(3).filter { it.startsWith("Ended early:") || it.startsWith("Amazon pricing ") || it.startsWith("Amazon follow-up ") }.forEach {
+            Text(it, color = statusColor, style = MaterialTheme.typography.bodySmall)
+          }
+          if (!finished && !stopped && summaryLines.none { it.startsWith("Ended early:") })
+            Text(message.substringBefore(" · "), color = statusColor, style = MaterialTheme.typography.bodySmall,
+              maxLines = 3, overflow = TextOverflow.Ellipsis)
         }
       } else if (expanded || paused || (!scanning && !finished && !stopped)) {
         Text(message, style = MaterialTheme.typography.bodySmall)
@@ -14524,7 +14539,6 @@ class MainActivity : ComponentActivity() {
         var hybridDiscovery by remember { mutableStateOf(adoptHybrid || prefs.getBoolean("hybridDiscovery", false)) }
         var marketSweep by remember { mutableStateOf(prefs.getBoolean("marketSweepV1", false)) }
         var valueFirst by remember { mutableStateOf(prefs.getBoolean("valueFirstV1", false)) }
-        var advancedDirectionExpanded by remember { mutableStateOf(false) }
         var productSearch by remember { mutableStateOf(setting("productSearch", "")) }
         var selectedCategories by remember {
           mutableStateOf((prefs.getStringSet("selectedCategories", productCategories.toSet())
@@ -15137,47 +15151,7 @@ class MainActivity : ComponentActivity() {
                     }, enabled = !scanning)
                     Text("Keyword")
                   }
-                  FinderCard(Modifier.fillMaxWidth()) {
-                    Column(Modifier.padding(horizontal = 10.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                      val direction = if (amazonFirst && valueFirst) "Value-First" else if (amazonFirst && hybridDiscovery && marketSweep) "Market Sweep" else if (amazonFirst && hybridDiscovery) "Hybrid" else if (amazonFirst) "Amazon-first" else "eBay-first"
-                      Row(verticalAlignment = Alignment.CenterVertically) {
-                        CompactHeader("Search engine", advancedDirectionExpanded,
-                          { advancedDirectionExpanded = !advancedDirectionExpanded }, direction, Modifier.weight(1f))
-                        HelpTip("Search engine", "Market Sweep is a separate automatic supply-led engine: category-wide and broad-intent inventory searches across price bands, with 60% of search pages allocated to supply, automatic keyword recovery, a bounded evidence-ranked verification reserve, and the existing identity/fee checks. Hybrid is the main automatic engine. It combines Amazon-led search, independent eBay-led lots/wholesale/clearance/closeout and optional due database products. Starts with 25% of the existing search-page budget for eBay-led discovery, then learns from newly discovered qualifying medium/high results in comparable complete runs. Low remains review only. Database-only and explicit profiles remain isolated. Standalone directions remain available for controlled testing and keyword/target scans.")
-                      }
-                      if (direction == "Hybrid" && !advancedDirectionExpanded)
-                        Text("Amazon-led + eBay-led · database when enabled", style = MaterialTheme.typography.labelSmall,
-                          color = MaterialTheme.colorScheme.primary)
-                      if (direction == "Market Sweep" && !advancedDirectionExpanded)
-                        Text("Category & price-band discovery · 60% supply-led",style = MaterialTheme.typography.labelSmall,color = MaterialTheme.colorScheme.primary)
-                      if (direction == "Value-First" && !advancedDirectionExpanded)
-                        Text("Live Amazon price + fees → exact eBay searches", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
-                      if (direction != "Hybrid" && direction != "Market Sweep" && direction != "Value-First")
-                        TextButton(onClick = {
-                          automaticMode = true; amazonFirst = true; hybridDiscovery = true; marketSweep = false; valueFirst = false
-                          includeQuantityMatches = true; adaptiveDiscovery = true
-                        }, enabled = !scanning) { Text("Use Hybrid") }
-                      if (advancedDirectionExpanded) {
-                        Text("Advanced direction", style = MaterialTheme.typography.labelMedium)
-                        CompactDropdown(direction, listOf("Hybrid", "Market Sweep", "Value-First", "Amazon-first", "eBay-first"), {
-                          amazonFirst = it != "eBay-first"
-                          marketSweep = it == "Market Sweep"
-                          valueFirst = it == "Value-First"
-                          hybridDiscovery = it == "Hybrid" || marketSweep
-                          if ((marketSweep || valueFirst) && scanLimit < 100) scanLimit = 100
-                          if (valueFirst) {
-                            if (scanLimit !in listOf(100, 200, 300, 500)) scanLimit = 100
-                            selectedCategories = productCategories.toSet()
-                            CloudIntelligence.updateDatabaseOnlyMode(false)
-                          }
-                          if (hybridDiscovery || valueFirst) {
-                            automaticMode = true; includeQuantityMatches = true; adaptiveDiscovery = true
-                          }
-                        }, enabled = !scanning)
-                        Text("Value-First uses due discovery profiles and live FBA economics before searching eBay by exact barcode/model with price ceilings. Requires a connected database and all categories. Market Sweep remains available for broad inventory discovery.", style = MaterialTheme.typography.labelSmall)
-                      }
-                    }
-                  }
+                  val direction = if (amazonFirst && valueFirst) "Value-First" else if (amazonFirst && hybridDiscovery && marketSweep) "Market Sweep" else if (amazonFirst && hybridDiscovery) "Hybrid" else if (amazonFirst) "Amazon-first" else "eBay-first"
                   if (!automaticMode) {
                     OutlinedTextField(productSearch, { productSearch = it },
                       label = { Text(if (amazonFirst) "Amazon keyword or B0 ASIN" else "Product name or keyword") }, singleLine = true,
@@ -15318,10 +15292,6 @@ class MainActivity : ComponentActivity() {
                           HelpTip("Quantity Matching", "Compare bulk eBay lots against smaller Amazon packs. Sale quantity must be confirmed in the listing title or explicit seller description; stock and unit-pricing counts cannot establish a lot. Conflicting counts and manufacturer substitutes are excluded. Up to five alternatives per listing are checked. Mixed or uncertain lots are excluded. Verify retail packaging.")
                         }
                         if (includeQuantityMatches) CompactCheck("Quantity-adjusted results only", quantityOnly, { quantityOnly = it })
-                        if (automaticMode) Row(verticalAlignment = Alignment.CenterVertically) {
-                          CompactCheck("Profit-focused discovery", adaptiveDiscovery, { adaptiveDiscovery = it }, !scanning, Modifier.weight(1f))
-                          HelpTip("Profit-focused discovery", if (amazonFirst) "Prioritizes identifiable Amazon products, explicit pack sizes and buying room. Rotates a wider range of product families; uses a bounded bulk-focused search and review budget before spending full detail requests. Unknown counts never qualify until verified. Pauses on eBay rate limits. Results use the entered cost estimates, not guaranteed demand or sales." else "Search more specific product families and bulk lots, prioritize lower landed unit costs within a keyword, and learn from positive current net profit and full-lot cash surplus. At least one third of candidate slots remain available for exploration when past winners exist. Turn off to use standard category discovery. No profit or sale is guaranteed.")
-                        }
                         HorizontalDivider()
                         Row(verticalAlignment = Alignment.CenterVertically) {
                           Text("Profit Filters", style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
@@ -15352,10 +15322,33 @@ class MainActivity : ComponentActivity() {
 
                   FinderCard(Modifier.fillMaxWidth()) {
                     Column(Modifier.padding(horizontal = 10.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                      CompactHeader("Advanced & opportunities", opportunitiesExpanded, { opportunitiesExpanded = !opportunitiesExpanded },
-                        listOf(showCurrentOpportunity, showHistoricalOpportunity, showNoOffer).count { it }.toString() + "/3")
-                      if (scarcityDiscovery && !opportunitiesExpanded) Text("Scarcity discovery enabled", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                      CompactHeader("Advanced settings", opportunitiesExpanded, { opportunitiesExpanded = !opportunitiesExpanded }, direction)
                       if (opportunitiesExpanded) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                          Text("Search engine", style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f))
+                        HelpTip("Search engine", "Market Sweep is a separate automatic supply-led engine: category-wide and broad-intent inventory searches across price bands, with 60% of search pages allocated to supply, automatic keyword recovery, a bounded evidence-ranked verification reserve, and the existing identity/fee checks. Hybrid is the main automatic engine. It combines Amazon-led search, independent eBay-led lots/wholesale/clearance/closeout and optional due database products. Starts with 25% of the existing search-page budget for eBay-led discovery, then learns from newly discovered qualifying medium/high results in comparable complete runs. Low remains review only. Database-only and explicit profiles remain isolated. Value-First uses live FBA economics and exact identifier searches with price ceilings; it requires a connected database and all categories. Standalone directions remain available for controlled testing and keyword/target scans.")
+                        }
+                        CompactDropdown(direction, listOf("Hybrid", "Market Sweep", "Value-First", "Amazon-first", "eBay-first"), {
+                          amazonFirst = it != "eBay-first"
+                          marketSweep = it == "Market Sweep"
+                          valueFirst = it == "Value-First"
+                          hybridDiscovery = it == "Hybrid" || marketSweep
+                          if ((marketSweep || valueFirst) && scanLimit < 100) scanLimit = 100
+                          if (valueFirst) {
+                            if (scanLimit !in listOf(100, 200, 300, 500)) scanLimit = 100
+                            selectedCategories = productCategories.toSet()
+                            CloudIntelligence.updateDatabaseOnlyMode(false)
+                          }
+                          if (hybridDiscovery || valueFirst) {
+                            automaticMode = true; includeQuantityMatches = true; adaptiveDiscovery = true
+                          }
+                        }, enabled = !scanning)
+                        if (automaticMode) Row(verticalAlignment = Alignment.CenterVertically) {
+                          CompactCheck("Profit-focused discovery", adaptiveDiscovery, { adaptiveDiscovery = it }, !scanning, Modifier.weight(1f))
+                          HelpTip("Profit-focused discovery", if (amazonFirst) "Prioritizes identifiable Amazon products, explicit pack sizes and buying room. Rotates a wider range of product families; uses a bounded bulk-focused search and review budget before spending full detail requests. Unknown counts never qualify until verified. Pauses on eBay rate limits. Results use the entered cost estimates, not guaranteed demand or sales." else "Search more specific product families and bulk lots, prioritize lower landed unit costs within a keyword, and learn from positive current net profit and full-lot cash surplus. At least one third of candidate slots remain available for exploration when past winners exist. Turn off to use standard category discovery. No profit or sale is guaranteed.")
+                        }
+                        HorizontalDivider()
+                        Text("Opportunity types", style = MaterialTheme.typography.labelMedium)
                         Row(verticalAlignment = Alignment.CenterVertically) {
                           CompactCheck("Scarcity discovery", scarcityDiscovery, { scarcityDiscovery = it }, !scanning, Modifier.weight(1f))
                           HelpTip("Scarcity discovery", "Explore old-stock and discontinued-product wording, low observed offer counts and unavailable Amazon offers. These are leads, not confirmed discontinuation or demand. Unpriced research never counts as profit.")
@@ -15373,9 +15366,6 @@ class MainActivity : ComponentActivity() {
                       }
                     }
                   }
-
-                  CloudIntelligencePanel(scanning, automaticMode && amazonFirst &&
-                    selectedCategories.size == productCategories.size)
 
                   Button(
                     onClick = {
@@ -15420,7 +15410,7 @@ class MainActivity : ComponentActivity() {
                         } else if (continuousTarget && !(showCurrentOpportunity || showHistoricalOpportunity || showNoOffer)) {
                           ScanRuntime.searchMessage = "Select at least one opportunity type for target mode."
                         } else if (!deliveryZip.matches(Regex("[0-9]{5}"))) {
-                          ScanRuntime.searchMessage = "Enter your five-digit delivery ZIP in Scan Filters."
+                          ScanRuntime.searchMessage = "Enter your five-digit delivery ZIP in Profit & buying costs."
                         } else if (useMinimumLotProfit && nonnegative(minimumLotProfit) == null) {
                           ScanRuntime.searchMessage = "Enter a nonnegative minimum total lot profit."
                         } else if (extraCosts == null || fbaExtra == null) {
@@ -15483,6 +15473,9 @@ class MainActivity : ComponentActivity() {
                   } else if (searchMessage.isNotBlank()) {
                     Text(searchMessage, style = MaterialTheme.typography.bodySmall)
                   }
+
+                  CloudIntelligencePanel(scanning, automaticMode && amazonFirst &&
+                    selectedCategories.size == productCategories.size)
 
                   HorizontalDivider()
                   Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
