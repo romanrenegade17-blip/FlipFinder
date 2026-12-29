@@ -1051,7 +1051,10 @@ data class ListingDetailEvidence(
   val statedLotCount: Int? = null,
   val individuallyBoxedClaim: Boolean = false,
   val capacitiesMl: Set<Double> = emptySet(),
-  val spf: Set<String> = emptySet()
+  val spf: Set<String> = emptySet(),
+  val supplyThicknessMils: Set<Double> = emptySet(),
+  val supplySealClaim: Boolean = false,
+  val supplySealContradiction: Boolean = false
 )
 
 private val promotionalRetailMark = Regex(
@@ -1068,7 +1071,7 @@ private fun retailSupplyDisqualification(vararg texts: String): String? {
       !Regex("""\b(?:no|not|without|free\s+of)\s+(?:(?:any|a|an|the)\s+)?$""", RegexOption.IGNORE_CASE).containsMatchIn(prefix)
     }
     if (affirmative(promotionalRetailMark)) return "promotional/custom imprint"
-    if (affirmative(explicitlyUnpackagedRetail)) return "explicitly loose or missing retail packaging"
+    if (affirmative(explicitlyUnpackagedRetail) || (countedSupplyKind(texts.firstOrNull().orEmpty()) != null && affirmative(supplyLoosePack))) return "explicitly loose or missing retail packaging"
   }
   return null
 }
@@ -2261,6 +2264,14 @@ private suspend fun fetchEbayDetails(listing: EbayListing,
   val freshQuantity = ebayQuantityEvidence(root, title, detailText)
   val sellerEvidence = parseListingDetailEvidence(completeSellerText).let {
     if (root.optString("description", "").length > 48_000) it.copy(individuallyBoxedClaim = false) else it
+  }.let { evidence ->
+    if (countedSupplyKind(title) == null) evidence else evidence.copy(
+      supplyThicknessMils = supplyThicknessMils(detailText) +
+        supplyThicknessMils("Thickness: " + firstAspect(root, "Thickness", "Film Thickness", "Pouch Thickness")),
+      supplySealClaim = root.optString("description", "").length <= 48_000 &&
+        supplySealedPackagingClaim(detailText),
+      supplySealContradiction = sellerBoxDisqualifier.containsMatchIn(detailText) ||
+        supplyLoosePack.containsMatchIn(detailText) || explicitMixedDescription.containsMatchIn(detailText))
   }
   val mergedQuantity = if (strictFresh) freshQuantity
     else mergeQuantityEvidence(listing.quantityEvidence, freshQuantity)
@@ -2712,7 +2723,7 @@ private val countedSetKinds = listOf(
   "fastener assortment" to Regex("""\b(?:screws?|bolts?|nuts?|fasteners?|wall\s+anchors?)\s+(?:assortments?|kits?|sets?)\b|\b(?:assortments?|kits?|sets?)\s+of\s+(?:screws?|bolts?|nuts?|fasteners?|wall\s+anchors?)\b""", RegexOption.IGNORE_CASE)
 )
 private fun countedSetKind(title: String): String? =
-  countedSetKinds.firstOrNull { it.second.containsMatchIn(title) }?.first
+  countedSupplyKind(title) ?: countedSetKinds.firstOrNull { it.second.containsMatchIn(title) }?.first
 
 private val countedContentCount = Regex(
   """(?<![\w.,/\-])([1-9][0-9]{0,2})\s*[-‐‑– ]?\s*(?:counts?|ct|pieces?|pcs|pc|bears?|counters?|cubes?|beads?|(?:sanding\s+)?(?:sheets?|discs?|disks?)|pads?|cards?|screws?|bolts?|nuts?|fasteners?|anchors?)\b""",
@@ -2739,7 +2750,184 @@ private val countedPieceSize = Regex("""\b[1-9][0-9]{0,2}\s*[- ]?\s*(?:pieces?|p
 private val countedAmbiguousLot = Regex(
   """\b(?:lots?|bulk|wholesale|case|carton|multipack|bundle)\b|\b(?:packs?|boxes|sets?|kits?|cases?|lots?|bundles?)\s+of\s+[0-9]+\b|\b[0-9]+\s*[-‐‑– ]?\s*(?:packs?|pks?)\b|\b[0-9]+\s*[x×]\s*[0-9]+\b""",
   RegexOption.IGNORE_CASE)
+// Office and collectible supplies commonly use "50pk" or "100 pack" to
+// describe the CONTENTS of ONE branded retail box. A bare 250-count box
+// cannot supply five original 50-count boxes. Keep this parser separate
+// from ordinary individually sellable articles (toner, filters, pens).
+private val countedSupplyKinds = listOf(
+  "laminating pouches" to Regex("""\b(?:laminat(?:ing|ion)\s+(?:pouches?|sheets?|films?)|lamination\s+film)\b""", RegexOption.IGNORE_CASE),
+  "card sleeves" to Regex("""\b(?:(?:trading\s+|sports\s+|playing\s+|gaming\s+)?card\s+(?:protective\s+)?sleeves?|penny\s+sleeves?|sleeves?\s+for\s+(?:trading|sports|playing|gaming)\s+cards?)\b""", RegexOption.IGNORE_CASE),
+  "comic bags and boards" to Regex("""\bcomic(?:\s+book)?\b.*\bbags?\s*(?:and|&|\+)\s*(?:backing\s+)?boards?\b""", RegexOption.IGNORE_CASE),
+  "comic bags" to Regex("""\bcomic(?:\s+book)?\s+(?:protective\s+|resealable\s+)?(?:bags?|sleeves?)\b""", RegexOption.IGNORE_CASE),
+  "comic backing boards" to Regex("""\bcomic(?:\s+book)?\s+(?:backing\s+)?boards?\b""", RegexOption.IGNORE_CASE),
+  "card top loaders" to Regex("""\b(?:top\s*loaders?|top\s*loading\s+card\s+holders?)\b""", RegexOption.IGNORE_CASE),
+  "sheet protectors" to Regex("""\b(?:sheet\s+protectors?|document\s+(?:protectors?|sleeves?))\b""", RegexOption.IGNORE_CASE),
+  "staples" to Regex("""\b(?:staples\b(?!\s+(?:guns?|removers?|dispensers?|stores?|brand|office))|(?:stapler|staple\s+gun)\s+refills?)\b""", RegexOption.IGNORE_CASE)
+)
+private fun countedSupplyKind(title: String): String? {
+  // Staples is also a retailer/brand; do not label a Staples-branded
+  // unrelated product as staple contents.
+  val kind = countedSupplyKinds.firstOrNull { it.second.containsMatchIn(title) }?.first
+  if (kind == "staples" && Regex("""^\s*staples\b""", RegexOption.IGNORE_CASE).containsMatchIn(title) &&
+      Regex("""\bstaples\b""", RegexOption.IGNORE_CASE).findAll(title).count() == 1 &&
+      !Regex("""\b(?:chisel\s+point|staple\s+(?:refills?|cartridges?|size|crown)|(?:leg|crown)\s+(?:length|width)|[0-9]+\s*/\s*[0-9]+)\b""", RegexOption.IGNORE_CASE).containsMatchIn(title)) return null
+  if (kind == "card top loaders" && !Regex("""\b(?:cards?|comics?|collectibles?|bcw|ultra\s*pro|trading|sports)\b""", RegexOption.IGNORE_CASE).containsMatchIn(title)) return null
+  return kind
+}
+private const val SUPPLY_INNER_NUMBER = """(?:[1-9][0-9]{0,2}(?:,[0-9]{3}){1,2}|[1-9][0-9]{0,4})"""
+private const val SUPPLY_CONTENT_WORD = """(?:counts?|ct|pieces?|pcs?|pouches?|sheets?|sleeves?|bags?|boards?|holders?|top\s*loaders?|protectors?|staples?|films?|pk|pack)"""
+private val supplyInnerCount = Regex(
+  """(?<![\w.,/\-])($SUPPLY_INNER_NUMBER)\s*[-‐‑– ]?\s*$SUPPLY_CONTENT_WORD\b""", RegexOption.IGNORE_CASE)
+private val supplyPackOf = Regex("""\b(?:pack|box|package)\s+of\s+($SUPPLY_INNER_NUMBER)\b""", RegexOption.IGNORE_CASE)
+private val supplyNestedPack = Regex(
+  """(?<![\w.,/\-])($SUPPLY_INNER_NUMBER)\s*[-‐‑– ]?\s*$SUPPLY_CONTENT_WORD\s*\(\s*(?:pack\s+of\s+([1-9][0-9]{0,2})|([1-9][0-9]{0,2})\s*[- ]?\s*packs?)\s*\)""", RegexOption.IGNORE_CASE)
+private val supplyOuterOf = Regex(
+  """\b([1-9][0-9]{0,2})\s+(?:(?:factory[- ]sealed|sealed|unopened|original|retail|identical|new|complete)\s+)*(?:boxes|packages|packs|cartons|cases)\s+of\s+($SUPPLY_INNER_NUMBER)\b(?:\s*[-‐‑– ]?\s*$SUPPLY_CONTENT_WORD\b)?""", RegexOption.IGNORE_CASE)
+private val supplySealedSizePacks = Regex(
+  """\b([1-9][0-9]{0,2})\s+(?:(?:individually|factory[- ]sealed|sealed|unopened|original|retail|identical|new|complete)\s+)+($SUPPLY_INNER_NUMBER)\s*[-‐‑– ]?\s*(?:(?:count|ct|piece|pc)\s+(?:packs?|boxes|packages)|pks?|packs?)\b""", RegexOption.IGNORE_CASE)
+private val supplyNamedOuter = Regex(
+  """\b([1-9][0-9]{0,2})\s+(?:(?:factory[- ]sealed|sealed|unopened|original|retail|identical|new|complete)\s+)*(?:boxes|packages|packs|cartons|cases)\b""", RegexOption.IGNORE_CASE)
+private val supplyPerContents = Regex(
+  """(?<![\w.,/\-])($SUPPLY_INNER_NUMBER)\s*[-‐‑– ]?\s*$SUPPLY_CONTENT_WORD\s+(?:in\s+)?(?:each|per\s+(?:pack|box|package|carton|case))\b""", RegexOption.IGNORE_CASE)
+private val supplySingleBox = Regex("""\b(?:1|one|single)\s+(?:(?:sealed|factory[- ]sealed|original|retail|new)\s+)*(?:box|package)\b""", RegexOption.IGNORE_CASE)
+private val supplyLotClue = Regex(
+  """\b(?:lots?|bulk|wholesale|cartons?|cases?|multipack|bundle)\b|\b[0-9]+\s*[x×]\s*[0-9]+\b""", RegexOption.IGNORE_CASE)
+private val supplyLoosePack = Regex(
+  """\b(?:loose|unboxed|unpackaged|unwrapped)\s+(?:(?:laminating|card|comic|thermal)\s+)*(?:pouches?|sleeves?|bags?|boards?|sheets?|staples?|top\s*loaders?|protectors?)\b|\b(?:pouches?|sleeves?|bags?|boards?|sheets?|staples?|top\s*loaders?|protectors?)\s+(?:are\s+|sold\s+)?(?:loose|unboxed|unpackaged|unwrapped)\b""", RegexOption.IGNORE_CASE)
+private val supplySealedBoxes = Regex(
+  """\b(?:[1-9][0-9]{0,2}\s+(?:(?:individually|original|retail|new)\s+)*(?:factory[- ]sealed|sealed|unopened)\s+(?:(?:original|retail)\s+)*(?:boxes|packages|packs|[0-9][0-9,]*\s*[- ]?(?:counts?|ct|pk|packs?)\b)|(?:each|all\s+(?:[1-9][0-9]{0,2}\s+)?|individually|separately)\s*(?:(?:retail\s+)?(?:pack|box|package)s?\s+)?(?:is\s+|are\s+)?(?:factory[- ]sealed|sealed\s+in\s+(?:its\s+own\s+|their\s+)?original\s+(?:retail\s+)?packaging))\b""", RegexOption.IGNORE_CASE)
+private fun supplyContentNumber(value: String): Int? = positiveInteger(value)?.takeIf { it <= 99999 }
+
+private data class SupplyCountText(val inside: Set<Int>, val outer: Set<Int>, val independent: Boolean, val ambiguous: Boolean)
+private fun supplyCountText(text: String): SupplyCountText {
+  val inside = mutableSetOf<Int>()
+  val outer = mutableSetOf<Int>()
+  var independent = false
+  var remaining = text
+  fun capture(pattern: Regex, contentFirst: Boolean) {
+    for (m in pattern.findAll(remaining)) {
+      val content = if (contentFirst) m.groupValues[1] else m.groupValues[2]
+      val packageCount = if (contentFirst) m.groupValues[2].ifBlank { m.groupValues[3] } else m.groupValues[1]
+      supplyContentNumber(content)?.let { inside.add(it) }
+      countToken(packageCount)?.let { outer.add(it) }
+      independent = true
+    }
+    remaining = pattern.replace(remaining, " ")
+  }
+  // Consume whole two-level phrases before interpreting isolated "50pk"
+  // and "pack of 50" as the contents of a single retail package.
+  capture(supplyNestedPack, true)
+  capture(supplyOuterOf, false)
+  capture(supplySealedSizePacks, false)
+  val named = supplyNamedOuter.findAll(remaining).mapNotNull { countToken(it.groupValues[1]) }.toSet()
+  outer.addAll(named)
+  if (named.isNotEmpty() && supplyPerContents.containsMatchIn(remaining)) independent = true
+  remaining = supplyNamedOuter.replace(remaining, " ")
+  if (supplySingleBox.containsMatchIn(remaining)) {
+    outer.add(1)
+    remaining = supplySingleBox.replace(remaining, " ")
+  }
+  inside.addAll(supplyInnerCount.findAll(remaining).mapNotNull { supplyContentNumber(it.groupValues[1]) })
+  inside.addAll(supplyPackOf.findAll(remaining).mapNotNull { supplyContentNumber(it.groupValues[1]) })
+  val lotClue = supplyLotClue.containsMatchIn(variantDimensions.replace(normalizedMeasurementText(remaining), " "))
+  // A lot described only as 250 individual pouches has no retail-box count.
+  val ambiguous = lotClue && outer.none { it > 1 }
+  return SupplyCountText(inside, outer, independent, ambiguous)
+}
+private fun supplyContentsEvidence(title: String, size: String): RetailContentsEvidence? {
+  val kind = countedSupplyKind(title) ?: return null
+  val t = supplyCountText(title)
+  val z = supplyCountText(size)
+  val sizeIsOuterOne = size.trim().matches(Regex("""1\s*(?:count|ct|pack|pk)""", RegexOption.IGNORE_CASE)) && t.inside.isNotEmpty()
+  val insideCounts = t.inside + (if (sizeIsOuterOne) emptySet<Int>() else z.inside)
+  val inside = insideCounts.singleOrNull()
+  val outer = t.outer + z.outer + (if (sizeIsOuterOne && size.contains(Regex("""(?:pack|pk)""", RegexOption.IGNORE_CASE))) setOf(1) else emptySet<Int>())
+  val packages = outer.singleOrNull() ?: 1
+  val permitted = listOfNotNull(1, inside, packages).toSet()
+  val unexplained = (explicitCounts(title, includeLeading = false) + explicitCounts(size, includeLeading = false))
+    .any { it !in permitted }
+  val bad = kind == "comic bags and boards" || insideCounts.size > 1 || outer.size > 1 || unexplained || t.ambiguous || z.ambiguous ||
+    (packages > 1 && (inside == null || !(t.independent || z.independent) || mixedLot.containsMatchIn(title))) ||
+    (inside == null && outer.isNotEmpty())
+  return RetailContentsEvidence(kind, inside, packages.takeUnless { bad || inside == null }, bad)
+}
+
+// Mil is a thousandth of an inch, not milliliters or millimeters.
+// Restrict thickness conversion to known packaging/sheet supply products.
+private val supplyThickness = Regex(
+  """(?<![\w./-])([0-9]+(?:\.[0-9]+)?)\s*[-‐‑– ]?\s*(mils?|microns?|micrometers?|[µμ]m)\b""", RegexOption.IGNORE_CASE)
+private val supplyThicknessMm = Regex(
+  """\b(?:thickness\s*[:=]?\s*([0-9]+(?:\.[0-9]+)?)\s*mm\b|([0-9]+(?:\.[0-9]+)?)\s*mm\s*(?:thick|thickness)\b)""", RegexOption.IGNORE_CASE)
+private fun supplyThicknessMils(text: String): Set<Double> =
+  (supplyThickness.findAll(text).mapNotNull {
+    val n = it.groupValues[1].toDoubleOrNull()?.takeIf { v -> v.isFinite() && v > 0.0 }
+      ?: return@mapNotNull null
+    if (it.groupValues[2].lowercase(Locale.US).startsWith("mil")) n else n / 25.4
+  } + supplyThicknessMm.findAll(text).mapNotNull {
+    it.groupValues[1].ifBlank { it.groupValues[2] }.toDoubleOrNull()?.takeIf { v -> v.isFinite() && v > 0.0 }
+      ?.div(0.0254)
+  }).toSet()
+private val supplyNamedSize = Regex("""\b(?:letter(?:\s+size)?|legal(?:\s+size)?|a[3456]|japanese\s+size|standard\s+size|mini\s+size)\b""", RegexOption.IGNORE_CASE)
+private fun supplyNamedSizes(text: String): Set<String> = supplyNamedSize.findAll(text)
+  .map { it.value.lowercase(Locale.US).removeSuffix(" size") }.toSet()
+private fun supplyDimensions(text: String): List<List<Double>> =
+  variantDimensions.findAll(normalizedMeasurementText(text)).mapNotNull {
+    val secondUnit = it.groupValues[4]
+    val first = variantMeasure(it.groupValues[1], it.groupValues[2].ifBlank { secondUnit }) ?: return@mapNotNull null
+    val second = variantMeasure(it.groupValues[3], secondUnit) ?: return@mapNotNull null
+    if (first.kind != "length" || second.kind != "length") null else listOf(first.value, second.value).sorted()
+  }.distinct().toList()
+private val supplyMaterialWords = Regex("""\b(?:polypropylene|polyethylene|polyester|pvc|vinyl|paperboard|cardboard|steel|stainless\s+steel|copper)\b""", RegexOption.IGNORE_CASE)
+private fun supplyMaterials(text: String): Set<String> = supplyMaterialWords.findAll(text)
+  .map { it.value.lowercase(Locale.US).replace(Regex("""\s+"""), " ") }.toSet()
+private fun supplySpecificationConflict(ebay: EbayListing, product: AmazonProduct): String? {
+  val kind = countedSupplyKind(ebay.title) ?: countedSupplyKind(product.title) ?: return null
+  if (countedSupplyKind(ebay.title) != countedSupplyKind(product.title)) return "packaged supply type conflict"
+  val left = ebay.title + " " + ebay.size
+  val right = product.title + " " + product.size
+  val thicknessA = supplyThicknessMils(left) + ebay.sellerDetail.supplyThicknessMils
+  val thicknessB = supplyThicknessMils(right)
+  fun consistent(values: Set<Double>): Boolean = values.all { x -> values.all { y -> equivalentVariantMeasure(x, y) } }
+  if (!consistent(thicknessA) || !consistent(thicknessB) ||
+      (thicknessA.isNotEmpty() && thicknessB.isNotEmpty() && !matchingCapacitySets(thicknessA, thicknessB)))
+    return "supply thickness conflict"
+  if (ebay.detailed && (kind == "laminating pouches" || thicknessA.isNotEmpty() || thicknessB.isNotEmpty()) &&
+      (thicknessA.isEmpty() || thicknessB.isEmpty())) return "supply thickness unverified"
+  val sizesA = supplyNamedSizes(left)
+  val sizesB = supplyNamedSizes(right)
+  if (sizesA.isNotEmpty() && sizesB.isNotEmpty() && sizesA != sizesB) return "supply size class conflict"
+  val dimensionsA = supplyDimensions(left)
+  val dimensionsB = supplyDimensions(right)
+  if (dimensionsA.isNotEmpty() && dimensionsB.isNotEmpty() &&
+      (dimensionsA.any { x -> dimensionsB.none { y -> x.zip(y).all { (a, b) -> equivalentVariantMeasure(a, b) } } } ||
+       dimensionsB.any { y -> dimensionsA.none { x -> x.zip(y).all { (a, b) -> equivalentVariantMeasure(a, b) } } }))
+    return "supply sheet dimensions conflict"
+  val exactIdentity = ebay.identityFacts.idKeys.intersect(product.identityFacts.idKeys).isNotEmpty() ||
+    (ebay.identityFacts.brandKey.isNotBlank() && ebay.identityFacts.brandKey == product.identityFacts.brandKey &&
+      ebay.identityFacts.modelKeys.intersect(product.identityFacts.modelKeys).isNotEmpty())
+  if (ebay.detailed && !exactIdentity && (sizesB.isNotEmpty() || dimensionsB.isNotEmpty()) &&
+      !(sizesA.intersect(sizesB).isNotEmpty() || (dimensionsA.isNotEmpty() && dimensionsB.isNotEmpty())))
+    return "supply size unverified"
+  val materialsA = supplyMaterials(left + " " + ebay.material)
+  val materialsB = supplyMaterials(right + " " + product.material)
+  if (materialsA.isNotEmpty() && materialsB.isNotEmpty() && materialsA != materialsB) return "supply material conflict"
+  if (ebay.detailed && !exactIdentity && materialsB.isNotEmpty() && materialsA.isEmpty())
+    return "supply material unverified"
+  val a = supplyContentsEvidence(ebay.title, ebay.size)
+  val b = supplyContentsEvidence(product.title, product.size)
+  if (ebay.detailed && a != null && b != null && (a.packages ?: 0) > (b.packages ?: 0) &&
+      (ebay.sellerDetail.supplySealContradiction ||
+        !(supplySealedPackagingClaim(ebay.title) || ebay.sellerDetail.supplySealClaim)))
+    return "individually sealed retail supply packs unverified"
+  return null
+}
+private fun supplySealedPackagingClaim(text: String): Boolean =
+  (supplySealedBoxes.containsMatchIn(text) || sellerBoxClaim.containsMatchIn(text)) &&
+    !sellerBoxDisqualifier.containsMatchIn(text) && !supplyLoosePack.containsMatchIn(text) &&
+    !explicitMixedDescription.containsMatchIn(text)
+
 private fun countedSetEvidence(title: String, size: String): RetailContentsEvidence? {
+  supplyContentsEvidence(title, size)?.let { return it }
   val kind = countedSetKind(title) ?: if (countedKitPhrase.containsMatchIn(title) &&
     (countedPieceSize.containsMatchIn(title) || countedPieceSize.containsMatchIn(size))) "counted kit" else return null
   val titleCounts = countedContentCount.findAll(title).mapNotNull { countToken(it.groupValues[1]) }.toSet()
@@ -2809,7 +2997,10 @@ private fun retailContentsQuantity(title: String, fields: List<Int>, size: Strin
       explicitCounts(title).none { it > 1 } && explicitCounts(size).none { it > 1 })
     return QuantityEvidence(null)
   val (described, descriptionConflict) = soldDescriptionCounts(description)
-  val permitted = listOfNotNull(1, e.inside, e.packages).toSet()
+  val supplyTotal = if (supplyContentsEvidence(title, size) != null && e.inside != null &&
+    e.packages != null && e.packages > 1) e.inside.toLong().times(e.packages)
+      .takeIf { it <= Int.MAX_VALUE }?.toInt() else null
+  val permitted = listOfNotNull(1, e.inside, e.packages, supplyTotal).toSet()
   if (e.conflict || descriptionConflict || (fields + described).any { it !in permitted } ||
       (e.packages == 1 && described.any { it > 1 && it != e.inside }) ||
       (e.packages == 1 && retailOuterPackage.containsMatchIn(description) &&
@@ -3365,6 +3556,7 @@ private fun explicitProductVariantReason(ebay: EbayListing, product: AmazonProdu
   productFormConflict(a, b)?.let { return it }
   if (refrigeratorModelConflict(ebay.title, product.title)) return "explicit refrigerator filter model conflict"
   if (retailContentsConflict(ebay.title, product.title, ebay.size, product.size)) return "retail package contents conflict"
+  supplySpecificationConflict(ebay, product)?.let { return it }
   val countedA = countedSetEvidence(ebay.title, ebay.size)
   val countedB = countedSetEvidence(product.title, product.size)
   if (countedA != null || countedB != null) {
@@ -4338,6 +4530,8 @@ private fun findConfidentMatch(ebay: EbayListing, products: List<AmazonProduct>,
     if (primaryConflict) return@mapNotNull reject(product, "primary model conflict")
     if (ebayModels.isNotEmpty() && models.isNotEmpty() && !explicitModel)
       return@mapNotNull reject(product, "model conflict")
+    if (countedSupplyKind(ebay.title) != null && !ebay.detailed)
+      return@mapNotNull reject(product, "packaged supply details unverified")
     explicitProductVariantReason(ebay, product)?.let { return@mapNotNull reject(product, it) }
     if (variantConflict(ebay, product)) return@mapNotNull reject(product,
       "variant, packaging or quantity conflict")
@@ -7900,12 +8094,13 @@ fun ScannerResultCard(result: ScannerDeal, expanded: Boolean, onExpand: () -> Un
         }
       }
       if (plan != null) {
-        Text("${plan.ebayUnits} units → ${plan.sellablePacks} potential Amazon packs" +
+        val countedSupplyPlan = countedSupplyKind(result.ebay.title) != null
+        Text("${plan.ebayUnits} ${if (countedSupplyPlan) "retail packs" else "units"} → ${plan.sellablePacks} potential Amazon packs" +
           (if (plan.leftovers > 0) " · ${plan.leftovers} leftover" else ""),
           style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Medium)
-        Text(if (result.ebay.sellerDetail.individuallyBoxedClaim &&
-            result.ebay.sellerDetail.statedLotCount == plan.ebayUnits && plan.amazonUnits == 1)
-          "Seller claims sealed original boxes · verify before resale" else
+        Text(if (countedSupplyPlan || (result.ebay.sellerDetail.individuallyBoxedClaim &&
+            result.ebay.sellerDetail.statedLotCount == plan.ebayUnits && plan.amazonUnits == 1))
+          "Seller claims sealed retail packages · verify before resale" else
           "Retail packaging not verified · may require repackaging",
           color = Color(0xFFFBBF24), style = MaterialTheme.typography.labelSmall)
         if (result.hasEstimate) DetailLine("Cash after full lot cost", money(result.cashSurplus),
@@ -8619,7 +8814,10 @@ private fun reverseBulkKeyword(product: AmazonProduct): String {
   // Include a simple structured color if it isn't already in the title; avoid
   // adding complex multi-color descriptions or packaging-specific model IDs.
   val color = product.color.trim().lowercase(Locale.US).takeIf { it in reverseColorWords }
-  val variants = (titleVariants + listOfNotNull(color)).distinctBy { it.lowercase(Locale.US) }
+  val supplyVariants = if (countedSupplyKind(product.title) != null)
+    supplyThickness.findAll(product.title + " " + product.size)
+      .map { it.groupValues[1] + " " + it.groupValues[2] }.distinct().take(1).toList() else emptyList()
+  val variants = (supplyVariants + titleVariants + listOfNotNull(color)).distinctBy { it.lowercase(Locale.US) }
   val variantKeys = variants.map { it.lowercase(Locale.US) }.toSet()
   val baseBudget = (12 - brand.size - variants.size).coerceIn(2, 5)
   val base = words.filterNot { it.lowercase(Locale.US) in variantKeys }.take(baseBudget)
@@ -8802,7 +9000,8 @@ private fun reverseClearlyImpossible(listing: EbayListing, target: ReverseTarget
   // one Amazon pack. Summary shipping can change, so prune using item price alone.
   // Require the known pack count to be explicit in the title for early exclusion.
   val explicitCount = listing.quantityEvidence.count
-  val titleConfirmsCount = explicitCount != null && explicitCount in listing.titleCounts
+  val titleConfirmsCount = explicitCount != null && (explicitCount in listing.titleCounts ||
+    supplyContentsEvidence(listing.title, listing.size)?.packages == explicitCount)
   val reliableForPruning = !quantityMode || (estimate.certainQuantity && titleConfirmsCount)
   return reliableForPruning && (estimate.sales == 0 || listing.price > estimate.ceiling + 0.005)
 }
@@ -8960,17 +9159,43 @@ private fun reverseUnpricedBulkAlternative(listing: EbayListing, candidates: Lis
     .thenBy { it.asin }).firstOrNull()
 }
 
+// Bounded spare-capacity recovery: candidate must already meet the
+// configured economics with confirmed quantity and known landed costs.
+private fun reverseSecondaryIdentityRecovery(listing: EbayListing, target: ReverseTarget,
+  a: ReverseIdentity, b: ReverseIdentity, estimate: ReverseSummaryEconomics): Boolean {
+  val product = target.product
+  if (!estimate.certainQuantity || !listing.quantityEvidence.textConfirmed || listing.shipping == null ||
+      listing.importCost == null || estimate.sales <= 0 || estimate.net + 0.000001 < target.economics.requiredProfitPerPack ||
+      estimate.cash + 0.000001 < target.economics.requiredLotProfit || explicitSaleCountConflict(listing) ||
+      listing.choiceListing || knownMixedOrUncertainLot(listing)) return false
+  val brandVerified = b.brand.isNotBlank() && (a.brand == b.brand ||
+    (a.brand.isBlank() && b.brand in listing.identityFacts.brandPhrases))
+  if (!brandVerified || !titleCorroboratesIdentity(listing, product) ||
+      manufacturerIdentityConflict(listing, product) || accessoryHostConflict(listing, product) ||
+      functionalComponentConflict(listing.componentEvidence, product.title) != null ||
+      reverseSummaryVariantMismatch(listing, product) ||
+      primaryModelConflict(listing, product) || variantConflict(listing, product, allowQuantityDifference = reverseIsBulkPlan(estimate))) return false
+  if (a.identifiers.isNotEmpty() && b.identifiers.isNotEmpty() && a.identifiers.intersect(b.identifiers).isEmpty()) return false
+  if (a.models.isNotEmpty() && b.models.isNotEmpty() && a.models.intersect(b.models).isEmpty()) return false
+  if (reverseIsBulkPlan(estimate) && retailPlanConflict(listing.title, product.title,
+      listing.quantityEvidence.count ?: return false, product.quantityEvidence.count ?: return false, listing.size, product.size)) return false
+  val shared = a.words.intersect(b.words).size
+  val similarity = 2.0 * shared / (a.words.size + b.words.size).coerceAtLeast(1)
+  return shared >= 3 && reverseSummaryOverlap(a, b) >= 0.70 && similarity >= 0.45
+}
+
 private data class ReverseCheck(val listing: EbayListing, val target: ReverseTarget,
   val score: Double, val promising: Boolean, val quantityCandidate: Boolean,
   val needsBulkDetail: Boolean = false, val recoveryEligible: Boolean = false,
-  val unpricedAlternative: AmazonProduct? = null, val exactIdentityRecovery: Boolean = false) {
+  val unpricedAlternative: AmazonProduct? = null, val exactIdentityRecovery: Boolean = false,
+  val secondaryIdentityRecovery: Boolean = false) {
   val comparisonTarget: AmazonProduct get() = unpricedAlternative ?: target.product
   val selectionPriority: Int get() = when {
     promising && quantityCandidate -> 5
     promising -> 4
     needsBulkDetail -> 3
     recoveryEligible || exactIdentityRecovery -> 2
-    unpricedAlternative != null -> 1
+    secondaryIdentityRecovery || unpricedAlternative != null -> 1
     else -> 0
   }
 }
@@ -9143,9 +9368,13 @@ private fun prioritizedReverseChecks(candidates: Collection<ReverseCheck>, limit
     addDiverse(unpricedBulk, alternativeCap, exploratory = true)
     addDiverse(unpricedBulk, alternativeCap - (selected.size - beforeAlternatives),
       exploratory = true, relax = true)
+    // Spend only genuinely spare slots, after stronger evidence and unpriced
+    // alternatives; at most 12 additional conflict-free detail requests.
+    if (!databaseRecovery) addDiverse(ranked.filter { it.secondaryIdentityRecovery },
+      minOf(limit - selected.size, maxOf(1, minOf(12, limit / 8))), exploratory = true)
     // Weak exploratory rows are a last resort, and never receive more than
     // the unused portion of the original exploration reserve.
-    addDiverse(exploration.filterNot { it.needsBulkDetail || it.recoveryEligible || it.exactIdentityRecovery },
+    addDiverse(exploration.filterNot { it.needsBulkDetail || it.recoveryEligible || it.exactIdentityRecovery || it.secondaryIdentityRecovery },
       minOf(limit - selected.size, unusedExplorationReserve, maxOf(1, minOf(5, limit / 20))), exploratory = true)
   }
   return selected.values.toList()
@@ -9673,6 +9902,7 @@ private object ScanRuntime {
     private var packFirstSearches = 0
     private var recoverySelected = 0
     private var exactRecoverySelected = 0
+    private var secondaryRecoverySelected = 0
     private var alternateSelected = 0
     private var largerLotFunnel = ""
     private var pilotBenchmark = ""
@@ -11393,6 +11623,7 @@ private object ScanRuntime {
       exploratorySelected = rows.size - promisingSelected
       recoverySelected = rows.count { !it.promising && (it.needsBulkDetail || it.recoveryEligible) }
       exactRecoverySelected = rows.count { it.exactIdentityRecovery }
+      secondaryRecoverySelected = rows.count { it.secondaryIdentityRecovery }
       alternateSelected = rows.count { it.unpricedAlternative != null }
       promisingQuantitySummaries = queued.values.count { it.promising && it.quantityCandidate }
       uncertainBulkQueued = queued.values.count { it.needsBulkDetail }
@@ -11640,8 +11871,13 @@ private object ScanRuntime {
                   !variantConflict(listing, other.product, allowQuantityDifference = reverseIsBulkPlan(estimateFor(other))) &&
                   (identity.brand.isBlank() || b.brand.isBlank() || identity.brand == b.brand)
               } else emptyList()
+            val secondaryRecovery = if (wide != null && !config.cloudOnly && config.automatic &&
+                config.adaptiveDiscovery && !isPromising && uncertainBulk.isEmpty() &&
+                recoveryTargets.isEmpty() && identityRecovery.isEmpty())
+              economicCandidates.filter { other -> reverseSecondaryIdentityRecovery(listing, other,
+                identity, identities.getValue(other.product.asin), estimateFor(other)) } else emptyList()
             if (wide != null && !isPromising && uncertainBulk.isEmpty() && recoveryTargets.isEmpty() &&
-                identityRecovery.isEmpty()) {
+                identityRecovery.isEmpty() && secondaryRecovery.isEmpty()) {
               val brand = identity.brand.ifBlank {
                 product.identityFacts.brandKey.takeIf { it.isNotBlank() && it in listing.identityFacts.brandPhrases }.orEmpty()
               }
@@ -11661,7 +11897,7 @@ private object ScanRuntime {
               }
             }
             val targetPool = bulkViable.ifEmpty { viable.ifEmpty {
-              uncertainBulk.ifEmpty { recoveryTargets.ifEmpty { identityRecovery.ifEmpty { plausible } } }
+              uncertainBulk.ifEmpty { recoveryTargets.ifEmpty { identityRecovery.ifEmpty { secondaryRecovery.ifEmpty { plausible } } } }
             } }
             val scoredTargets = targetPool.map { other ->
               other to reverseSummaryScore(listing, other, config.quantityMode, identity,
@@ -11679,7 +11915,8 @@ private object ScanRuntime {
             val quantityCandidate = config.quantityMode && reverseIsBulkPlan(estimate)
             val old = queued[key]
             val row = ReverseCheck(listing, bestTarget, score, isPromising, quantityCandidate,
-              needsBulkDetail, recoveryEligible, exactIdentityRecovery = exactRecovery)
+              needsBulkDetail, recoveryEligible, exactIdentityRecovery = exactRecovery,
+              secondaryIdentityRecovery = bestTarget in secondaryRecovery)
             if (old == null || row.selectionPriority > old.selectionPriority ||
                 (row.selectionPriority == old.selectionPriority && row.score > old.score))
               queued[key] = row
@@ -12142,7 +12379,7 @@ private object ScanRuntime {
           "$diversePackFamilies families sampled at more than one confirmed pack size" +
           (if (packSampleMix.isNotBlank()) " ($packSampleMix)" else "") + ". " else "") +
         "Detail selection: $promisingSelected of $promisingQueued promising summaries selected; " +
-        "$exploratorySelected exploratory summaries selected ($recoverySelected credible recovery, $alternateSelected unpriced pack alternatives); " +
+        "$exploratorySelected exploratory summaries selected ($recoverySelected credible recovery, $secondaryRecoverySelected secondary identity recovery, $alternateSelected unpriced pack alternatives); " +
         "${(limit - candidateCount).coerceAtLeast(0)} unused detail slots (no blind fill). " +
         (if (pilotBenchmark.isNotBlank()) "Pilot benchmark B002FYCICW: $pilotBenchmark. " else "") +
         (if (config.automatic && config.adaptiveDiscovery)
