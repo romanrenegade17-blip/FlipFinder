@@ -6430,6 +6430,56 @@ private data class CloudVerifiedRetailQuote(
   }
 }
 
+private data class CloudRetailLead(
+  val asin: String, val retailer: String, val title: String, val amazonTitle: String,
+  val url: String, val observed: Long, val expires: Long, val item: Long, val shipping: Long?,
+  val sale: Long, val fees: Long, val prep: Long, val buffer: Long, val potential: Long,
+  val eligibility: String, val method: String
+) {
+  companion object {
+    fun read(row: JSONObject, now: Long): CloudRetailLead? {
+      val asin = row.optString("asin")
+      val url = row.optString("offer_url")
+      val host = runCatching { java.net.URI(url) }.getOrNull()
+      if (!cloudValidAsin(asin) || host == null || host.scheme != "https" || host.host.isNullOrBlank() ||
+          host.userInfo != null || host.port != -1 || url.length > 1800) return null
+      val observed = row.optLong("observed_ms")
+      val expires = row.optLong("expires_ms")
+      if (observed <= 0L || observed > now + 60000L || expires <= now ||
+          expires <= observed || expires > observed + 86400000L) return null
+      val item = row.optLong("item_cents",-1L)
+      val shipping = if (row.isNull("shipping_cents")) null else row.optLong("shipping_cents",-1L)
+      val sale = row.optLong("sale_cents",-1L)
+      val fees = row.optLong("fee_cents",-1L)
+      val prep = row.optLong("prep_cents",-1L)
+      val buffer = row.optLong("buffer_cents",-1L)
+      val potential = row.optLong("potential_profit_cents",-1L)
+      val eligibility = row.optString("eligibility")
+      if (item <= 0 || sale <= 0 || fees <= 0 || prep < 0 || buffer < 0 || potential <= 0 ||
+          shipping != null && shipping < 0 || listOf(item,sale,fees,prep,buffer,potential,shipping ?: 0L).any { it > 1000000000L } ||
+          sale - item - (shipping ?: 0L) - fees - prep - buffer != potential ||
+          eligibility !in listOf("clear","approval_required","unknown")) return null
+      val retailer = row.optString("retailer").take(100)
+      val title = row.optString("title").take(300)
+      val amazonTitle = row.optString("amazon_title").take(300)
+      if (retailer.isBlank() || title.isBlank() || amazonTitle.isBlank()) return null
+      return CloudRetailLead(asin,retailer,title,amazonTitle,url,observed,expires,item,shipping,sale,fees,prep,buffer,potential,eligibility,row.optString("method"))
+    }
+  }
+}
+private data class CloudRetailSnapshot(val enabled: Boolean, val status: String, val used: Int, val limit: Int,
+  val leads: List<CloudRetailLead>) {
+  companion object {
+    fun read(row: JSONObject?, now: Long): CloudRetailSnapshot? {
+      if (row == null || row.optInt("version") < 1) return null
+      val leads = row.optJSONArray("leads") ?: JSONArray()
+      return CloudRetailSnapshot(row.optBoolean("enabled"),row.optString("last_status","not_started"),
+        row.optInt("monthlyUsed"),row.optInt("monthlyLimit"),
+        (0 until minOf(leads.length(),20)).mapNotNull { leads.optJSONObject(it)?.let { lead -> CloudRetailLead.read(lead,now) } })
+    }
+  }
+}
+
 private data class CloudAutomationSnapshot(
   val enabled: Boolean, val observedAt: Long, val scoutStatus: String,
   val scoutFinished: Long, val recentNew: Int, val recentSearch: Int, val recentLeads: Int,
@@ -6439,7 +6489,7 @@ private data class CloudAutomationSnapshot(
   val minProfit: Long?, val prep: Long?, val bufferBps: Int?,
   val outcomes: List<Pair<String, Int>>, val deals: List<CloudVerifiedRetailQuote>,
   val recoveryEnabled: Boolean, val recoveryLookups: Int, val recovered: Int, val modelHints: Int, val sealedLots: Int,
-  val packMinimum: Long?, val history: List<CloudVerifiedRetailQuote>
+  val packMinimum: Long?, val history: List<CloudVerifiedRetailQuote>, val retail: CloudRetailSnapshot?
 ) {
   companion object {
     fun read(data: JSONObject): CloudAutomationSnapshot? {
@@ -6475,7 +6525,8 @@ private data class CloudAutomationSnapshot(
         recovery?.optInt("last_bulk") ?: 0, config?.optLong("packMin", -1L)?.takeIf { it >= 0 },
         (0 until minOf(historyRows.length(), 20)).mapNotNull { n ->
           historyRows.optJSONObject(n)?.let { CloudVerifiedRetailQuote.read(it, now, true) }
-        }.distinctBy { it.asin to it.listingId })
+        }.distinctBy { it.asin to it.listingId },
+        CloudRetailSnapshot.read(scout.optJSONObject("retail"),now))
     }
   }
 }
@@ -6514,6 +6565,43 @@ private fun CloudAutomationPanel(snapshot: CloudAutomationSnapshot) {
     style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.primary)
   Text("Discovery: ${state(snapshot.scoutStatus)} · ${time(snapshot.scoutFinished)}",
     style=MaterialTheme.typography.bodySmall)
+  snapshot.retail?.takeIf { it.enabled }?.let { retail ->
+    val leads = retail.leads.filter { it.expires > now }
+    if (leads.isNotEmpty()) {
+      Text("Retailer opportunities to review · ${leads.size}", color=MaterialTheme.colorScheme.primary,
+        style=MaterialTheme.typography.titleSmall)
+      Text("Shopping estimates only. Check exact product, sealed packaging, seller, availability, checkout cost and FBA eligibility before purchase.",
+        style=MaterialTheme.typography.labelSmall,color=Color(0xFFFFC653))
+      for (lead in leads) {
+        FinderCard(Modifier.fillMaxWidth()) {
+          Column(Modifier.padding(8.dp),verticalArrangement=Arrangement.spacedBy(3.dp)) {
+            Text(lead.retailer,style=MaterialTheme.typography.titleSmall,fontWeight=FontWeight.Bold)
+            Text(lead.title,style=MaterialTheme.typography.bodyMedium)
+            Text("Amazon: ${lead.amazonTitle} · ${lead.asin}",style=MaterialTheme.typography.bodySmall)
+            Text("Potential net ${amount(lead.potential)}" + if (lead.shipping == null) " (before unknown shipping)" else " (estimated)",
+              color=Color(0xFFFFC653),style=MaterialTheme.typography.titleMedium)
+            Text("Retail ${amount(lead.item)} · shipping " + (lead.shipping?.let { amount(it) } ?: "unknown") +
+              " · Amazon ${amount(lead.sale)} · FBA fees ${amount(lead.fees)}",style=MaterialTheme.typography.labelSmall)
+            Text("Prep/inbound ${amount(lead.prep)} · purchase buffer ${amount(lead.buffer)}",
+              style=MaterialTheme.typography.labelSmall)
+            Text(when (lead.eligibility) {
+                "clear" -> "New-condition restriction check clear; FBA eligibility not confirmed"
+                "approval_required" -> "Amazon approval required before purchase/listing"
+                else -> "Amazon selling eligibility unknown"
+              },style=MaterialTheme.typography.bodySmall,color=Color(0xFFFFC653))
+            Text("${if (lead.method == "clearance_first") "Clearance discovery" else "Amazon-first retailer search"} · ${time(lead.observed)}",
+              style=MaterialTheme.typography.labelSmall)
+            Row(horizontalArrangement=Arrangement.spacedBy(4.dp)) {
+              ProductLink("Open retailer",lead.url)
+              ProductLink("Open Amazon","https://www.amazon.com/dp/${lead.asin}")
+            }
+          }
+        }
+      }
+    } else Text("Retailer discovery: ${state(retail.status)} · no current review leads",
+      style=MaterialTheme.typography.bodySmall)
+    Text("Retailer searches: ${retail.used}/${retail.limit} this month",style=MaterialTheme.typography.labelSmall)
+  }
   if (snapshot.verificationEnabled) {
     Text("Verification: ${state(snapshot.verificationStatus)} · ${time(snapshot.verificationFinished)}",
       style=MaterialTheme.typography.bodySmall)
