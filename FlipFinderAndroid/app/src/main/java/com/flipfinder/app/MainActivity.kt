@@ -6629,13 +6629,13 @@ private fun nextAutoRetailQuery(context: Context,plan: AutoRetailPlan,retailerFi
   val p=discoveryPrefs(context)
   val categories=productCategories.filter { it in plan.categories && it in discoverySeeds }
   if(categories.isEmpty())return null
-  val rotationKey=if(retailerFirst)"dataForSeoClearanceRotation" else "dataForSeoCategoryRotation"
+  val rotationKey=if(retailerFirst)"dfsCloudClearanceRotation" else "dfsCloudAmazonRotation"
   val rotation=p.getInt(rotationKey,0) and Int.MAX_VALUE
   val category=categories[rotation%categories.size]
-  val seeds=if(retailerFirst)(discoverySeeds.getValue(category)+expandedDiscoverySeeds[category].orEmpty()+extraDiscoverySeeds[category].orEmpty())
-    .distinctBy { it.term.lowercase(Locale.US) } else reverseSeedPool(category,plan.adaptive,plan.quantity,true)
+  val seeds=(identityReverseSeeds[category].orEmpty()+reverseSeedPool(category,plan.adaptive,plan.quantity,true))
+    .distinctBy { it.term.lowercase(Locale.US) }
   if(seeds.isEmpty())return null
-  val key=if(retailerFirst)"dataForSeoClearanceFamily:$category" else "dataForSeoFamily:$category"
+  val key=if(retailerFirst)"dfsCloudClearanceFamily:$category" else "dfsCloudAmazonFamily:$category"
   val cursor=(p.getInt(key,0) and Int.MAX_VALUE)%seeds.size
   val seed=seeds[cursor]
   val intents=listOf("clearance","liquidation","closeout","overstock","sale")
@@ -6916,7 +6916,7 @@ private object CloudIntelligence {
   }
   var lastRetailMode by mutableStateOf("")
     private set
-  val hasRetailRequest: Boolean get() = autoRetailLastId.isNotBlank() || manualRetailId.isNotBlank()
+  val hasRetailRequest: Boolean get() = autoRetailSessionId.isNotBlank() || autoRetailLastId.isNotBlank() || manualRetailId.isNotBlank()
   var retailStatusUnresolved by mutableStateOf(false)
     private set
   private fun recordRetailStatus(context: Context,response: JSONObject) {
@@ -6924,7 +6924,8 @@ private object CloudIntelligence {
     prefs(context).edit().putBoolean("retailStatusUnresolved",retailStatusUnresolved).apply()
   }
   fun checkLatestRetail(context: Context) {
-    if (lastRetailMode == "manual" && manualRetailId.isNotBlank() || autoRetailLastId.isBlank()) checkManualRetail(context)
+    if(lastRetailMode=="session" && autoRetailSessionId.isNotBlank())checkRetailSession(context)
+    else if (lastRetailMode == "manual" && manualRetailId.isNotBlank() || autoRetailLastId.isBlank()) checkManualRetail(context)
     else checkAutoRetailLast(context)
   }
   fun clearRetailResults() {
@@ -6953,114 +6954,177 @@ private object CloudIntelligence {
     private set
   var autoRetailLastId by mutableStateOf("")
     private set
-  fun requestAutoRetailStop(){
-    if(autoRetailRunning){autoRetailStop=true;autoRetailMessage="Stopping after the current request…"}
+  var autoRetailSessionId by mutableStateOf("")
+    private set
+  var autoRetailFamilies by mutableStateOf(0)
+    private set
+  var autoRetailFamilyLimit by mutableStateOf(0)
+    private set
+  var autoRetailSearchLimit by mutableStateOf(0)
+    private set
+  private var observingSessionId=""
+  fun requestAutoRetailStop(context: Context){
+    if(!autoRetailRunning)return
+    autoRetailStop=true
+    autoRetailMessage="Stopping after the current request…"
+    val id=observingSessionId
+    if(id.isNotBlank())scope.launch {
+      try {
+        val response=sessionRequest(id,JSONObject().put("action","stop").put("sessionId",id))
+        if(autoRetailRunning&&observingSessionId==id)applySession(context,response)
+      }catch(e:CancellationException){throw e}catch(_:Exception){
+        // The monitoring loop sends the same idempotent stop command if needed.
+      }
+    }
   }
   private fun addAutoRetailLeads(rows: List<CloudRetailLead>){
     autoRetailLeads=(rows+autoRetailLeads).distinctBy { it.asin to it.url }.sortedByDescending { it.potential }
   }
+  private suspend fun sessionRequest(id: String,body: JSONObject?=null): JSONObject =
+    network.withLock {
+      if(body==null)cloudRequest("personal/retail/session?id=$id",token)
+      else cloudRequest("personal/retail/session",token,body,30000)
+    }
+  private fun applySession(context: Context,response: JSONObject) {
+    check(response.optInt("sessionVersion")>=1)
+    val canonical=response.optString("sessionId")
+    if(canonical.matches(Regex("[a-fA-F0-9-]{36}")) && canonical!=autoRetailSessionId) {
+      autoRetailSessionId=canonical
+      if(observingSessionId.isNotBlank())observingSessionId=canonical
+      prefs(context).edit().putString("autoRetailSessionId",canonical).apply()
+    }
+    recordRetailStatus(context,response)
+    val status=response.optString("status")
+    val stage=response.optString("stage")
+    val query=response.optString("query")
+    autoRetailChecked=response.optInt("catalogChecked").coerceIn(0,500)+response.optInt("currentChecked").coerceIn(0,20)
+    autoRetailPaid=(response.optInt("searches")+response.optInt("currentPaid")).coerceIn(0,16)
+    autoRetailAmazonPaid=response.optInt("amazonSearches")
+    autoRetailClearancePaid=response.optInt("clearanceSearches")
+    autoRetailHits=response.optInt("pricedHits").coerceAtLeast(0)
+    autoRetailFamilies=response.optInt("completed").coerceIn(0,40)
+    autoRetailFamilyLimit=response.optInt("familyLimit").coerceIn(0,40)
+    autoRetailSearchLimit=response.optInt("searchLimit").coerceIn(0,16)
+    val rows=response.optJSONArray("leads") ?: JSONArray()
+    val now=System.currentTimeMillis()
+    addAutoRetailLeads((0 until minOf(rows.length(),60)).mapNotNull { rows.optJSONObject(it)?.let { row -> CloudRetailLead.read(row,now) } })
+    if(response.optBoolean("stopRequested") && retailerPending(response))autoRetailStop=true
+    val label=when {
+      response.optBoolean("stopRequested") && retailerPending(response) -> "Stopping after current search"
+      status=="queued" && autoRetailFamilies==0 && stage=="queued" -> "Cloud scan accepted · waiting for scheduler"
+      status=="queued" -> "Continuing automatically in the cloud"
+      status=="running" && stage=="screening" -> "Checking Amazon products"
+      status=="running" && stage=="provider" -> "Searching retailers"
+      status=="running" && stage=="comparison" -> "Checking matches and profit"
+      status=="running" -> "Preparing next product family"
+      status=="complete" -> "Scan finished · ${autoRetailLeads.size} review comparisons"
+      status=="stopped" -> "Scan stopped"
+      status=="legacy_busy" -> "A previous retailer request is still active"
+      status=="expired" -> "Cloud scan expired before it could continue"
+      status=="interrupted" -> "Cloud scan interrupted; no paid retry"
+      else -> manualRetailStatus(status)
+    }
+    autoRetailMessage=label+if(retailerPending(response)&&query.isNotBlank())" · $query" else if(status=="complete"&&autoRetailLeads.isEmpty()&&response.optString("outcome").isNotBlank())" · "+manualRetailStatus(response.optString("outcome")) else ""
+  }
+  private suspend fun monitorRetailSession(context: Context,id: String,initial: JSONObject?=null) {
+    observingSessionId=id
+    var response=initial
+    var failures=0
+    val deadline=android.os.SystemClock.elapsedRealtime()+125L*60*1000
+    while(android.os.SystemClock.elapsedRealtime()<deadline){
+      try{
+        if(response==null)response=sessionRequest(autoRetailSessionId.ifBlank { id })
+        val current=checkNotNull(response)
+        applySession(context,current)
+        if(!retailerPending(current))return
+        if(autoRetailStop&&!current.optBoolean("stopRequested")) {
+          response=sessionRequest(autoRetailSessionId,JSONObject().put("action","stop").put("sessionId",autoRetailSessionId))
+          continue
+        }
+        failures=0
+        delay(8000L)
+        response=null
+      }catch(e:CancellationException){throw e}catch(e:Exception){
+        if(e is CloudRequestFailure&&e.status in listOf(400,401,403))throw e
+        response=null;failures++
+        if(failures>=3)throw e
+        autoRetailMessage="Connection interrupted · cloud scan continues; reconnecting"
+        delay(8000L)
+      }
+    }
+    autoRetailMessage="Cloud status check paused. Check pending search to reconnect."
+  }
   fun startAutoRetail(context: Context,plan: AutoRetailPlan,afterEbay: Boolean=false) {
-    if (autoRetailRunning || !connected || token.isBlank() ||
-      (continuousSnapshot?.retail?.automaticSearchVersion ?: 0)<3) return
-    if(retailStatusUnresolved && hasRetailRequest && !afterEbay) { checkLatestRetail(context);return }
-    lastRetailMode="auto";prefs(context).edit().putString("lastRetailMode","auto").apply()
-    autoRetailRunning=true;autoRetailStop=false;autoRetailAccountedId="";autoRetailChecked=0;autoRetailPaid=0;autoRetailAmazonPaid=0;autoRetailClearancePaid=0;autoRetailHits=0;autoRetailLeads=emptyList()
+    if(autoRetailRunning||!connected||token.isBlank()||(continuousSnapshot?.retail?.automaticSearchVersion ?: 0)<4)return
+    if(retailStatusUnresolved && hasRetailRequest && !afterEbay){checkLatestRetail(context);return}
+    autoRetailRunning=true;autoRetailStop=false;autoRetailChecked=0;autoRetailPaid=0;autoRetailAmazonPaid=0;autoRetailClearancePaid=0
+    autoRetailHits=0;autoRetailFamilies=0;autoRetailFamilyLimit=0;autoRetailSearchLimit=0;autoRetailLeads=emptyList()
     val app=context.applicationContext
-    autoRetailMessage=if(afterEbay) "Retailer scan queued after eBay scan" else "Preparing retailer search…"
+    val previousMode=lastRetailMode
+    autoRetailMessage=if(afterEbay)"Retailer scan starts after eBay" else "Preparing cloud scan…"
     scope.launch {
       var heldBusy=false
-      try {
+      try{
         if(afterEbay)while(ScanRuntime.scanning&&!autoRetailStop)delay(500)
         while(busy&&!autoRetailStop)delay(500)
-        if(autoRetailStop)return@launch
+        if(autoRetailStop){autoRetailMessage="Scan stopped";return@launch}
+        if(retailStatusUnresolved&&hasRetailRequest){autoRetailMessage="Check saved retailer request first";return@launch}
         busy=true;heldBusy=true
-        // After an app restart, resume an unresolved saved job instead of
-        // replacing its ID and spending a new request.
-        if(autoRetailLastId.isNotBlank()){
-          val previous=readRetailerJob(autoRetailLastId)
-          recordRetailStatus(app,previous)
-          if(retailerPending(previous)){
-            val resumed=waitRetailerJob(autoRetailLastId,null){if(!autoRetailStop)autoRetailMessage=it}
-            recordRetailStatus(app,resumed)
-            if(!retailerPending(resumed))accountRecoveredAutoRetail(resumed,autoRetailLastId)
-            autoRetailMessage=manualRetailStatus(resumed.optString("status"))+" · "+resumed.optString("query")
-            return@launch
-          }
+        val info=continuousSnapshot?.retail
+        val paidLimit=minOf(plan.webLimit,(info?.trialLimit ?: 200)-(info?.trialUsed ?: 0),(info?.dailyLimit ?: 16)-(info?.dailyUsed ?: 0)).coerceAtLeast(0)
+        if(paidLimit==0){autoRetailMessage="Shared retailer search limit reached";return@launch}
+        val familyCap=minOf(40,maxOf(plan.categories.size,paidLimit*3))
+        val batch=minOf(12,maxOf(1,(plan.limit+familyCap-1)/familyCap))
+        // Plan both lanes in advance. These are only local seed words, not
+        // provider calls. The Worker chooses the actual next family.
+        fun familyList(clearance:Boolean): JSONArray {
+          val set=linkedSetOf<String>()
+          repeat(familyCap){ nextAutoRetailQuery(app,plan,clearance)?.keyword?.take(180)?.let { set.add(it) } }
+          return JSONArray(set.toList())
         }
-        val initial=continuousSnapshot?.retail
-        val trialRoom=(initial?.trialLimit ?: 200)-(initial?.trialUsed ?: 0)
-        val todayRoom=(initial?.dailyLimit ?: 16)-(initial?.dailyUsed ?: 0)
-        val paidLimit=minOf(plan.webLimit,trialRoom,todayRoom).coerceAtLeast(0)
-        if(paidLimit==0){autoRetailMessage="Shared DataForSEO limit reached.";return@launch}
-        val familyCap=minOf(20,maxOf(plan.categories.size,paidLimit*3))
-        val batchSize=minOf(8,maxOf(1,(plan.limit+familyCap-1)/familyCap))
-        var families=0
-        var latestStatus=""
-        val rotationPrefs=discoveryPrefs(app)
-        val cycleLength=if(plan.direction=="Balanced Hybrid")2 else 4
-        val rotationKey=if(plan.direction=="Balanced Hybrid")"dfsBalancedPaidRotation" else "dfsHybridPaidRotation"
-        var slot=(rotationPrefs.getInt(rotationKey,0) and Int.MAX_VALUE)%cycleLength
-        var misses=0
-        val hybrid=plan.direction=="Hybrid"||plan.direction=="Balanced Hybrid"
-        val preflight=setOf("no_due_targets","no_buying_room","catalog_unconfirmed","catalog_or_eligibility_unconfirmed")
-        val terminal=setOf("budget_wait","provider_busy","manual_busy","queued","running","queue_expired","not_found","cost_changed","key_error","provider_limit",
-          "provider_error","catalog_wait","pricing_wait","pricing_or_fee_wait","fee_wait","error","not_configured","invalid_configuration","interrupted")
-        while(!autoRetailStop&&autoRetailPaid<paidLimit&&autoRetailChecked<plan.limit&&families<familyCap) {
-          val clearance=plan.direction=="Clearance-first" || hybrid&&(slot==cycleLength-1||misses>=2)
-          val mode=if(clearance)"automatic_retailer" else "automatic_first"
-          val query=nextAutoRetailQuery(app,plan,clearance)?:break
-          families++
-          autoRetailMessage="${if(clearance)"Clearance-first" else "Amazon-first"} · ${query.category} · ${query.keyword}"
-          val id=java.util.UUID.randomUUID().toString()
-          if(!prefs(app).edit().putString("autoRetailLastId",id).putBoolean("retailStatusUnresolved",true).commit()){
-            autoRetailMessage="Could not save request ID. No search sent.";return@launch
-          }
-          autoRetailLastId=id;retailStatusUnresolved=true
-          val filters=JSONObject(plan.filters.toString()).put("candidateLimit",minOf(batchSize,plan.limit-autoRetailChecked))
-          val body=JSONObject().put("requestId",id).put("mode",mode).put("query",query.keyword.take(180)).put("filters",filters).put("queue",true)
-          val response=waitRetailerJob(id,body){if(!autoRetailStop)autoRetailMessage=it}
-          val result=ManualRetailResult.read(response)
-          recordRetailStatus(app,response)
-          // A recovery alias may refer to a previous manual request. Never count
-          // another search as this batch or continue issuing paid queries.
-          if(response.optBoolean("recoveredLatest") || (result.mode.isNotBlank() && result.mode!=mode)){
-            autoRetailMessage="Recovered another saved request. Check status (free).";return@launch
-          }
-          if(retailerPending(response)){
-            autoRetailMessage=retailerStage(response)+" · "+result.query+". Check status (free)."
-            return@launch
-          }
-          autoRetailAccountedId=response.optString("requestId",id)
-          autoRetailChecked+=result.catalogChecked
-          autoRetailPaid+=result.searches
-          if(clearance)autoRetailClearancePaid+=result.searches else autoRetailAmazonPaid+=result.searches
-          if(result.searches>0){
-            misses=0
-            if(hybrid){slot=(slot+1)%cycleLength;rotationPrefs.edit().putInt(rotationKey,slot).apply()}
-          }else if(!clearance&&result.status in preflight)misses++
-          autoRetailHits+=result.pricedHits
-          addAutoRetailLeads(result.leads)
-          latestStatus=result.status
-          if(result.status in terminal){autoRetailMessage=manualRetailStatus(result.status);return@launch}
-          if(result.trialUsed!=null&&result.trialLimit!=null&&result.trialUsed>=result.trialLimit ||
-            result.dailyUsed!=null&&result.dailyLimit!=null&&result.dailyUsed>=result.dailyLimit)break
-          autoRetailMessage="${manualRetailStatus(result.status)} · family $families/$familyCap"
-          if(!autoRetailStop)delay(1500)
+        val amazon=if(plan.direction=="Clearance-first")JSONArray() else familyList(false)
+        val clearance=if(plan.direction=="Amazon-first")JSONArray() else familyList(true)
+        val id=java.util.UUID.randomUUID().toString()
+        val body=JSONObject().put("action","start").put("sessionId",id).put("direction",plan.direction)
+          .put("limit",plan.limit).put("webLimit",paidLimit).put("familyCap",familyCap).put("batch",batch)
+          .put("filters",plan.filters).put("amazon",amazon).put("clearance",clearance)
+        if(!prefs(app).edit().putString("autoRetailSessionId",id).putString("lastRetailMode","session").putBoolean("retailStatusUnresolved",true).commit()){
+          autoRetailMessage="Could not save scan ID. No request sent.";return@launch
         }
-        autoRetailMessage=if(autoRetailStop)"Retailer scan stopped." else "Retailer scan finished · ${autoRetailLeads.size} review leads" +
-          if(autoRetailLeads.isEmpty()&&latestStatus.isNotBlank())" · ${manualRetailStatus(latestStatus)}" else ""
-      }catch(e: CancellationException){throw e}catch(e: Exception){
+        autoRetailSessionId=id;lastRetailMode="session";retailStatusUnresolved=true
+        // Never retry the start POST. Recover the same ID if its response is lost.
+        val response=try{sessionRequest(id,body)}catch(e:CancellationException){throw e}catch(e:Exception){
+          if(e is CloudRequestFailure && e.status in listOf(400,401,403))throw e
+          sessionRequest(id)
+        }
+        if(response.optString("status")=="legacy_busy" && (autoRetailLastId.isNotBlank()||manualRetailId.isNotBlank())){
+          lastRetailMode=if(manualRetailId.isNotBlank()&&(previousMode=="manual"||autoRetailLastId.isBlank()))"manual" else "auto"
+          retailStatusUnresolved=true
+          prefs(app).edit().putString("lastRetailMode",lastRetailMode).putBoolean("retailStatusUnresolved",true).apply()
+          if(lastRetailMode=="manual")manualRetailMessage="Previous search still active. Check pending search." else autoRetailMessage="Previous search still active. Check pending search."
+          return@launch
+        }
+        monitorRetailSession(app,id,response)
+      }catch(e:CancellationException){throw e}catch(e:Exception){
         checkAuthentication(e)
-        autoRetailMessage=retailerFailure(e)+". Request may still be queued or running. Check status (free); no paid retry."
-      }finally {
-        try {
-          if(heldBusy)try{network.withLock{refreshLocked()}}catch(e: CancellationException){throw e}catch(_: Exception){}
-        }finally {
-          if(heldBusy)busy=false
-          if(autoRetailStop)autoRetailMessage=if(retailStatusUnresolved) "Stopped submitting searches; last cloud request may still finish." else "Retailer scan stopped."
-          autoRetailRunning=false;autoRetailStop=false
-        }
+        autoRetailMessage=retailerFailure(e)+". Saved cloud session may continue. Check pending search (free)."
+      }finally{
+        try{if(heldBusy)try{network.withLock{refreshLocked()}}catch(e:CancellationException){throw e}catch(_:Exception){}}
+        finally{if(heldBusy)busy=false;observingSessionId="";autoRetailRunning=false;autoRetailStop=false}
       }
+    }
+  }
+  fun checkRetailSession(context: Context) {
+    if(busy||autoRetailRunning||!connected||autoRetailSessionId.isBlank()||token.isBlank())return
+    val app=context.applicationContext
+    busy=true;autoRetailRunning=true;autoRetailStop=false;autoRetailMessage="Reconnecting to cloud scan…"
+    scope.launch {
+      try{
+        monitorRetailSession(app,autoRetailSessionId)
+        try{network.withLock{refreshLocked()}}catch(e:CancellationException){throw e}catch(_:Exception){}
+      }catch(e:CancellationException){throw e}catch(e:Exception){
+        checkAuthentication(e);autoRetailMessage=retailerFailure(e)+". Cloud scan may continue. Check pending search (free)."
+      }finally{busy=false;observingSessionId="";autoRetailRunning=false;autoRetailStop=false}
     }
   }
   private fun accountRecoveredAutoRetail(response: JSONObject,id: String){
@@ -7296,6 +7360,7 @@ private object CloudIntelligence {
     val settings = prefs(app)
     manualRetailId = settings.getString("manualRetailId","").orEmpty()
     autoRetailLastId = settings.getString("autoRetailLastId","").orEmpty()
+    autoRetailSessionId = settings.getString("autoRetailSessionId","").orEmpty()
     lastRetailMode = settings.getString("lastRetailMode",if (autoRetailLastId.isNotBlank()) "auto" else "manual").orEmpty()
     retailStatusUnresolved = hasRetailRequest && settings.getBoolean("retailStatusUnresolved",true)
     useCandidates = settings.getBoolean("useCandidates", true)
@@ -7314,6 +7379,7 @@ private object CloudIntelligence {
       } catch (e: CancellationException) { throw e }
       catch (e: Exception) { checkAuthentication(e); status = errorMessage(e) }
       finally { busy = false }
+      if(connected&&lastRetailMode=="session"&&autoRetailSessionId.isNotBlank()&&retailStatusUnresolved)checkRetailSession(app)
     }
   }
 
@@ -7512,8 +7578,8 @@ private object CloudIntelligence {
           if (token != secret) {
             ScanRuntime.scannerResults = ScanRuntime.scannerResults.map { it.copy(sellerEligibility = SellerEligibility()) }
             manualRetailId = ""; manualRetailResult = null; manualRetailMessage = ""
-            autoRetailLastId = ""; autoRetailLeads = emptyList(); autoRetailMessage = ""; lastRetailMode = ""; retailStatusUnresolved=false
-            prefs(app).edit().remove("manualRetailId").remove("autoRetailLastId").remove("lastRetailMode").remove("retailStatusUnresolved").apply()
+            autoRetailLastId = ""; autoRetailSessionId=""; autoRetailLeads = emptyList(); autoRetailMessage = ""; lastRetailMode = ""; retailStatusUnresolved=false; autoRetailFamilies=0; autoRetailFamilyLimit=0; autoRetailSearchLimit=0
+            prefs(app).edit().remove("manualRetailId").remove("autoRetailLastId").remove("autoRetailSessionId").remove("lastRetailMode").remove("retailStatusUnresolved").apply()
           }
           token = secret
           sellerCheckMessage = ""
@@ -7548,8 +7614,8 @@ private object CloudIntelligence {
           token = ""; connected = false; databaseOnly = false; replenishmentOnly = false; strategyOnly = false; profileDue = emptyMap()
           continuousSnapshot = null
           manualRetailId = ""; manualRetailResult = null; manualRetailMessage = ""
-          autoRetailLastId = ""; autoRetailLeads = emptyList(); autoRetailMessage = ""; lastRetailMode = ""; retailStatusUnresolved=false
-          prefs(context).edit().remove("manualRetailId").remove("autoRetailLastId").remove("lastRetailMode").remove("retailStatusUnresolved").apply()
+          autoRetailLastId = ""; autoRetailSessionId=""; autoRetailLeads = emptyList(); autoRetailMessage = ""; lastRetailMode = ""; retailStatusUnresolved=false; autoRetailFamilies=0; autoRetailFamilyLimit=0; autoRetailSearchLimit=0
+          prefs(context).edit().remove("manualRetailId").remove("autoRetailLastId").remove("autoRetailSessionId").remove("lastRetailMode").remove("retailStatusUnresolved").apply()
           databaseVersion = 0; feedbackRows = emptyMap(); feedbackStatus = ""; learningSummary = ""; outcomeSummary = ""; productCount = null; budgetText = ""
           sellerEligibilityVersion = 0; sellerEligibilityConfigured = false; sellerEligibilitySummary = ""; sellerCheckMessage = ""
           ScanRuntime.scannerResults = ScanRuntime.scannerResults.map { it.copy(sellerEligibility = SellerEligibility()) }
@@ -16090,7 +16156,7 @@ class MainActivity : ComponentActivity() {
                                 retailerWebLimit=it.toInt();prefs.edit().putInt("retailerWebLimit",retailerWebLimit).apply()
                               },label={"Up to $it web searches"},enabled=!scanning)
                             }
-                            HelpTip("Retailer request limit","Paid web searches use the shared 200-request trial and 16-per-day limit. One cloud request at a time. Keep the app open to continue to the next request. Check status is free and does not repeat paid searches.")
+                            HelpTip("Retailer request limit","Paid web searches use the shared 200-request trial and 16-per-day limit. The whole scan runs in the cloud, even when your phone disconnects. The Worker processes bounded product families until the selected limit, Stop, or a provider error. Check status is free.")
                           }
                           if(retailOnly) CompactCheck("Currently profitable",showCurrentOpportunity,{showCurrentOpportunity=it},!scanning)
                           else HorizontalDivider()
@@ -16148,7 +16214,7 @@ class MainActivity : ComponentActivity() {
                   Button(
                     onClick = {
                       if (scanning) {
-                        if(CloudIntelligence.autoRetailRunning)CloudIntelligence.requestAutoRetailStop()
+                        if(CloudIntelligence.autoRetailRunning)CloudIntelligence.requestAutoRetailStop(context)
                         if(ScanRuntime.scanning)ScanRuntime.requestStop()
                       } else if(sourcingEngine!="eBay" && CloudIntelligence.retailStatusUnresolved && CloudIntelligence.hasRetailRequest) {
                         CloudIntelligence.checkLatestRetail(context)
@@ -16186,8 +16252,8 @@ class MainActivity : ComponentActivity() {
                               CloudIntelligence.startManualRetail(context,manualRetailMode,raw.take(180))
                             }
                           }
-                        }else if(sourcingEngine!="eBay" && (!CloudIntelligence.connected || (CloudIntelligence.continuousSnapshot?.retail?.automaticSearchVersion ?: 0)<3)){
-                          ScanRuntime.searchMessage="Refresh the connected cloud database after deploying automatic DataForSEO scanning."
+                        }else if(sourcingEngine!="eBay" && (!CloudIntelligence.connected || (CloudIntelligence.continuousSnapshot?.retail?.automaticSearchVersion ?: 0)<4)){
+                          ScanRuntime.searchMessage="Deploy the cloud-session Worker and sync the connected database."
                         }else if(sourcingEngine!="eBay" && (!mode || cloudOnly || retailPlan==null)){
                           ScanRuntime.searchMessage="Open Scan options: select categories, enable Currently profitable, and check profit/cost settings."
                         }else if(sourcingEngine=="DataForSEO" && retailPlan!=null){
@@ -16301,11 +16367,15 @@ class MainActivity : ComponentActivity() {
                     Row(verticalAlignment=Alignment.CenterVertically) {
                       Text(retailMessage.ifBlank { if(cloud.retailStatusUnresolved) "Check saved request before starting another." else "Saved retailer search available" },style=MaterialTheme.typography.bodySmall,
                         color=MaterialTheme.colorScheme.primary,modifier=Modifier.weight(1f))
-                      HelpTip("Retailer search status","Queued means saved in the cloud, waiting for its next scheduled run; no result yet. Running means checking products or waiting for the provider. Connection errors do not mean zero deals. Check status retrieves the same request without submitting another paid search.")
+                      HelpTip("Retailer search status","A cloud scan automatically advances across scheduled runs. Product families and checks update as the Worker completes them. Connection errors do not mean zero deals. Check pending search reconnects to the same session without a paid retry. Stop asks the cloud to finish the current search and not start another.")
                     }
                     val paid=if(manualLatest) manualResult?.searches ?: 0 else cloud.autoRetailPaid
                     val hits=if(manualLatest) manualResult?.pricedHits ?: 0 else cloud.autoRetailHits
-                    if(!cloud.retailStatusUnresolved || paid>0 || hits>0) Text("$paid web searches · $hits priced hits",style=MaterialTheme.typography.labelSmall)
+                    if(cloud.lastRetailMode=="session" && cloud.autoRetailFamilyLimit>0) {
+                      Text("${cloud.autoRetailFamilies}/${cloud.autoRetailFamilyLimit} families · ${cloud.autoRetailChecked} product checks",
+                        style=MaterialTheme.typography.labelSmall)
+                      Text("$paid/${cloud.autoRetailSearchLimit} web searches · $hits priced hits",style=MaterialTheme.typography.labelSmall)
+                    }else if(!cloud.retailStatusUnresolved || paid>0 || hits>0) Text("$paid web searches · $hits priced hits",style=MaterialTheme.typography.labelSmall)
                     if(cloud.hasRetailRequest && !scanning && !(sourcingEngine!="eBay" && cloud.retailStatusUnresolved)) TextButton(onClick={cloud.checkLatestRetail(context)},enabled=cloud.connected&&!cloud.busy) { Text("Check status (free)") }
                   }
                   Row(verticalAlignment=Alignment.CenterVertically) {
@@ -16505,7 +16575,7 @@ class MainActivity : ComponentActivity() {
                     }
                   }
                   if (resultsExpanded && shownAsins.isEmpty() && (resultSource=="eBay" || research.isEmpty())) {
-                    Text(if (scanning) "Waiting for matches…" else "No qualifying comparisons to display.", style = MaterialTheme.typography.bodySmall)
+                    Text(if (scanning || cloud.retailStatusUnresolved && resultSource!="eBay") "Waiting for matches…" else "No qualifying comparisons to display.", style = MaterialTheme.typography.bodySmall)
                   }
                   HorizontalDivider()
                   Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
