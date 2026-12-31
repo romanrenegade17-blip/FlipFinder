@@ -6567,8 +6567,6 @@ private fun ManualRetailComparisonCard(lead: CloudRetailLead) {
       Text(String.format(Locale.US,"Margin %.1f%%  ·  ROI %.1f%%",margin,roi),
         style=MaterialTheme.typography.bodySmall)
       if (lead.shipping == null) Text("Upper-bound estimate before unknown shipping.",style=MaterialTheme.typography.labelSmall,color=reviewColor)
-      if(lead.method=="automatic_amazon_first"||lead.method=="automatic_retailer_first")
-        Text(if(lead.method=="automatic_retailer_first")"Discovered via clearance-first" else "Discovered via Amazon-first",style=MaterialTheme.typography.labelSmall)
       HorizontalDivider()
       Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(10.dp)) {
         Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(3.dp)) {
@@ -6592,6 +6590,7 @@ private fun ManualRetailComparisonCard(lead: CloudRetailLead) {
       },style=MaterialTheme.typography.labelSmall,color=reviewColor)
       CompactHeader("Costs & verification",expanded,{expanded = !expanded})
       if (expanded) {
+        Text("Retailer search · "+manualRetailStatus(lead.method),style=MaterialTheme.typography.labelSmall)
         MetricLine("Retail price",money(lead.item/100.0))
         MetricLine("Shipping",lead.shipping?.let { money(it/100.0) } ?: "Unknown")
         MetricLine("FBA fees",money(lead.fees/100.0))
@@ -6599,82 +6598,6 @@ private fun ManualRetailComparisonCard(lead: CloudRetailLead) {
         MetricLine("Purchase-cost buffer",money(lead.buffer/100.0))
         MetricLine("Potential profit",money(lead.potential/100.0),true,reviewColor)
         Text("ROI uses purchase, prep/inbound, buffer and known shipping. Confirm exact sealed pack, seller, stock, final checkout cost and FBA eligibility before purchase.",style=MaterialTheme.typography.labelSmall)
-      }
-    }
-  }
-}
-
-@Composable
-private fun ManualRetailPanel(scanning: Boolean) {
-  val context = LocalContext.current
-  val cloud = CloudIntelligence
-  val retail = cloud.continuousSnapshot?.retail
-  val available = cloud.connected && retail != null && retail.provider == "dataforseo" && retail.enabled && retail.manualSearchVersion >= 1
-  val result = cloud.manualRetailResult
-  var expanded by rememberSaveable { mutableStateOf(false) }
-  var mode by rememberSaveable { mutableStateOf("keyword") }
-  var query by rememberSaveable { mutableStateOf("") }
-  var hitsExpanded by rememberSaveable { mutableStateOf(false) }
-  var currentTime by remember { mutableStateOf(System.currentTimeMillis()) }
-  LaunchedEffect(Unit) { while (true) { currentTime = System.currentTimeMillis(); delay(15000L) } }
-  val trialUsed = retail?.trialUsed ?: result?.trialUsed
-  val trialLimit = retail?.trialLimit ?: result?.trialLimit
-  val dailyUsed = retail?.dailyUsed ?: result?.dailyUsed
-  val dailyLimit = retail?.dailyLimit ?: result?.dailyLimit
-  val budgetAvailable = (trialUsed == null || trialLimit == null || trialUsed < trialLimit) &&
-    (dailyUsed == null || dailyLimit == null || dailyUsed < dailyLimit)
-  val enabled = available && !scanning && !cloud.busy
-  val valid = if (mode == "amazon_first") cloudValidAsin(query.trim().uppercase(Locale.US)) else query.trim().isNotEmpty()
-  val leads = result?.leads.orEmpty().filter { it.expires > currentTime }
-  FinderCard(Modifier.fillMaxWidth()) {
-    Column(Modifier.padding(horizontal=10.dp,vertical=4.dp),verticalArrangement=Arrangement.spacedBy(5.dp)) {
-      CompactHeader("DataForSEO · Retailer scanner",expanded,{expanded = !expanded},
-        if (cloud.manualRetailRunning) "Searching" else if (leads.isNotEmpty()) "${leads.size} review" else if (available) "Manual" else "Unavailable")
-      if (expanded) {
-        if (!available) Text("Connect the cloud database and refresh after deploying the DataForSEO manual-search Worker.",style=MaterialTheme.typography.bodySmall)
-        else {
-          if (trialUsed != null && trialLimit != null) Text("Shared trial: $trialUsed/$trialLimit requests" +
-            if (dailyUsed != null && dailyLimit != null) " · Today $dailyUsed/$dailyLimit" else "",style=MaterialTheme.typography.labelSmall)
-          CompactDropdown(mode,listOf("keyword","amazon_first","retailer_first"),{ mode = it; query = "" },
-            label={ when(it) { "amazon_first" -> "Amazon-first (ASIN)"; "retailer_first" -> "Retailer-first (clearance)"; else -> "Keyword search" } },
-            enabled=enabled)
-          OutlinedTextField(query,{ query = it.take(180) },modifier=Modifier.fillMaxWidth(),
-            label={Text(if (mode == "amazon_first") "Amazon ASIN" else "Product, model or keyword")},
-            singleLine=true,enabled=enabled,
-            trailingIcon={ if (query.isNotBlank()) IconButton(onClick={query=""},enabled=enabled){Icon(Icons.Filled.Close,contentDescription="Clear search")} })
-          Text("At most one paid web search per tap. Uses the shared trial budget; no automatic retry.",style=MaterialTheme.typography.labelSmall)
-          Button(onClick={cloud.startManualRetail(context,mode,query)},modifier=Modifier.fillMaxWidth(),
-            enabled=enabled && valid && budgetAvailable && (result?.status ?: "") !in listOf("running","queued")) { Text(if (cloud.manualRetailRunning) "Searching retailers…" else "Search retailers (1 request)") }
-          if (cloud.manualRetailId.isNotBlank()) OutlinedButton(onClick={cloud.checkManualRetail(context)},modifier=Modifier.fillMaxWidth(),
-            enabled=enabled) { Text("Check last search (free)") }
-          if (cloud.manualRetailMessage.isNotBlank()) Text(cloud.manualRetailMessage,style=MaterialTheme.typography.bodySmall)
-        }
-        if (result != null) {
-          if (result.query.isNotBlank()) Text(result.query,style=MaterialTheme.typography.titleSmall)
-          Text(manualRetailStatus(result.status),style=MaterialTheme.typography.titleSmall,color=MaterialTheme.colorScheme.primary)
-          Text("${result.searches} web searches · ${result.pricedHits} priced hits · ${leads.size} current review leads",style=MaterialTheme.typography.labelSmall)
-          result.minimumProfit?.let { Text("Minimum potential profit: ${money(it/100.0)}",style=MaterialTheme.typography.labelSmall) }
-          if (result.leads.isNotEmpty() && leads.isEmpty()) Text("Previous comparisons expired. Run a fresh search before buying.",style=MaterialTheme.typography.labelSmall)
-          for (lead in leads) ManualRetailComparisonCard(lead)
-          val researchFresh = result.observedAt > 0L && currentTime - result.observedAt < 86400000L
-          if (result.observedAt > 0L) Text("Search snapshot: " + DateTimeFormatter.ofPattern("MMM d · h:mm a",Locale.US)
-            .withZone(ZoneId.systemDefault()).format(Instant.ofEpochMilli(result.observedAt)),style=MaterialTheme.typography.labelSmall)
-          val research = result.hits.filter { it.reason != "review_lead" }
-          if (!researchFresh && research.isNotEmpty()) Text("Previous research prices expired. Verify current price at retailer.",style=MaterialTheme.typography.labelSmall)
-          if (research.isNotEmpty()) {
-            CompactHeader("Priced research hits",hitsExpanded,{hitsExpanded=!hitsExpanded},"${research.size}")
-            if (hitsExpanded) for (hit in research) {
-              FinderCard(Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(8.dp),verticalArrangement=Arrangement.spacedBy(2.dp)) {
-                  Text("${hit.retailer} · ${money(hit.cents/100.0)}",style=MaterialTheme.typography.titleSmall)
-                  Text(hit.title,style=MaterialTheme.typography.bodySmall)
-                  Text(manualRetailStatus(hit.reason),style=MaterialTheme.typography.labelSmall,color=Color(0xFFFFC653))
-                  ProductLink("Open retailer",hit.url)
-                }
-              }
-            }
-          }
-        }
       }
     }
   }
@@ -6722,32 +6645,6 @@ private fun nextAutoRetailQuery(context: Context,plan: AutoRetailPlan,retailerFi
   edit.apply()
   val term=if(retailerFirst)"${intents[intentCursor]} ${seed.term}" else seed.term
   return DiscoveryQuery(term,category,seed.categoryId)
-}
-
-@Composable
-private fun AutomaticRetailResultsPanel() {
-  val cloud=CloudIntelligence
-  if (!cloud.autoRetailRunning && cloud.autoRetailMessage.isBlank() && cloud.autoRetailLeads.isEmpty() && cloud.autoRetailLastId.isBlank()) return
-  var expanded by rememberSaveable { mutableStateOf(true) }
-  var now by remember { mutableStateOf(System.currentTimeMillis()) }
-  val leads=cloud.autoRetailLeads.filter { it.expires>now }
-  val context=LocalContext.current
-  LaunchedEffect(Unit) { while(true) { now=System.currentTimeMillis();delay(15000L) } }
-  FinderCard(Modifier.fillMaxWidth()) {
-    Column(Modifier.padding(horizontal=10.dp,vertical=4.dp),verticalArrangement=Arrangement.spacedBy(5.dp)) {
-      CompactHeader("Retailer search results",expanded,{expanded=!expanded},"${leads.size} review")
-      Text(cloud.autoRetailMessage.ifBlank { "Saved last request available for free recovery." },style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.primary)
-      Text("${cloud.autoRetailChecked} Amazon product checks · ${cloud.autoRetailPaid} web searches · ${cloud.autoRetailHits} priced hits",style=MaterialTheme.typography.labelSmall)
-      Text("Amazon-first: ${cloud.autoRetailAmazonPaid} · Clearance-first: ${cloud.autoRetailClearancePaid}",style=MaterialTheme.typography.labelSmall)
-      if (expanded) {
-        if (cloud.autoRetailLastId.isNotBlank() && !cloud.autoRetailRunning) OutlinedButton(
-          onClick={cloud.checkAutoRetailLast(context)},enabled=cloud.connected&&!cloud.busy&&!ScanRuntime.scanning,
-          modifier=Modifier.fillMaxWidth()) {Text("Check last retailer search (free)")}
-        if (leads.isNotEmpty()) Text("Retail prices are research estimates. No eBay listing or confirmed checkout quote.",style=MaterialTheme.typography.labelSmall,color=Color(0xFFFFC653))
-        for (lead in leads.sortedByDescending { it.potential }) ManualRetailComparisonCard(lead)
-      }
-    }
-  }
 }
 
 private data class CloudAutomationSnapshot(
@@ -6799,6 +6696,39 @@ private data class CloudAutomationSnapshot(
         CloudRetailSnapshot.read(scout.optJSONObject("retail"),now))
     }
   }
+}
+
+@Composable
+private fun FreshCloudQuoteCard(quote: CloudVerifiedRetailQuote) {
+  fun amount(cents: Long) = money(cents / 100.0)
+  fun time(ms: Long) = DateTimeFormatter.ofPattern("MMM d · h:mm a",Locale.US).withZone(ZoneId.systemDefault()).format(Instant.ofEpochMilli(ms))
+      FinderCard(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(8.dp),verticalArrangement=Arrangement.spacedBy(3.dp)) {
+          Text("eBay · Background quote · ${quote.asin}",style=MaterialTheme.typography.titleSmall,fontWeight=FontWeight.Bold)
+          if (quote.sourceAsin != quote.asin)
+            Text("Recovered from ASIN ${quote.sourceAsin}",style=MaterialTheme.typography.labelSmall)
+          Text("Estimated ${if (quote.packs > 1) "lot" else "net"} profit ${amount(quote.profit)}",
+            color=if (quote.eligibility=="clear") Color(0xFF4BD184) else Color(0xFFFFC653),
+            style=MaterialTheme.typography.titleMedium)
+          Text(if (quote.eligibility=="clear") "New-condition listing restriction check: clear"
+            else "Amazon approval required before buying/listing",
+            color=if (quote.eligibility=="clear") Color(0xFF4BD184) else Color(0xFFFFC653),
+            style=MaterialTheme.typography.bodySmall)
+          if (quote.packs > 1)
+            Text("${quote.packs} original retail packs · ${money(quote.profit / 100.0 / quote.packs)} profit per pack · ${money(quote.sale / 100.0 / quote.packs)} Amazon price per pack",
+              style=MaterialTheme.typography.labelSmall)
+          Text("eBay delivered ${amount(quote.landed)} · total revenue ${amount(quote.sale)} · estimated FBA fees ${amount(quote.fees)}",
+            style=MaterialTheme.typography.labelSmall)
+          Text("Prep/inbound ${amount(quote.prep)} · purchase buffer ${amount(quote.buffer)} · ZIP ${quote.zip}",
+            style=MaterialTheme.typography.labelSmall)
+          Text("Checked ${time(quote.checkedAt)} · refresh before purchase",
+            style=MaterialTheme.typography.labelSmall)
+          Row(horizontalArrangement=Arrangement.spacedBy(4.dp)) {
+            ProductLink("Open eBay",canonicalEbayUrl(quote.listingId))
+            ProductLink("Open Amazon","https://www.amazon.com/dp/${quote.asin}")
+          }
+        }
+      }
 }
 
 @Composable
@@ -6860,40 +6790,7 @@ private fun CloudAutomationPanel(snapshot: CloudAutomationSnapshot) {
       if (retail.dailyUsed != null && retail.dailyLimit != null)
         Text("Today: ${retail.dailyUsed}/${retail.dailyLimit} searches",style=MaterialTheme.typography.labelSmall)
     }
-    val leads = retail.leads.filter { it.expires > now }
-    if (leads.isNotEmpty()) {
-      Text("Retailer opportunities to review · ${leads.size}", color=MaterialTheme.colorScheme.primary,
-        style=MaterialTheme.typography.titleSmall)
-      Text("Search estimates only. Check retailer legitimacy, exact product, sealed packaging, seller, availability, checkout cost and FBA eligibility before purchase.",
-        style=MaterialTheme.typography.labelSmall,color=Color(0xFFFFC653))
-      for (lead in leads) {
-        FinderCard(Modifier.fillMaxWidth()) {
-          Column(Modifier.padding(8.dp),verticalArrangement=Arrangement.spacedBy(3.dp)) {
-            Text(lead.retailer,style=MaterialTheme.typography.titleSmall,fontWeight=FontWeight.Bold)
-            Text(lead.title,style=MaterialTheme.typography.bodyMedium)
-            Text("Amazon: ${lead.amazonTitle} · ${lead.asin}",style=MaterialTheme.typography.bodySmall)
-            Text("Potential net ${amount(lead.potential)}" + if (lead.shipping == null) " (before unknown shipping)" else " (estimated)",
-              color=Color(0xFFFFC653),style=MaterialTheme.typography.titleMedium)
-            Text("Retail ${amount(lead.item)} · shipping " + (lead.shipping?.let { amount(it) } ?: "unknown") +
-              " · Amazon ${amount(lead.sale)} · FBA fees ${amount(lead.fees)}",style=MaterialTheme.typography.labelSmall)
-            Text("Prep/inbound ${amount(lead.prep)} · purchase buffer ${amount(lead.buffer)}",
-              style=MaterialTheme.typography.labelSmall)
-            Text(when (lead.eligibility) {
-                "clear" -> "New-condition restriction check clear; FBA eligibility not confirmed"
-                "approval_required" -> "Amazon approval required before purchase/listing"
-                else -> "Amazon selling eligibility unknown"
-              },style=MaterialTheme.typography.bodySmall,color=Color(0xFFFFC653))
-            Text("${lane(lead.method)} retailer search · ${time(lead.observed)}",
-              style=MaterialTheme.typography.labelSmall)
-            Row(horizontalArrangement=Arrangement.spacedBy(4.dp)) {
-              ProductLink("Open retailer",lead.url)
-              ProductLink("Open Amazon","https://www.amazon.com/dp/${lead.asin}")
-            }
-          }
-        }
-      }
-    } else Text("Retailer discovery: ${state(retail.status)} · no current review leads",
-      style=MaterialTheme.typography.bodySmall)
+    Text("Retailer discovery: ${state(retail.status)} · ${retail.leads.count { it.expires > now }} current review leads",style=MaterialTheme.typography.bodySmall)
     if (retail.provider != "dataforseo")
       Text("Retailer searches: ${retail.used}/${retail.limit} this month",style=MaterialTheme.typography.labelSmall)
   }
@@ -6902,41 +6799,12 @@ private fun CloudAutomationPanel(snapshot: CloudAutomationSnapshot) {
   if (snapshot.verificationEnabled) {
     Text("Verification: ${state(snapshot.verificationStatus)} · ${time(snapshot.verificationFinished)}",
       style=MaterialTheme.typography.bodySmall)
-    Text("Fresh quotes shown: $clear clear · $approval approval required",
+    Text("Fresh cloud quotes: $clear clear · $approval approval required",
       color=MaterialTheme.colorScheme.primary,style=MaterialTheme.typography.titleSmall)
     if (active.isEmpty()) Text("No fresh qualifying cloud quotes. Discovery continues in the background.",
       style=MaterialTheme.typography.bodySmall)
-    for (quote in active) {
-      FinderCard(Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(8.dp),verticalArrangement=Arrangement.spacedBy(3.dp)) {
-          Text("ASIN ${quote.asin}",style=MaterialTheme.typography.titleSmall,fontWeight=FontWeight.Bold)
-          if (quote.sourceAsin != quote.asin)
-            Text("Recovered from ASIN ${quote.sourceAsin}",style=MaterialTheme.typography.labelSmall)
-          Text("Estimated ${if (quote.packs > 1) "lot" else "net"} profit ${amount(quote.profit)}",
-            color=if (quote.eligibility=="clear") Color(0xFF4BD184) else Color(0xFFFFC653),
-            style=MaterialTheme.typography.titleMedium)
-          Text(if (quote.eligibility=="clear") "New-condition listing restriction check: clear"
-            else "Amazon approval required before buying/listing",
-            color=if (quote.eligibility=="clear") Color(0xFF4BD184) else Color(0xFFFFC653),
-            style=MaterialTheme.typography.bodySmall)
-          if (quote.packs > 1)
-            Text("${quote.packs} original retail packs · ${money(quote.profit / 100.0 / quote.packs)} profit per pack · ${money(quote.sale / 100.0 / quote.packs)} Amazon price per pack",
-              style=MaterialTheme.typography.labelSmall)
-          Text("eBay delivered ${amount(quote.landed)} · total revenue ${amount(quote.sale)} · estimated FBA fees ${amount(quote.fees)}",
-            style=MaterialTheme.typography.labelSmall)
-          Text("Prep/inbound ${amount(quote.prep)} · purchase buffer ${amount(quote.buffer)} · ZIP ${quote.zip}",
-            style=MaterialTheme.typography.labelSmall)
-          Text("Checked ${time(quote.checkedAt)} · refresh before purchase",
-            style=MaterialTheme.typography.labelSmall)
-          Row(horizontalArrangement=Arrangement.spacedBy(4.dp)) {
-            ProductLink("Open eBay",canonicalEbayUrl(quote.listingId))
-            ProductLink("Open Amazon","https://www.amazon.com/dp/${quote.asin}")
-          }
-        }
-      }
-    }
     if (snapshot.currentClear+snapshot.currentApproval > active.size)
-      Text("Showing up to 20 fresh quotes from the most recent refresh.",style=MaterialTheme.typography.labelSmall)
+      Text("Search Results includes up to 20 fresh quotes from the most recent refresh.",style=MaterialTheme.typography.labelSmall)
     if (snapshot.recoveryEnabled) {
       CompactHeader("Previous opportunities",showHistory,{showHistory = !showHistory},"${history.size} shown")
       if (showHistory) {
@@ -7006,7 +6874,7 @@ private object CloudIntelligence {
   // scheduler, not by a long-lived phone HTTP request. Never retry POST.
   private fun retailerPending(response: JSONObject) =
     response.optString("status") in listOf("queued","running")
-  private fun retailerStage(response: JSONObject): String = when(response.optString("stage")){
+  private fun retailerStage(response: JSONObject): String = if(!retailerPending(response)) manualRetailStatus(response.optString("status")) else when(response.optString("stage")){
     "screening" -> "Checking Amazon catalog, live prices and fees"
     "provider" -> "Waiting for DataForSEO"
     "comparison" -> "Checking retail matches and profit"
@@ -7039,6 +6907,31 @@ private object CloudIntelligence {
     }
     return response
   }
+  private fun retailerFailure(e: Exception): String = when(e) {
+    is CloudRequestFailure -> "Cloud status unavailable (HTTP ${e.status})"
+    is java.net.SocketTimeoutException -> "Cloud status request timed out"
+    is java.net.UnknownHostException -> "Cannot reach the cloud server"
+    is IOException -> "Cloud connection or response error"
+    else -> "Could not read cloud status"
+  }
+  var lastRetailMode by mutableStateOf("")
+    private set
+  val hasRetailRequest: Boolean get() = autoRetailLastId.isNotBlank() || manualRetailId.isNotBlank()
+  var retailStatusUnresolved by mutableStateOf(false)
+    private set
+  private fun recordRetailStatus(context: Context,response: JSONObject) {
+    retailStatusUnresolved=retailerPending(response) || response.optString("status").isBlank()
+    prefs(context).edit().putBoolean("retailStatusUnresolved",retailStatusUnresolved).apply()
+  }
+  fun checkLatestRetail(context: Context) {
+    if (lastRetailMode == "manual" && manualRetailId.isNotBlank() || autoRetailLastId.isBlank()) checkManualRetail(context)
+    else checkAutoRetailLast(context)
+  }
+  fun clearRetailResults() {
+    if (busy || autoRetailRunning || manualRetailRunning) return
+    autoRetailLeads=emptyList()
+    manualRetailResult=null
+  }
   private var autoRetailAccountedId=""
   var autoRetailRunning by mutableStateOf(false)
     private set
@@ -7069,9 +6962,11 @@ private object CloudIntelligence {
   fun startAutoRetail(context: Context,plan: AutoRetailPlan,afterEbay: Boolean=false) {
     if (autoRetailRunning || !connected || token.isBlank() ||
       (continuousSnapshot?.retail?.automaticSearchVersion ?: 0)<3) return
+    if(retailStatusUnresolved && hasRetailRequest && !afterEbay) { checkLatestRetail(context);return }
+    lastRetailMode="auto";prefs(context).edit().putString("lastRetailMode","auto").apply()
     autoRetailRunning=true;autoRetailStop=false;autoRetailAccountedId="";autoRetailChecked=0;autoRetailPaid=0;autoRetailAmazonPaid=0;autoRetailClearancePaid=0;autoRetailHits=0;autoRetailLeads=emptyList()
     val app=context.applicationContext
-    autoRetailMessage=if(afterEbay) "Retailer scan queued after eBay scan" else "Preparing ${plan.direction} retailer scan…"
+    autoRetailMessage=if(afterEbay) "Retailer scan queued after eBay scan" else "Preparing retailer search…"
     scope.launch {
       var heldBusy=false
       try {
@@ -7083,8 +6978,10 @@ private object CloudIntelligence {
         // replacing its ID and spending a new request.
         if(autoRetailLastId.isNotBlank()){
           val previous=readRetailerJob(autoRetailLastId)
+          recordRetailStatus(app,previous)
           if(retailerPending(previous)){
             val resumed=waitRetailerJob(autoRetailLastId,null){if(!autoRetailStop)autoRetailMessage=it}
+            recordRetailStatus(app,resumed)
             if(!retailerPending(resumed))accountRecoveredAutoRetail(resumed,autoRetailLastId)
             autoRetailMessage=manualRetailStatus(resumed.optString("status"))+" · "+resumed.optString("query")
             return@launch
@@ -7115,21 +7012,22 @@ private object CloudIntelligence {
           families++
           autoRetailMessage="${if(clearance)"Clearance-first" else "Amazon-first"} · ${query.category} · ${query.keyword}"
           val id=java.util.UUID.randomUUID().toString()
-          if(!prefs(app).edit().putString("autoRetailLastId",id).commit()){
+          if(!prefs(app).edit().putString("autoRetailLastId",id).putBoolean("retailStatusUnresolved",true).commit()){
             autoRetailMessage="Could not save request ID. No search sent.";return@launch
           }
-          autoRetailLastId=id
+          autoRetailLastId=id;retailStatusUnresolved=true
           val filters=JSONObject(plan.filters.toString()).put("candidateLimit",minOf(batchSize,plan.limit-autoRetailChecked))
           val body=JSONObject().put("requestId",id).put("mode",mode).put("query",query.keyword.take(180)).put("filters",filters).put("queue",true)
           val response=waitRetailerJob(id,body){if(!autoRetailStop)autoRetailMessage=it}
           val result=ManualRetailResult.read(response)
+          recordRetailStatus(app,response)
           // A recovery alias may refer to a previous manual request. Never count
           // another search as this batch or continue issuing paid queries.
           if(response.optBoolean("recoveredLatest") || (result.mode.isNotBlank() && result.mode!=mode)){
-            autoRetailMessage="Another request is active. Check last retailer search (free).";return@launch
+            autoRetailMessage="Recovered another saved request. Check status (free).";return@launch
           }
           if(retailerPending(response)){
-            autoRetailMessage="Cloud job still pending. Check last retailer search (free); no retry."
+            autoRetailMessage=retailerStage(response)+" · "+result.query+". Check status (free)."
             return@launch
           }
           autoRetailAccountedId=response.optString("requestId",id)
@@ -7153,13 +7051,13 @@ private object CloudIntelligence {
           if(autoRetailLeads.isEmpty()&&latestStatus.isNotBlank())" · ${manualRetailStatus(latestStatus)}" else ""
       }catch(e: CancellationException){throw e}catch(e: Exception){
         checkAuthentication(e)
-        autoRetailMessage="Response unavailable. Check last retailer search (free); no automatic retry."
+        autoRetailMessage=retailerFailure(e)+". Request may still be queued or running. Check status (free); no paid retry."
       }finally {
         try {
           if(heldBusy)try{network.withLock{refreshLocked()}}catch(e: CancellationException){throw e}catch(_: Exception){}
         }finally {
           if(heldBusy)busy=false
-          if(autoRetailStop)autoRetailMessage="Retailer scan stopped."
+          if(autoRetailStop)autoRetailMessage=if(retailStatusUnresolved) "Stopped submitting searches; last cloud request may still finish." else "Retailer scan stopped."
           autoRetailRunning=false;autoRetailStop=false
         }
       }
@@ -7167,7 +7065,8 @@ private object CloudIntelligence {
   }
   private fun accountRecoveredAutoRetail(response: JSONObject,id: String){
     val result=ManualRetailResult.read(response)
-    if(retailerPending(response)||result.mode !in listOf("automatic_first","automatic_retailer"))return
+    if(retailerPending(response))return
+    if(result.mode !in listOf("automatic_first","automatic_retailer")) { addAutoRetailLeads(result.leads);return }
     val canonical=response.optString("requestId",id)
     if(autoRetailAccountedId!=canonical){
       autoRetailAccountedId=canonical
@@ -7185,11 +7084,12 @@ private object CloudIntelligence {
       try{
         val response=readRetailerJob(autoRetailLastId)
         val result=ManualRetailResult.read(response)
+        recordRetailStatus(context,response)
         accountRecoveredAutoRetail(response,autoRetailLastId)
         autoRetailMessage=retailerStage(response)+if(result.query.isNotBlank())" · ${result.query}" else ""
         try{network.withLock{refreshLocked()}}catch(e:CancellationException){throw e}catch(_:Exception){}
       }catch(e:CancellationException){throw e}catch(e:Exception){
-        checkAuthentication(e);autoRetailMessage="Saved response unavailable."
+        checkAuthentication(e);autoRetailMessage=retailerFailure(e)+". Check status (free)."
       }finally{busy=false}
     }
   }
@@ -7205,12 +7105,18 @@ private object CloudIntelligence {
 
   fun startManualRetail(context: Context,mode: String,query: String) {
     if (busy || !connected || token.isBlank() || (continuousSnapshot?.retail?.manualSearchVersion ?: 0) < 1) return
+    if (retailStatusUnresolved && hasRetailRequest) {
+      checkLatestRetail(context)
+      return
+    }
+    lastRetailMode="manual";prefs(context).edit().putString("lastRetailMode","manual").apply()
     val id = java.util.UUID.randomUUID().toString()
-    if (!prefs(context).edit().putString("manualRetailId",id).commit()) {
+    if (!prefs(context).edit().putString("manualRetailId",id).putBoolean("retailStatusUnresolved",true).commit()) {
       manualRetailMessage = "Could not save request ID. No search sent."
       return
     }
     manualRetailId = id
+    retailStatusUnresolved=true
     manualRetailResult = null
     performManualRetail(context,id,JSONObject().put("requestId",id).put("mode",mode).put("query",query.trim()).put("queue",(continuousSnapshot?.retail?.manualSearchVersion ?: 0)>=5))
   }
@@ -7230,18 +7136,19 @@ private object CloudIntelligence {
           else network.withLock{cloudRequest("personal/retail/manual",token,body,420000)}
         network.withLock {
           manualRetailResult = ManualRetailResult.read(response)
+          recordRetailStatus(context,response)
           val recoveredId=response.optString("requestId")
           if (recoveredId.matches(Regex("[a-fA-F0-9-]{36}"))) {
             manualRetailId=recoveredId; prefs(context).edit().putString("manualRetailId",recoveredId).apply()
           }
-          manualRetailMessage = if(retailerPending(response))retailerStage(response) else ""
+          manualRetailMessage = retailerStage(response)+response.optString("query").takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
           // Refresh usage/status without replacing the manual response or reissuing a search.
           try { refreshLocked() } catch (e: CancellationException) { throw e } catch (_: Exception) {}
         }
       } catch (e: CancellationException) { throw e }
       catch (e: Exception) {
         checkAuthentication(e)
-        manualRetailMessage = "Response unavailable. Use Check last search (free) before starting another. No automatic retry."
+        manualRetailMessage = retailerFailure(e)+". Request may still be queued or running. Check status (free)."
       } finally {
         manualRetailRunning = false
         busy = false
@@ -7389,6 +7296,8 @@ private object CloudIntelligence {
     val settings = prefs(app)
     manualRetailId = settings.getString("manualRetailId","").orEmpty()
     autoRetailLastId = settings.getString("autoRetailLastId","").orEmpty()
+    lastRetailMode = settings.getString("lastRetailMode",if (autoRetailLastId.isNotBlank()) "auto" else "manual").orEmpty()
+    retailStatusUnresolved = hasRetailRequest && settings.getBoolean("retailStatusUnresolved",true)
     useCandidates = settings.getBoolean("useCandidates", true)
     autoDiscover = settings.getBoolean("autoDiscover", false)
     discoveryStrategy = settings.getString("discoveryStrategy", "auto")?.takeIf { it in cloudDiscoveryLabels } ?: "auto"
@@ -7603,8 +7512,8 @@ private object CloudIntelligence {
           if (token != secret) {
             ScanRuntime.scannerResults = ScanRuntime.scannerResults.map { it.copy(sellerEligibility = SellerEligibility()) }
             manualRetailId = ""; manualRetailResult = null; manualRetailMessage = ""
-            autoRetailLastId = ""; autoRetailLeads = emptyList(); autoRetailMessage = ""
-            prefs(app).edit().remove("manualRetailId").remove("autoRetailLastId").apply()
+            autoRetailLastId = ""; autoRetailLeads = emptyList(); autoRetailMessage = ""; lastRetailMode = ""; retailStatusUnresolved=false
+            prefs(app).edit().remove("manualRetailId").remove("autoRetailLastId").remove("lastRetailMode").remove("retailStatusUnresolved").apply()
           }
           token = secret
           sellerCheckMessage = ""
@@ -7639,8 +7548,8 @@ private object CloudIntelligence {
           token = ""; connected = false; databaseOnly = false; replenishmentOnly = false; strategyOnly = false; profileDue = emptyMap()
           continuousSnapshot = null
           manualRetailId = ""; manualRetailResult = null; manualRetailMessage = ""
-          autoRetailLastId = ""; autoRetailLeads = emptyList(); autoRetailMessage = ""
-          prefs(context).edit().remove("manualRetailId").remove("autoRetailLastId").apply()
+          autoRetailLastId = ""; autoRetailLeads = emptyList(); autoRetailMessage = ""; lastRetailMode = ""; retailStatusUnresolved=false
+          prefs(context).edit().remove("manualRetailId").remove("autoRetailLastId").remove("lastRetailMode").remove("retailStatusUnresolved").apply()
           databaseVersion = 0; feedbackRows = emptyMap(); feedbackStatus = ""; learningSummary = ""; outcomeSummary = ""; productCount = null; budgetText = ""
           sellerEligibilityVersion = 0; sellerEligibilityConfigured = false; sellerEligibilitySummary = ""; sellerCheckMessage = ""
           ScanRuntime.scannerResults = ScanRuntime.scannerResults.map { it.copy(sellerEligibility = SellerEligibility()) }
@@ -8043,12 +7952,11 @@ private fun CloudIntelligencePanel(scanning: Boolean, compatible: Boolean) {
   var feedbackPage by remember { mutableStateOf(0) }
   var eligibilityExpanded by remember { mutableStateOf(false) }
   var eligibilityAsin by remember { mutableStateOf("") }
-  LaunchedEffect(Unit) { CloudIntelligence.restore(context) }
   val cloud = CloudIntelligence
   val enabled = !scanning && !cloud.busy
   FinderCard(Modifier.fillMaxWidth()) {
     Column(Modifier.padding(horizontal = 10.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-      CompactHeader("Cloud scanner & database", expanded, { expanded = !expanded },
+      CompactHeader("Cloud & database", expanded, { expanded = !expanded },
         if (cloud.connected) "${cloud.productCount ?: 0} products" else "Not connected")
       if (cloud.connected) Text(
         if (cloud.strategyOnly) "${cloudDiscoveryLabels[cloud.discoveryStrategy]} only" else if (cloud.replenishmentOnly) "Replenishment scan selected" else if (cloud.databaseOnly) "Database-only scan selected" else if (cloud.pendingCount > 0) "${cloud.pendingCount} outcomes pending sync" else cloud.continuousSnapshot?.let { if (!it.enabled) "Cloud discovery disabled" else "${it.currentClear} clear · ${it.currentApproval} approval at last refresh" } ?: "Database connected",
@@ -15327,8 +15235,17 @@ class MainActivity : ComponentActivity() {
         var retailerWebLimit by remember { mutableStateOf(prefs.getInt("retailerWebLimit",4).takeIf { it in listOf(1,2,3,4,5,8,16) } ?: 4) }
         val retailerDirections=listOf("Hybrid","Balanced Hybrid","Amazon-first","Clearance-first")
         var retailerDirection by remember { mutableStateOf(setting("retailerDirection","Hybrid").takeIf { it in retailerDirections } ?: "Hybrid") }
+        var manualRetailMode by remember { mutableStateOf(setting("manualRetailMode","keyword").takeIf { it in listOf("keyword","amazon_first","retailer_first") } ?: "keyword") }
+        val retailOnly = sourcingEngine == "DataForSEO"
+        val targetedRetail = retailOnly && !automaticMode
         val ebayScanning = ScanRuntime.scanning
-        val scanning = ebayScanning || CloudIntelligence.autoRetailRunning
+        val scanning = ebayScanning || CloudIntelligence.autoRetailRunning || CloudIntelligence.manualRetailRunning
+        LaunchedEffect(Unit) { CloudIntelligence.restore(context) }
+        var resultSource by rememberSaveable { mutableStateOf("All") }
+        var retailDisplayLimit by remember { mutableStateOf(RESULT_DISPLAY_STEP) }
+        var showResearchHits by rememberSaveable { mutableStateOf(false) }
+        var resultNow by remember { mutableStateOf(System.currentTimeMillis()) }
+        LaunchedEffect(Unit) { while (true) { resultNow=System.currentTimeMillis(); delay(15000L) } }
         val stopRequested = (ebayScanning && ScanRuntime.stopRequested) || CloudIntelligence.autoRetailStop
         val networkPaused = ScanRuntime.networkPaused
         val searchMessage = ScanRuntime.searchMessage
@@ -15413,6 +15330,7 @@ class MainActivity : ComponentActivity() {
         }
         var scannerSortDescending by remember { mutableStateOf(prefs.getBoolean("scannerSortDescending", true)) }
         var sortMenuExpanded by remember { mutableStateOf(false) }
+        var scanOptionsExpanded by rememberSaveable { mutableStateOf(false) }
         var categoriesExpanded by remember { mutableStateOf(false) }
         var filtersExpanded by remember { mutableStateOf(false) }
         var scanRulesExpanded by remember { mutableStateOf(false) }
@@ -15613,6 +15531,10 @@ class MainActivity : ComponentActivity() {
         var presetError by remember { mutableStateOf("") }
         fun capturePreset(): JSONObject = JSONObject()
             .put("automaticMode", automaticMode)
+            .put("sourcingEngine",sourcingEngine)
+            .put("retailerDirection",retailerDirection)
+            .put("retailerWebLimit",retailerWebLimit)
+            .put("manualRetailMode",manualRetailMode)
             .put("amazonFirst", amazonFirst)
             .put("hybridDiscovery", hybridDiscovery)
             .put("marketSweepV1", marketSweep)
@@ -15656,6 +15578,14 @@ class MainActivity : ComponentActivity() {
         fun applyPreset(preset: SearchPreset) {
           val value = preset.settings
           automaticMode = value.optBoolean("automaticMode", automaticMode)
+          sourcingEngine=value.optString("sourcingEngine","eBay").takeIf { it in listOf("eBay","DataForSEO","Both") } ?: "eBay"
+          retailerDirection=value.optString("retailerDirection","Hybrid").takeIf { it in retailerDirections } ?: "Hybrid"
+          retailerWebLimit=value.optInt("retailerWebLimit",4).takeIf { it in listOf(1,2,3,4,5,8,16) } ?: 4
+          manualRetailMode=value.optString("manualRetailMode","keyword").takeIf { it in listOf("keyword","amazon_first","retailer_first") } ?: "keyword"
+          if(sourcingEngine=="Both")automaticMode=true
+          if(sourcingEngine!="eBay")CloudIntelligence.updateDatabaseOnlyMode(false)
+          prefs.edit().putString("sourcingEngine",sourcingEngine).putString("retailerDirection",retailerDirection)
+            .putInt("retailerWebLimit",retailerWebLimit).putString("manualRetailMode",manualRetailMode).apply()
           amazonFirst = value.optBoolean("amazonFirst", amazonFirst)
           hybridDiscovery = value.optBoolean("hybridDiscovery", hybridDiscovery)
           marketSweep = value.optBoolean("marketSweepV1", false)
@@ -15721,7 +15651,15 @@ class MainActivity : ComponentActivity() {
           presetError = ""
         }
         val activePreset = presets.firstOrNull { it.id == activePresetId }
-        val presetModified = activePreset != null && activePreset.settings.toString() != capturePreset().toString()
+        val presetModified = activePreset?.let { preset ->
+          val base=JSONObject(preset.settings.toString())
+          if(!base.has("sourcingEngine"))base.put("sourcingEngine","eBay")
+          if(!base.has("retailerDirection"))base.put("retailerDirection","Hybrid")
+          if(!base.has("retailerWebLimit"))base.put("retailerWebLimit",4)
+          if(!base.has("manualRetailMode"))base.put("manualRetailMode","keyword")
+          val current=capturePreset()
+          current.keys().asSequence().any { base.opt(it)?.toString()!=current.opt(it)?.toString() }
+        } ?: false
 
         // Bulk entry
         var bulkText by remember { mutableStateOf("") }
@@ -15812,7 +15750,7 @@ class MainActivity : ComponentActivity() {
         }
 
         val wideHybridSelected = amazonFirst && hybridDiscovery && automaticMode && includeQuantityMatches && adaptiveDiscovery
-        val allowedScanSizes = if (sourcingEngine=="DataForSEO") hybridScanSizes else if (valueFirst) listOf(100, 200, 300, 500) else if (wideHybridSelected) hybridScanSizes else scanSizes
+        val allowedScanSizes = if (sourcingEngine=="DataForSEO") scanSizes.filter { it<=500 } else if (valueFirst) listOf(100, 200, 300, 500) else if (wideHybridSelected) hybridScanSizes else scanSizes
         val effectiveScanLimit = scanLimit.takeIf { it in allowedScanSizes } ?: scanSizes.last()
         val currentCriteria = ResultCriteria(useBuyingPriceRange, ebayPriceRange, useMinimumProfit, minimumScannerProfit,
           useMinimumMargin, minimumScannerMargin, requireBothFilters, matchPriorityFilter, includeQuantityMatches,
@@ -15923,30 +15861,19 @@ class MainActivity : ComponentActivity() {
                       DropdownMenuItem(text = { Text("Manage presets") }, onClick = { presetMenu = false; managePresets = true })
                     }
                   }
-                  Text("Sourcing engine",style=MaterialTheme.typography.labelMedium)
-                  CompactDropdown(sourcingEngine,listOf("eBay","DataForSEO","Both"),{
-                    sourcingEngine=it; prefs.edit().putString("sourcingEngine",it).apply()
-                    if(it!="eBay"){
-                      automaticMode=true
-                      CloudIntelligence.updateDatabaseOnlyMode(false)
+                  Row(verticalAlignment=Alignment.CenterVertically) {
+                    Box(Modifier.weight(1f)) {
+                      CompactDropdown(sourcingEngine,listOf("eBay","DataForSEO","Both"),{
+                        sourcingEngine=it; prefs.edit().putString("sourcingEngine",it).apply()
+                        if(it=="Both")automaticMode=true
+                        if(it=="eBay" && !automaticMode && (hybridDiscovery || valueFirst)) {
+                          amazonFirst=true;hybridDiscovery=false;marketSweep=false;valueFirst=false
+                        }
+                        if(it!="eBay")CloudIntelligence.updateDatabaseOnlyMode(false)
+                        resultSource="All"
+                      },label={ when(it) { "eBay" -> if(CloudIntelligence.databaseOnly) "Buy from eBay · Database only" else "Buy from eBay"; "DataForSEO" -> "Buy from online retailers"; else -> "Buy from all sources" } },enabled=!scanning)
                     }
-                  },enabled=!scanning)
-                  if(sourcingEngine!="eBay"){
-                    Text("Retailer discovery direction",style=MaterialTheme.typography.labelMedium)
-                    CompactDropdown(retailerDirection,retailerDirections,{
-                      retailerDirection=it;prefs.edit().putString("retailerDirection",it).apply()
-                    },enabled=!scanning)
-                    Text(when(retailerDirection){
-                      "Balanced Hybrid" -> "50% Amazon-led / 50% clearance-led"
-                      "Hybrid" -> "75% Amazon-led / 25% clearance-led"
-                      "Clearance-first" -> "Clearance, liquidation, closeouts, overstock and sales"
-                      else -> "Screen Amazon products before searching retailers"
-                    },style=MaterialTheme.typography.labelSmall)
-                    Text("Paid web searches per scan",style=MaterialTheme.typography.labelMedium)
-                    CompactDropdown(retailerWebLimit.toString(),listOf("1","2","3","4","5","8","16"),{
-                      retailerWebLimit=it.toInt();prefs.edit().putInt("retailerWebLimit",retailerWebLimit).apply()
-                    },enabled=!scanning)
-                    Text("Paid searches share the trial and daily limits. The current request runs in the cloud. Keep FlipFinder open to continue the scan through more requests.",style=MaterialTheme.typography.labelSmall)
+                    HelpTip("Where to buy","Every search compares the buying source with Amazon. Online retailers uses DataForSEO, including clearance, liquidation, closeouts and overstock. All sources runs eBay and online retailers in sequence (automatic only). Advanced settings controls discovery strategy and the paid search allowance.")
                   }
                   Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
                     RadioButton(automaticMode, { automaticMode = true }, enabled = !scanning)
@@ -15956,14 +15883,23 @@ class MainActivity : ComponentActivity() {
                       automaticMode = false
                       // Hybrid is automatic. The keyword path remains available
                       // via Amazon-first, with its exact ASIN search support.
-                      if (hybridDiscovery || valueFirst) { amazonFirst = true; hybridDiscovery = false; marketSweep = false; valueFirst = false }
-                    }, enabled = !scanning && sourcingEngine == "eBay")
-                    Text("Keyword")
+                      if (sourcingEngine=="eBay" && (hybridDiscovery || valueFirst)) { amazonFirst = true; hybridDiscovery = false; marketSweep = false; valueFirst = false }
+                    }, enabled = !scanning && sourcingEngine != "Both")
+                    Text("Product search")
                   }
                   val direction = if (amazonFirst && valueFirst) "Value-First" else if (amazonFirst && hybridDiscovery && marketSweep) "Market Sweep" else if (amazonFirst && hybridDiscovery) "Hybrid" else if (amazonFirst) "Amazon-first" else "eBay-first"
                   if (!automaticMode) {
-                    OutlinedTextField(productSearch, { productSearch = it },
-                      label = { Text(if (amazonFirst) "Amazon keyword or B0 ASIN" else "Product name or keyword") }, singleLine = true,
+                    if (retailOnly) {
+                      CompactDropdown(manualRetailMode,listOf("keyword","amazon_first","retailer_first"),{
+                        manualRetailMode=it; prefs.edit().putString("manualRetailMode",it).apply()
+                      },label={when(it) {"amazon_first"->"Amazon ASIN";"retailer_first"->"Clearance search";else->"Keyword or model"}},enabled=!scanning)
+                      Row(verticalAlignment=Alignment.CenterVertically) {
+                        Text("One web request max",style=MaterialTheme.typography.labelSmall,modifier=Modifier.weight(1f))
+                        HelpTip("Product search","Uses the shared retailer trial allowance and the cloud profit floor, prep costs and purchase buffer. Automatic searches use the filters in Scan options. A saved request can be checked for free.")
+                      }
+                    }
+                    OutlinedTextField(productSearch, { productSearch = if(retailOnly) it.take(180) else it },
+                      label = { Text(if(retailOnly && manualRetailMode=="amazon_first") "Amazon ASIN" else if(!retailOnly && amazonFirst) "Amazon keyword or B0 ASIN" else "Product name or keyword") }, singleLine = true,
                       modifier = Modifier.fillMaxWidth(), enabled = !scanning,
                       trailingIcon = {
                         if (productSearch.isNotEmpty()) {
@@ -15972,7 +15908,13 @@ class MainActivity : ComponentActivity() {
                           }
                         }
                       })
-                  } else {
+                  }
+                  if (!targetedRetail) {
+                    CompactHeader("Scan options",scanOptionsExpanded,{scanOptionsExpanded=!scanOptionsExpanded},
+                      if(automaticMode) "${selectedCategories.size} categories" else "")
+                  }
+                  if(!targetedRetail && scanOptionsExpanded) {
+                  if(automaticMode) {
                     FinderCard(Modifier.fillMaxWidth()) {
                       Column(Modifier.padding(horizontal = 10.dp, vertical = 3.dp), verticalArrangement = Arrangement.spacedBy(0.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -15994,16 +15936,16 @@ class MainActivity : ComponentActivity() {
                       }
                     }
                   }
-                  FinderCard(Modifier.fillMaxWidth()) {
+                  if (!targetedRetail) FinderCard(Modifier.fillMaxWidth()) {
                     Column(Modifier.padding(horizontal = 10.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                       CompactHeader("Scan filters", scanRulesExpanded, { scanRulesExpanded = !scanRulesExpanded },
-                        "$effectiveScanLimit · ${if (matchPriorityFilter == "Medium and High") "Med/High" else matchPriorityFilter}")
+                        if(retailOnly) "${minOf(500,effectiveScanLimit)} checks" else "$effectiveScanLimit · ${if (matchPriorityFilter == "Medium and High") "Med/High" else matchPriorityFilter}")
                       if (scanRulesExpanded) {
-                  if (!amazonFirst) Row(verticalAlignment = Alignment.CenterVertically) {
+                  if (!retailOnly && !amazonFirst) Row(verticalAlignment = Alignment.CenterVertically) {
                     CompactCheck("Search until deal target", targetScanMode, { targetScanMode = it }, !scanning, Modifier.weight(1f))
                     HelpTip("Target deals", "Counts one qualifying, priced comparison per unique listing using the starting filters. Full-lot estimated cash surplus must be positive. Historical estimates may count when enabled. Unpriced and duplicate alternatives do not count. The scanner automatically continues into further rounds with the same results, if the target is unmet. It finishes the current small group when the target is reached. It also stops on manual Stop, request or background limits, exhausted search streams or a full discovery round with no new listings.")
                   }
-                  if (!amazonFirst && targetScanMode) {
+                  if (!retailOnly && !amazonFirst && targetScanMode) {
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                       Column(Modifier.weight(1f)) {
                         Text("Target deals", style = MaterialTheme.typography.labelMedium)
@@ -16021,22 +15963,22 @@ class MainActivity : ComponentActivity() {
                   }
                   Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.Top) {
-                    if (amazonFirst || !targetScanMode) Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(0.dp)) {
+                    if (retailOnly || amazonFirst || !targetScanMode) Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(0.dp)) {
                       Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("Listings to Check", style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f))
-                        HelpTip("Listings to Check", if (amazonFirst) "Maximum unique eBay listings selected for detailed verification. Hybrid 100/200/300/500/1000/2000 scale to 60/120/160/240/400/640 initial Amazon ASINs and 100/190/270/400/700/1150 eBay search pages. Larger scans can take many minutes; the app retains provider pacing and may finish below the cap if no worthwhile candidates remain." else "Category searches share the scan limit. Unique listings are collected across pages. Large scans take longer; matches appear in groups.")
+                        Text(if(retailOnly) "Amazon checks" else "Listings to Check", style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f))
+                        HelpTip("Listings to Check", if(retailOnly) "Maximum Amazon candidates checked (up to 500). Paid online retailer searches have their own budget." else if (amazonFirst) "Maximum unique eBay listings selected for detailed verification. Hybrid 100/200/300/500/1000/2000 scale to 60/120/160/240/400/640 initial Amazon ASINs and 100/190/270/400/700/1150 eBay search pages. Larger scans can take many minutes; the app retains provider pacing and may finish below the cap if no worthwhile candidates remain." else "Category searches share the scan limit. Unique listings are collected across pages. Large scans take longer; matches appear in groups.")
                       }
                       CompactDropdown(effectiveScanLimit.toString(), allowedScanSizes.map { it.toString() }, { scanLimit = it.toInt() }, enabled = !scanning)
-                      if (valueFirst) Text("Up to ${valueFirstPriceCap(effectiveScanLimit)} live ASIN prices · ${minOf(160, effectiveScanLimit)} price-capped search pages",
+                      if (!retailOnly && valueFirst) Text("Up to ${valueFirstPriceCap(effectiveScanLimit)} live ASIN prices · ${minOf(160, effectiveScanLimit)} price-capped search pages",
                         style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                      if (amazonFirst && hybridDiscovery && automaticMode && includeQuantityMatches && adaptiveDiscovery) {
+                      if (!retailOnly && amazonFirst && hybridDiscovery && automaticMode && includeQuantityMatches && adaptiveDiscovery) {
                         wideHybridBudget(effectiveScanLimit)?.let { budget ->
                           Text(if (marketSweep) "${marketSupplyPages(budget.ebaySearches)} market pages · up to ${marketSupplyDetails(effectiveScanLimit)} supply checks" else "Up to ${budget.initialPrices} initial ASINs · ${budget.ebaySearches} searches",
                             style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                       }
                     }
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(0.dp)) {
+                    if (!retailOnly) Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(0.dp)) {
                       Row(verticalAlignment = Alignment.CenterVertically) {
                         Text("Match Priority", style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f))
                         HelpTip("Match Priority", "High: matching barcode without known conflicts. Medium: exact brand and catalog model. Low: possible title or reference match. Explicit model/size/material/type conflicts are rejected. Low is review only and does not count toward deal targets. All matches includes these candidates. Quantity Matching controls quantity conversion; Match Priority applies to both standard and quantity candidates.")
@@ -16053,13 +15995,13 @@ class MainActivity : ComponentActivity() {
                       }
                     }
                   }
-                  FinderCard(Modifier.fillMaxWidth()) {
+                  if (!targetedRetail) FinderCard(Modifier.fillMaxWidth()) {
                     Column(Modifier.padding(horizontal = 10.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                       CompactHeader("Profit & buying costs", filtersExpanded, { filtersExpanded = !filtersExpanded })
                       if (!filtersExpanded) {
                         Text(listOfNotNull(if (useBuyingPriceRange) "${money(ebayPriceRange.start.toDouble())}–${money(ebayPriceRange.endInclusive.toDouble())}" else "Any price",
                           if (quantityOnly) "Quantity only" else if (includeQuantityMatches) "Quantity on" else "Quantity off",
-                          "ZIP $deliveryZip",
+                          if(retailOnly) null else "ZIP $deliveryZip",
                           if (useMinimumProfit) "Profit/pack ≥ ${money(finiteNumber(minimumScannerProfit) ?: 0.0)}" else null,
                           if (useMinimumLotProfit) "Lot profit ≥ ${money(finiteNumber(minimumLotProfit) ?: 0.0)}" else null,
                           if (useMinimumMargin) "Margin ≥ ${percent(finiteNumber(minimumScannerMargin) ?: 0.0)}" else null).joinToString(" · "),
@@ -16067,7 +16009,7 @@ class MainActivity : ComponentActivity() {
                       } else {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                           CompactCheck("Buying Price", useBuyingPriceRange, { useBuyingPriceRange = it }, modifier = Modifier.weight(1f))
-                          HelpTip("Buying Price", "The range applies to the eBay item price before shipping. You can adjust the result filter without rerunning a scan.")
+                          HelpTip("Buying Price", "The range applies to product price before shipping. eBay results can be filtered without rerunning a scan; retailer automatic searches use the saved starting filters.")
                         }
                         if (useBuyingPriceRange) {
                           Text("${money(ebayPriceRange.start.toDouble())} – ${money(ebayPriceRange.endInclusive.toDouble())}",
@@ -16075,7 +16017,7 @@ class MainActivity : ComponentActivity() {
                           RangeSlider(value = ebayPriceRange, onValueChange = { ebayPriceRange = it }, valueRange = 0f..500f, steps = 99)
                         }
                         HorizontalDivider()
-                        Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (!retailOnly) Row(verticalAlignment = Alignment.CenterVertically) {
                           OutlinedTextField(value = deliveryZip, onValueChange = { input ->
                             deliveryZip = input.filter { it in '0'..'9' }.take(5)
                           }, label = { Text("Delivery ZIP code") }, enabled = !scanning,
@@ -16087,7 +16029,7 @@ class MainActivity : ComponentActivity() {
                           Text("Estimated Costs", style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
                           HelpTip("Estimated Costs", "Amazon returns price-specific referral and FBA fulfillment estimates for each ASIN. Your FBA costs apply even when the competing offer is FBM. Enter additional inbound shipping, preparation and other costs per Amazon pack. International or unknown-origin listings without quoted import costs are excluded.")
                         }
-                        CompactCheck("US item location only", usOriginOnly, { usOriginOnly = it }, !scanning)
+                        if (!retailOnly) CompactCheck("US item location only", usOriginOnly, { usOriginOnly = it }, !scanning)
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                           CompactMoney("Inbound / prep (\$)", scannerFbaExtra, !scanning, Modifier.weight(1f)) { scannerFbaExtra = it }
                           CompactMoney("Other costs (\$)", scannerOtherCosts, !scanning, Modifier.weight(1f)) { scannerOtherCosts = it }
@@ -16129,10 +16071,32 @@ class MainActivity : ComponentActivity() {
                     }
                   }
 
-                  FinderCard(Modifier.fillMaxWidth()) {
+                  if (!targetedRetail) FinderCard(Modifier.fillMaxWidth()) {
                     Column(Modifier.padding(horizontal = 10.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                      CompactHeader("Advanced settings", opportunitiesExpanded, { opportunitiesExpanded = !opportunitiesExpanded }, if(sourcingEngine=="DataForSEO")retailerDirection else direction)
+                      CompactHeader("Advanced settings", opportunitiesExpanded, { opportunitiesExpanded = !opportunitiesExpanded })
                       if (opportunitiesExpanded) {
+                        if(sourcingEngine!="eBay") {
+                          Row(verticalAlignment=Alignment.CenterVertically) {
+                            Box(Modifier.weight(1f)) {
+                              CompactDropdown(retailerDirection,retailerDirections,{
+                                retailerDirection=it;prefs.edit().putString("retailerDirection",it).apply()
+                              },label={when(it) {"Hybrid"->"Smart mix";"Balanced Hybrid"->"Balanced mix";"Amazon-first"->"Amazon-first";else->"Clearance-first"}},enabled=!scanning)
+                            }
+                            HelpTip("Retailer search strategy","Smart mix aims for 75% Amazon-led / 25% clearance-led paid searches; Balanced mix aims for 50/50. Amazon-first screens live Amazon economics before looking for buying sources. Clearance-first searches clearance, liquidation, overstock and closeouts before comparing with Amazon. Actual proportions depend on viable candidates.")
+                          }
+                          Row(verticalAlignment=Alignment.CenterVertically) {
+                            Box(Modifier.weight(1f)) {
+                              CompactDropdown(retailerWebLimit.toString(),listOf("1","2","3","4","5","8","16"),{
+                                retailerWebLimit=it.toInt();prefs.edit().putInt("retailerWebLimit",retailerWebLimit).apply()
+                              },label={"Up to $it web searches"},enabled=!scanning)
+                            }
+                            HelpTip("Retailer request limit","Paid web searches use the shared 200-request trial and 16-per-day limit. One cloud request at a time. Keep the app open to continue to the next request. Check status is free and does not repeat paid searches.")
+                          }
+                          if(retailOnly) CompactCheck("Currently profitable",showCurrentOpportunity,{showCurrentOpportunity=it},!scanning)
+                          else HorizontalDivider()
+                        }
+                        if(!retailOnly) {
+
                         Row(verticalAlignment = Alignment.CenterVertically) {
                           Text("Search engine", style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f))
                         HelpTip("Search engine", "Market Sweep is a separate automatic supply-led engine: category-wide and broad-intent inventory searches across price bands, with 60% of search pages allocated to supply, automatic keyword recovery, a bounded evidence-ranked verification reserve, and the existing identity/fee checks. Hybrid is the main automatic engine. It combines Amazon-led search, independent eBay-led lots/wholesale/clearance/closeout and optional due database products. Starts with 25% of the existing search-page budget for eBay-led discovery, then learns from newly discovered qualifying medium/high results in comparable complete runs. Low remains review only. Database-only and explicit profiles remain isolated. Value-First uses live FBA economics and price-capped exact identifier and product-wording searches; it requires a connected database and all categories. Standalone directions remain available for controlled testing and keyword/target scans.")
@@ -16151,11 +16115,13 @@ class MainActivity : ComponentActivity() {
                           if (hybridDiscovery || valueFirst) {
                             automaticMode = true; includeQuantityMatches = true; adaptiveDiscovery = true
                           }
-                        }, enabled = !scanning && sourcingEngine != "DataForSEO")
+                        }, enabled = !scanning)
+                        }
                         if (automaticMode) Row(verticalAlignment = Alignment.CenterVertically) {
                           CompactCheck("Profit-focused discovery", adaptiveDiscovery, { adaptiveDiscovery = it }, !scanning, Modifier.weight(1f))
                           HelpTip("Profit-focused discovery", if (amazonFirst) "Prioritizes identifiable Amazon products, explicit pack sizes and buying room. Rotates a wider range of product families; uses a bounded bulk-focused search and review budget before spending full detail requests. Unknown counts never qualify until verified. Pauses on eBay rate limits. Results use the entered cost estimates, not guaranteed demand or sales." else "Search more specific product families and bulk lots, prioritize lower landed unit costs within a keyword, and learn from positive current net profit and full-lot cash surplus. At least one third of candidate slots remain available for exploration when past winners exist. Turn off to use standard category discovery. No profit or sale is guaranteed.")
                         }
+                        if(!retailOnly) {
                         HorizontalDivider()
                         Text("Opportunity types", style = MaterialTheme.typography.labelMedium)
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -16172,15 +16138,20 @@ class MainActivity : ComponentActivity() {
                         HistoryTabs(historyPeriod) { historyPeriod = it }
                         Text("Historical Data loads Keepa when a chart is opened.",
                           style = MaterialTheme.typography.labelSmall)
+                        }
                       }
                     }
                   }
+
+                  } // Expanded scan options
 
                   Button(
                     onClick = {
                       if (scanning) {
                         if(CloudIntelligence.autoRetailRunning)CloudIntelligence.requestAutoRetailStop()
                         if(ScanRuntime.scanning)ScanRuntime.requestStop()
+                      } else if(sourcingEngine!="eBay" && CloudIntelligence.retailStatusUnresolved && CloudIntelligence.hasRetailRequest) {
+                        CloudIntelligence.checkLatestRetail(context)
                       } else {
                         // Capture the selected settings so changes cannot affect a running scan.
                         val mode = automaticMode
@@ -16198,11 +16169,29 @@ class MainActivity : ComponentActivity() {
                         val fbaExtra = nonnegative(scannerFbaExtra)
                         val fbmExtra = 0.0
                         val retailPlan = if(sourcingEngine!="eBay")buildAutoRetailPlan(selectedCategories,effectiveScanLimit,retailerWebLimit,currentCriteria,extraCosts,fbaExtra,adaptiveDiscovery,retailerDirection) else null
-                        if(sourcingEngine!="eBay" && (!CloudIntelligence.connected || (CloudIntelligence.continuousSnapshot?.retail?.automaticSearchVersion ?: 0)<3)){
+                        if(targetedRetail){
+                          val raw=productSearch.trim()
+                          val retail=CloudIntelligence.continuousSnapshot?.retail
+                          when {
+                            !CloudIntelligence.connected || retail==null || !retail.enabled || retail.provider!="dataforseo" || retail.manualSearchVersion<1 ->
+                              ScanRuntime.searchMessage="Connect and refresh the cloud database in Settings."
+                            raw.isBlank() || manualRetailMode=="amazon_first" && !cloudValidAsin(raw.uppercase(Locale.US)) ->
+                              ScanRuntime.searchMessage="Enter a valid product keyword, model or Amazon ASIN."
+                            excludedResearchTitle(raw) -> ScanRuntime.searchMessage="Only ordinary, non-restricted product research is supported."
+                            (retail.trialUsed ?: 0)>=(retail.trialLimit ?: 200) || (retail.dailyUsed ?: 0)>=(retail.dailyLimit ?: 16) ->
+                              ScanRuntime.searchMessage="Shared retailer search limit reached."
+                            else -> {
+                              ScanRuntime.searchMessage=""
+                              resultSource="All";resultsExpanded=true
+                              CloudIntelligence.startManualRetail(context,manualRetailMode,raw.take(180))
+                            }
+                          }
+                        }else if(sourcingEngine!="eBay" && (!CloudIntelligence.connected || (CloudIntelligence.continuousSnapshot?.retail?.automaticSearchVersion ?: 0)<3)){
                           ScanRuntime.searchMessage="Refresh the connected cloud database after deploying automatic DataForSEO scanning."
                         }else if(sourcingEngine!="eBay" && (!mode || cloudOnly || retailPlan==null)){
-                          ScanRuntime.searchMessage="Retailer scanning requires Automatic, selected categories, Currently profitable and valid cost/profit filters."
+                          ScanRuntime.searchMessage="Open Scan options: select categories, enable Currently profitable, and check profit/cost settings."
                         }else if(sourcingEngine=="DataForSEO" && retailPlan!=null){
+                          resultSource="All";resultsExpanded=true
                           ScanRuntime.searchMessage=""
                           CloudIntelligence.startAutoRetail(context,retailPlan)
                         }else if (valueFirst && (cloudOnly || !CloudIntelligence.connected || CloudIntelligence.databaseVersion < 5 ||
@@ -16253,15 +16242,16 @@ class MainActivity : ComponentActivity() {
                         }
                       }
                     },
-                    enabled = if (scanning) !stopRequested else !amazonSearching && !amazonPriceLoading && !priceDataBusy && !CloudIntelligence.busy,
+                    enabled = if (scanning) !stopRequested && !CloudIntelligence.manualRetailRunning else !amazonSearching && !amazonPriceLoading && !priceDataBusy && !CloudIntelligence.busy,
                     colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary, contentColor = MaterialTheme.colorScheme.onPrimary),
                     modifier = Modifier.fillMaxWidth()
                   ) {
                     Text(when {
                       stopRequested -> "Stopping..."
+                      CloudIntelligence.manualRetailRunning -> "Waiting for search…"
                       scanning -> "Stop Scanning"
-                      sourcingEngine == "DataForSEO" -> "Start retailer scanning"
-                      sourcingEngine == "Both" -> "Scan eBay & retailers"
+                      sourcingEngine!="eBay" && CloudIntelligence.retailStatusUnresolved && CloudIntelligence.hasRetailRequest -> "Check pending search (free)"
+                      !automaticMode -> "Search"
                       CloudIntelligence.databaseOnly && CloudIntelligence.strategyOnly -> "Scan ${cloudDiscoveryLabels[CloudIntelligence.discoveryStrategy]}"
                       CloudIntelligence.databaseOnly && CloudIntelligence.replenishmentOnly -> "Scan Replenishment"
                       CloudIntelligence.databaseOnly -> "Scan Database"
@@ -16295,20 +16285,61 @@ class MainActivity : ComponentActivity() {
                     Text(searchMessage, style = MaterialTheme.typography.bodySmall)
                   }
 
-                  AutomaticRetailResultsPanel()
-
-                  ManualRetailPanel(scanning)
-
-                  CloudIntelligencePanel(scanning, automaticMode && amazonFirst &&
-                    selectedCategories.size == productCategories.size)
-
+                  val cloud=CloudIntelligence
+                  val manualResult=cloud.manualRetailResult
+                  val cloudRetail=cloud.continuousSnapshot?.retail
+                  val allRetailLeads=(cloud.autoRetailLeads+manualResult?.leads.orEmpty()+cloudRetail?.leads.orEmpty())
+                    .filter { it.expires>resultNow }.sortedByDescending { it.observed }
+                    .distinctBy { it.asin to it.url }.sortedByDescending { it.potential }
+                  val ebayKeys=visibleScannerResults.map { it.amazon.asin to listingKey(it.ebay) }.toSet()
+                  val freshQuotes=cloud.continuousSnapshot?.deals.orEmpty()
+                    .filter { it.expiresAt>resultNow && (it.asin to it.listingId) !in ebayKeys }.sortedByDescending { it.profit }
+                  val research=manualResult?.hits.orEmpty().filter { it.reason!="review_lead" }
+                  val manualLatest=cloud.lastRetailMode=="manual"
+                  val retailMessage=if(manualLatest) cloud.manualRetailMessage else cloud.autoRetailMessage
+                  if((sourcingEngine!="eBay" && (cloud.hasRetailRequest || retailMessage.isNotBlank())) || cloud.retailStatusUnresolved || cloud.autoRetailRunning || cloud.manualRetailRunning) {
+                    Row(verticalAlignment=Alignment.CenterVertically) {
+                      Text(retailMessage.ifBlank { if(cloud.retailStatusUnresolved) "Check saved request before starting another." else "Saved retailer search available" },style=MaterialTheme.typography.bodySmall,
+                        color=MaterialTheme.colorScheme.primary,modifier=Modifier.weight(1f))
+                      HelpTip("Retailer search status","Queued means saved in the cloud, waiting for its next scheduled run; no result yet. Running means checking products or waiting for the provider. Connection errors do not mean zero deals. Check status retrieves the same request without submitting another paid search.")
+                    }
+                    val paid=if(manualLatest) manualResult?.searches ?: 0 else cloud.autoRetailPaid
+                    val hits=if(manualLatest) manualResult?.pricedHits ?: 0 else cloud.autoRetailHits
+                    if(!cloud.retailStatusUnresolved || paid>0 || hits>0) Text("$paid web searches · $hits priced hits",style=MaterialTheme.typography.labelSmall)
+                    if(cloud.hasRetailRequest && !scanning && !(sourcingEngine!="eBay" && cloud.retailStatusUnresolved)) TextButton(onClick={cloud.checkLatestRetail(context)},enabled=cloud.connected&&!cloud.busy) { Text("Check status (free)") }
+                  }
+                  Row(verticalAlignment=Alignment.CenterVertically) {
+                    Text(if(cloud.connected) "Cloud · ${cloud.productCount ?: 0} products" else "Cloud not connected",
+                      style=MaterialTheme.typography.labelSmall,modifier=Modifier.weight(1f))
+                    if(sourcingEngine!="eBay") {
+                      val usage=cloudRetail?.trialUsed
+                      val cap=cloudRetail?.trialLimit
+                      if(usage!=null && cap!=null) HelpTip("Retailer search allowance","Trial: $usage/$cap requests. Today: ${cloudRetail?.dailyUsed ?: 0}/${cloudRetail?.dailyLimit ?: 16}. Shared by manual, automatic and background retailer searches. Check status is free.")
+                    }
+                    if(cloud.connected) TextButton(onClick={cloud.refresh(context)},enabled=!scanning&&!cloud.busy) { Text("Sync") }
+                  }
                   HorizontalDivider()
+                  val allAsins=(visibleScannerGroups.map { it.first().amazon.asin }+allRetailLeads.map { it.asin }+freshQuotes.map { it.asin }).distinct()
+                  val shownAsins=when(resultSource) {
+                    "eBay"->(visibleScannerGroups.map { it.first().amazon.asin }+freshQuotes.map { it.asin }).distinct()
+                    "Retailers"->allRetailLeads.map { it.asin }.distinct()
+                    else->allAsins
+                  }
                   Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                     CompactHeader("Search Results", resultsExpanded, { resultsExpanded = !resultsExpanded },
-                      "${visibleScannerGroups.size} products", Modifier.weight(1f))
-                    TextButton(onClick = { confirmAction = "results" }, enabled = !scanning && scannerResults.isNotEmpty()) { Text("Clear") }
+                      "${shownAsins.size} products", Modifier.weight(1f))
+                    TextButton(onClick = { confirmAction = "results" }, enabled = !scanning && !cloud.busy && (scannerResults.isNotEmpty() || cloud.autoRetailLeads.isNotEmpty() || manualResult!=null)) { Text("Clear") }
                   }
-                  if (resultsExpanded && scannerResults.isNotEmpty()) {
+                  if(resultsExpanded) {
+                    Row(verticalAlignment=Alignment.CenterVertically) {
+                      Box(Modifier.weight(1f)) {
+                        CompactDropdown(resultSource,listOf("All","eBay","Retailers"),{resultSource=it;retailDisplayLimit=RESULT_DISPLAY_STEP},
+                          label={if(it=="All") "All results" else it})
+                      }
+                      HelpTip("Search results","All sources are displayed here. Retailer comparisons are review-only until the exact product, stock, shipping, seller and FBA restrictions are confirmed. Cloud quotes use their own scheduled-scan settings. Clear removes interactive results, not saved cloud records.")
+                    }
+                  }
+                  if (resultsExpanded && resultSource!="Retailers" && scannerResults.isNotEmpty()) {
                     Text("${visibleScannerResults.map { listingKey(it.ebay) }.distinct().size} unique eBay listings · ${visibleScannerResults.size} comparisons",
                       style = MaterialTheme.typography.labelSmall)
                     Row(verticalAlignment = Alignment.CenterVertically,
@@ -16450,8 +16481,31 @@ class MainActivity : ComponentActivity() {
                     }
                   }
 
-                  if (resultsExpanded && scannerResults.isEmpty()) {
-                    Text(if (scanning) "Waiting for matches…" else "No results to display.", style = MaterialTheme.typography.bodySmall)
+                  if(resultsExpanded && resultSource!="Retailers") {
+                    for(quote in freshQuotes) key("cloud:${quote.asin}:${quote.listingId}") { FreshCloudQuoteCard(quote) }
+                  }
+                  if(resultsExpanded && resultSource!="eBay") {
+                    for(lead in allRetailLeads.take(retailDisplayLimit)) key("retail:${lead.asin}:${lead.url}") { ManualRetailComparisonCard(lead) }
+                    if(allRetailLeads.size>retailDisplayLimit) OutlinedButton(onClick={retailDisplayLimit+=RESULT_DISPLAY_STEP},modifier=Modifier.fillMaxWidth()) {
+                      Text("Show more (+${minOf(RESULT_DISPLAY_STEP,allRetailLeads.size-retailDisplayLimit)} retailer comparisons)")
+                    }
+                    if(research.isNotEmpty()) {
+                      CompactHeader("Other priced hits",showResearchHits,{showResearchHits=!showResearchHits},"${research.size}")
+                      if(showResearchHits) {
+                        Text(if((manualResult?.observedAt ?: 0L)>0L && resultNow-(manualResult?.observedAt ?: 0L)<86400000L) "Research only — verify the current retailer price." else "Historical research prices — expired or time unknown. Verify current price.",style=MaterialTheme.typography.labelSmall,color=Color(0xFFFFC653))
+                        for(hit in research) FinderCard(Modifier.fillMaxWidth()) {
+                          Column(Modifier.padding(8.dp),verticalArrangement=Arrangement.spacedBy(2.dp)) {
+                            Text("${hit.retailer} · ${money(hit.cents/100.0)}",style=MaterialTheme.typography.titleSmall)
+                            Text(hit.title,style=MaterialTheme.typography.bodySmall)
+                            Text(manualRetailStatus(hit.reason),style=MaterialTheme.typography.labelSmall,color=Color(0xFFFFC653))
+                            ProductLink("Open retailer",hit.url)
+                          }
+                        }
+                      }
+                    }
+                  }
+                  if (resultsExpanded && shownAsins.isEmpty() && (resultSource=="eBay" || research.isEmpty())) {
+                    Text(if (scanning) "Waiting for matches…" else "No qualifying comparisons to display.", style = MaterialTheme.typography.bodySmall)
                   }
                   HorizontalDivider()
                   Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
@@ -17064,6 +17118,9 @@ class MainActivity : ComponentActivity() {
             text = {
               Column(Modifier.fillMaxWidth().heightIn(max = 480.dp).verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                CloudIntelligencePanel(scanning, sourcingEngine=="eBay" && automaticMode && amazonFirst &&
+                  selectedCategories.size==productCategories.size)
+                HorizontalDivider()
                 Text("Appearance", style = MaterialTheme.typography.titleMedium)
                 CompactDropdown(accentName, accentOptions, { value ->
                   accentName = value
@@ -17144,7 +17201,7 @@ class MainActivity : ComponentActivity() {
             else -> "Clear observed price history?"
           }
           val message = when (action) {
-            "results" -> "Current results will be removed. Saved deals, search history and discovery memory will be kept."
+            "results" -> "Current interactive results will be removed. Saved deals, search history, discovery memory and cloud records will be kept."
             "history" -> "Archived product results will be removed. Current results, price observations, saved deals and discovery memory will be kept."
             "amazonSearch" -> "The search keywords and current Amazon product results will be cleared. Your calculator, saved deals, search history and Keepa connection will be kept."
             "discovery" -> "Keyword rotation, exploration pages and discovery memory will reset. Retained search history and saved deals can still identify previously seen listings. Existing results and price history will be kept."
@@ -17158,7 +17215,7 @@ class MainActivity : ComponentActivity() {
               TextButton(onClick = {
                 confirmAction = ""
                 if (!ScanRuntime.scanning) when (action) {
-                  "results" -> { ScanRuntime.clearResults(); expandedResults.clear(); expandedListingGroups.clear(); resultDisplayLimit = RESULT_DISPLAY_STEP }
+                  "results" -> { ScanRuntime.clearResults(); CloudIntelligence.clearRetailResults(); expandedResults.clear(); expandedListingGroups.clear(); resultDisplayLimit = RESULT_DISPLAY_STEP; retailDisplayLimit=RESULT_DISPLAY_STEP }
                   "history" -> { ScanRuntime.clearHistory(context); historyEntryExpanded.clear() }
                   "amazonSearch" -> {
                     if (!amazonSearching && !amazonPriceLoading && !priceDataBusy) {
