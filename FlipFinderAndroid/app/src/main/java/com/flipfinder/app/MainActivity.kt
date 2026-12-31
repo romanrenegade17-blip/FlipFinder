@@ -6240,13 +6240,13 @@ private object CloudCredentialStore {
 // stored in this client-side queue. Cloudflare authenticates every request.
 private class CloudRequestFailure(val status: Int, message: String) : IOException(message)
 
-private suspend fun cloudRequest(path: String, token: String, body: JSONObject? = null): JSONObject =
+private suspend fun cloudRequest(path: String, token: String, body: JSONObject? = null, readTimeoutMs: Int = 30000): JSONObject =
   withContext(Dispatchers.IO) {
     val connection = URL(WORKER_URL + path).openConnection() as HttpURLConnection
     try {
       connection.instanceFollowRedirects = false
       connection.connectTimeout = 10000
-      connection.readTimeout = 30000
+      connection.readTimeout = readTimeoutMs
       connection.setRequestProperty("Authorization", "Bearer $token")
       connection.setRequestProperty("Accept", "application/json")
       if (body != null) {
@@ -6469,7 +6469,7 @@ private data class CloudRetailLead(
 }
 private data class CloudRetailSnapshot(val enabled: Boolean, val status: String, val used: Int, val limit: Int,
   val leads: List<CloudRetailLead>, val provider: String, val trialUsed: Int?, val trialLimit: Int?,
-  val dailyUsed: Int?, val dailyLimit: Int?, val lastMode: String, val lastSearches: Int, val lastResults: Int) {
+  val dailyUsed: Int?, val dailyLimit: Int?, val lastMode: String, val lastSearches: Int, val lastResults: Int, val manualSearchVersion: Int) {
   companion object {
     fun read(row: JSONObject?, now: Long): CloudRetailSnapshot? {
       if (row == null || row.optInt("version") < 1) return null
@@ -6480,7 +6480,194 @@ private data class CloudRetailSnapshot(val enabled: Boolean, val status: String,
         row.optString("provider",""),row.optInt("trialUsed",-1).takeIf { it >= 0 },
         row.optInt("trialLimit",-1).takeIf { it > 0 },row.optInt("dailyUsed",-1).takeIf { it >= 0 },
         row.optInt("dailyLimit",-1).takeIf { it > 0 },row.optString("last_mode",""),
-        row.optInt("last_searches"),row.optInt("last_results"))
+        row.optInt("last_searches"),row.optInt("last_results"),row.optInt("manualSearchVersion"))
+    }
+  }
+}
+
+private data class ManualRetailHit(val retailer: String, val title: String, val url: String, val cents: Long, val reason: String) {
+  companion object {
+    fun read(row: JSONObject): ManualRetailHit? {
+      val url = row.optString("url")
+      val uri = runCatching { java.net.URI(url) }.getOrNull()
+      val cents = row.optLong("price_cents", -1L)
+      if (uri == null || uri.scheme != "https" || uri.host.isNullOrBlank() || uri.userInfo != null ||
+        uri.port != -1 || url.length > 1800 || cents !in 1L..100000000L) return null
+      val title = row.optString("title").take(300)
+      val retailer = row.optString("retailer").take(100)
+      if (title.isBlank() || retailer.isBlank()) return null
+      return ManualRetailHit(retailer, title, url, cents, row.optString("reason"))
+    }
+  }
+}
+private data class ManualRetailResult(val status: String, val query: String, val searches: Int, val pricedHits: Int, val observedAt: Long,
+  val minimumProfit: Long?, val trialUsed: Int?, val trialLimit: Int?, val dailyUsed: Int?, val dailyLimit: Int?,
+  val leads: List<CloudRetailLead>, val hits: List<ManualRetailHit>) {
+  companion object {
+    fun read(data: JSONObject): ManualRetailResult {
+      check(data.optInt("manualSearchVersion") >= 1)
+      val now = System.currentTimeMillis()
+      val leads = data.optJSONArray("leads") ?: JSONArray()
+      val hits = data.optJSONArray("hits") ?: JSONArray()
+      return ManualRetailResult(data.optString("status", "error"), data.optString("query"), data.optInt("searches"),
+        data.optInt("pricedHits"), data.optLong("observedAt",0L), data.optLong("minimumProfit", -1L).takeIf { it > 0 },
+        data.optInt("trialUsed", -1).takeIf { it >= 0 }, data.optInt("trialLimit", -1).takeIf { it > 0 },
+        data.optInt("dailyUsed", -1).takeIf { it >= 0 }, data.optInt("dailyLimit", -1).takeIf { it > 0 },
+        (0 until minOf(leads.length(),12)).mapNotNull { leads.optJSONObject(it)?.let { row -> CloudRetailLead.read(row,now) } },
+        (0 until minOf(hits.length(),12)).mapNotNull { hits.optJSONObject(it)?.let { row -> ManualRetailHit.read(row) } })
+    }
+  }
+}
+
+private fun manualRetailStatus(code: String): String = when (code) {
+  "leads" -> "Review opportunities found"
+  "no_qualifying_retail_leads" -> "No qualifying comparisons"
+  "no_product_price" -> "No usable priced product hits"
+  "budget_wait" -> "Shared trial or daily limit reached"
+  "cost_changed" -> "Searches stopped: provider cost exceeded limit"
+  "provider_busy" -> "Cloud retailer search is using the provider; try again later"
+  "manual_busy" -> "Another manual search is active; check again later"
+  "running" -> "Search still running — check last search"
+  "not_found" -> "No saved response for that request"
+  "interrupted" -> "Search interrupted; no automatic retry"
+  "catalog_limit" -> "Not checked: three catalog lookups per search"
+  "below_minimum_profit" -> "Below minimum potential profit"
+  "catalog_unconfirmed" -> "Amazon catalog identity not confirmed"
+  "identity_unconfirmed" -> "Exact product or pack not confirmed"
+  "pricing_or_fee_wait" -> "Amazon price or FBA fee unavailable"
+  "no_buying_room" -> "No room for minimum profit after fees"
+  "restricted_product" -> "Restricted to sell"
+  "blocked_product" -> "Product blocked in your database"
+  "provider_error" -> "Provider error — no automatic retry"
+  "key_error" -> "Provider credentials rejected"
+  "provider_limit" -> "Provider request limit reached"
+  else -> code.replace('_',' ').replaceFirstChar { it.uppercaseChar() }
+}
+
+@Composable
+private fun ManualRetailComparisonCard(lead: CloudRetailLead) {
+  val reviewColor = Color(0xFFFFC653)
+  val acquisition = lead.item + (lead.shipping ?: 0L) + lead.prep + lead.buffer
+  val margin = lead.potential.toDouble() * 100.0 / lead.sale
+  val roi = lead.potential.toDouble() * 100.0 / acquisition
+  var expanded by remember(lead.asin,lead.url) { mutableStateOf(false) }
+  FinderCard(Modifier.fillMaxWidth()) {
+    Column(Modifier.padding(10.dp),verticalArrangement=Arrangement.spacedBy(5.dp)) {
+      Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.SpaceBetween) {
+        Text("REVIEW ONLY",color=reviewColor,style=MaterialTheme.typography.labelMedium,fontWeight=FontWeight.Bold)
+        Text(if (lead.shipping == null) "Shipping unknown" else "Estimated",style=MaterialTheme.typography.labelSmall)
+      }
+      Text("Potential profit  ${money(lead.potential / 100.0)}",style=MaterialTheme.typography.titleLarge,color=reviewColor)
+      Text(String.format(Locale.US,"Margin %.1f%%  ·  ROI %.1f%%",margin,roi),
+        style=MaterialTheme.typography.bodySmall)
+      if (lead.shipping == null) Text("Upper-bound estimate before unknown shipping.",style=MaterialTheme.typography.labelSmall,color=reviewColor)
+      HorizontalDivider()
+      Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(10.dp)) {
+        Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(3.dp)) {
+          Text("BUY · ${lead.retailer}",style=MaterialTheme.typography.labelMedium,color=MaterialTheme.colorScheme.primary)
+          Text(money(lead.item/100.0),style=MaterialTheme.typography.titleLarge,fontWeight=FontWeight.Bold)
+          Text(lead.title,style=MaterialTheme.typography.bodySmall)
+          ProductLink("Open retailer",lead.url)
+        }
+        Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(3.dp)) {
+          Text("SELL · Amazon FBA",style=MaterialTheme.typography.labelMedium,color=MaterialTheme.colorScheme.primary)
+          Text(money(lead.sale/100.0),style=MaterialTheme.typography.titleLarge,fontWeight=FontWeight.Bold)
+          Text(lead.amazonTitle,style=MaterialTheme.typography.bodySmall)
+          ProductLink("Open Amazon","https://www.amazon.com/dp/${lead.asin}")
+        }
+      }
+      CopyIdentifierLine("ASIN",lead.asin)
+      Text(when (lead.eligibility) {
+        "clear" -> "New-condition restriction check clear; FBA eligibility unconfirmed"
+        "approval_required" -> "Amazon approval required"
+        else -> "Amazon eligibility unknown"
+      },style=MaterialTheme.typography.labelSmall,color=reviewColor)
+      CompactHeader("Costs & verification",expanded,{expanded = !expanded})
+      if (expanded) {
+        MetricLine("Retail price",money(lead.item/100.0))
+        MetricLine("Shipping",lead.shipping?.let { money(it/100.0) } ?: "Unknown")
+        MetricLine("FBA fees",money(lead.fees/100.0))
+        MetricLine("Prep / inbound",money(lead.prep/100.0))
+        MetricLine("Purchase-cost buffer",money(lead.buffer/100.0))
+        MetricLine("Potential profit",money(lead.potential/100.0),true,reviewColor)
+        Text("ROI uses purchase, prep/inbound, buffer and known shipping. Confirm exact sealed pack, seller, stock, final checkout cost and FBA eligibility before purchase.",style=MaterialTheme.typography.labelSmall)
+      }
+    }
+  }
+}
+
+@Composable
+private fun ManualRetailPanel(scanning: Boolean) {
+  val context = LocalContext.current
+  val cloud = CloudIntelligence
+  val retail = cloud.continuousSnapshot?.retail
+  val available = cloud.connected && retail != null && retail.provider == "dataforseo" && retail.enabled && retail.manualSearchVersion >= 1
+  val result = cloud.manualRetailResult
+  var expanded by rememberSaveable { mutableStateOf(false) }
+  var mode by rememberSaveable { mutableStateOf("keyword") }
+  var query by rememberSaveable { mutableStateOf("") }
+  var hitsExpanded by rememberSaveable { mutableStateOf(false) }
+  var currentTime by remember { mutableStateOf(System.currentTimeMillis()) }
+  LaunchedEffect(Unit) { while (true) { currentTime = System.currentTimeMillis(); delay(15000L) } }
+  val trialUsed = retail?.trialUsed ?: result?.trialUsed
+  val trialLimit = retail?.trialLimit ?: result?.trialLimit
+  val dailyUsed = retail?.dailyUsed ?: result?.dailyUsed
+  val dailyLimit = retail?.dailyLimit ?: result?.dailyLimit
+  val budgetAvailable = (trialUsed == null || trialLimit == null || trialUsed < trialLimit) &&
+    (dailyUsed == null || dailyLimit == null || dailyUsed < dailyLimit)
+  val enabled = available && !scanning && !cloud.busy
+  val valid = if (mode == "amazon_first") cloudValidAsin(query.trim().uppercase(Locale.US)) else query.trim().isNotEmpty()
+  val leads = result?.leads.orEmpty().filter { it.expires > currentTime }
+  FinderCard(Modifier.fillMaxWidth()) {
+    Column(Modifier.padding(horizontal=10.dp,vertical=4.dp),verticalArrangement=Arrangement.spacedBy(5.dp)) {
+      CompactHeader("DataForSEO · Retailer scanner",expanded,{expanded = !expanded},
+        if (cloud.manualRetailRunning) "Searching" else if (leads.isNotEmpty()) "${leads.size} review" else if (available) "Manual" else "Unavailable")
+      if (expanded) {
+        if (!available) Text("Connect the cloud database and refresh after deploying the DataForSEO manual-search Worker.",style=MaterialTheme.typography.bodySmall)
+        else {
+          if (trialUsed != null && trialLimit != null) Text("Shared trial: $trialUsed/$trialLimit requests" +
+            if (dailyUsed != null && dailyLimit != null) " · Today $dailyUsed/$dailyLimit" else "",style=MaterialTheme.typography.labelSmall)
+          CompactDropdown(mode,listOf("keyword","amazon_first","retailer_first"),{ mode = it; query = "" },
+            label={ when(it) { "amazon_first" -> "Amazon-first (ASIN)"; "retailer_first" -> "Retailer-first (clearance)"; else -> "Keyword search" } },
+            enabled=enabled)
+          OutlinedTextField(query,{ query = it.take(180) },modifier=Modifier.fillMaxWidth(),
+            label={Text(if (mode == "amazon_first") "Amazon ASIN" else "Product, model or keyword")},
+            singleLine=true,enabled=enabled,
+            trailingIcon={ if (query.isNotBlank()) IconButton(onClick={query=""},enabled=enabled){Icon(Icons.Filled.Close,contentDescription="Clear search")} })
+          Text("At most one paid web search per tap. Uses the shared trial budget; no automatic retry.",style=MaterialTheme.typography.labelSmall)
+          Button(onClick={cloud.startManualRetail(context,mode,query)},modifier=Modifier.fillMaxWidth(),
+            enabled=enabled && valid && budgetAvailable && result?.status != "running") { Text(if (cloud.manualRetailRunning) "Searching retailers…" else "Search retailers (1 request)") }
+          if (cloud.manualRetailId.isNotBlank()) OutlinedButton(onClick={cloud.checkManualRetail(context)},modifier=Modifier.fillMaxWidth(),
+            enabled=enabled) { Text("Check last search (free)") }
+          if (cloud.manualRetailMessage.isNotBlank()) Text(cloud.manualRetailMessage,style=MaterialTheme.typography.bodySmall)
+        }
+        if (result != null) {
+          if (result.query.isNotBlank()) Text(result.query,style=MaterialTheme.typography.titleSmall)
+          Text(manualRetailStatus(result.status),style=MaterialTheme.typography.titleSmall,color=MaterialTheme.colorScheme.primary)
+          Text("${result.searches} web searches · ${result.pricedHits} priced hits · ${leads.size} current review leads",style=MaterialTheme.typography.labelSmall)
+          result.minimumProfit?.let { Text("Minimum potential profit: ${money(it/100.0)}",style=MaterialTheme.typography.labelSmall) }
+          if (result.leads.isNotEmpty() && leads.isEmpty()) Text("Previous comparisons expired. Run a fresh search before buying.",style=MaterialTheme.typography.labelSmall)
+          for (lead in leads) ManualRetailComparisonCard(lead)
+          val researchFresh = result.observedAt > 0L && currentTime - result.observedAt < 86400000L
+          if (result.observedAt > 0L) Text("Search snapshot: " + DateTimeFormatter.ofPattern("MMM d · h:mm a",Locale.US)
+            .withZone(ZoneId.systemDefault()).format(Instant.ofEpochMilli(result.observedAt)),style=MaterialTheme.typography.labelSmall)
+          val research = result.hits.filter { it.reason != "review_lead" }
+          if (!researchFresh && research.isNotEmpty()) Text("Previous research prices expired. Verify current price at retailer.",style=MaterialTheme.typography.labelSmall)
+          if (research.isNotEmpty()) {
+            CompactHeader("Priced research hits",hitsExpanded,{hitsExpanded=!hitsExpanded},"${research.size}")
+            if (hitsExpanded) for (hit in research) {
+              FinderCard(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(8.dp),verticalArrangement=Arrangement.spacedBy(2.dp)) {
+                  Text("${hit.retailer} · ${money(hit.cents/100.0)}",style=MaterialTheme.typography.titleSmall)
+                  Text(hit.title,style=MaterialTheme.typography.bodySmall)
+                  Text(manualRetailStatus(hit.reason),style=MaterialTheme.typography.labelSmall,color=Color(0xFFFFC653))
+                  ProductLink("Open retailer",hit.url)
+                }
+              }
+            }
+          }
+        }
+      }
     }
   }
 }
@@ -6560,6 +6747,7 @@ private fun CloudAutomationPanel(snapshot: CloudAutomationSnapshot) {
     "not_started" -> "Pending first run"
     "no_due_targets" -> "No due targets"
     "no_due_leads" -> "No due leads"
+    "no_product_price" -> "No usable priced product"
     "running" -> "Running"
     else -> s.replace('_',' ').replaceFirstChar { it.uppercaseChar() }
   }
@@ -6575,6 +6763,9 @@ private fun CloudAutomationPanel(snapshot: CloudAutomationSnapshot) {
       "amazon_first" -> "Amazon-first"
       "clearance_first" -> "Retailer-first"
       "scarcity_first" -> "Scarcity-first"
+      "manual_amazon_first" -> "Manual Amazon-first"
+      "manual_retailer_first" -> "Manual retailer-first"
+      "manual_keyword" -> "Manual keyword"
       else -> "Pending"
     }
     if (retail.provider == "dataforseo") {
@@ -6731,6 +6922,56 @@ private object CloudIntelligence {
   private val retentionMs = 6L * 24 * 60 * 60 * 1000
   var continuousSnapshot by mutableStateOf<CloudAutomationSnapshot?>(null)
     private set
+  var manualRetailResult by mutableStateOf<ManualRetailResult?>(null)
+    private set
+  var manualRetailRunning by mutableStateOf(false)
+    private set
+  var manualRetailMessage by mutableStateOf("")
+    private set
+  var manualRetailId by mutableStateOf("")
+    private set
+
+  fun startManualRetail(context: Context,mode: String,query: String) {
+    if (busy || !connected || token.isBlank() || (continuousSnapshot?.retail?.manualSearchVersion ?: 0) < 1) return
+    val id = java.util.UUID.randomUUID().toString()
+    if (!prefs(context).edit().putString("manualRetailId",id).commit()) {
+      manualRetailMessage = "Could not save request ID. No search sent."
+      return
+    }
+    manualRetailId = id
+    manualRetailResult = null
+    performManualRetail(context,id,JSONObject().put("requestId",id).put("mode",mode).put("query",query.trim()))
+  }
+  fun checkManualRetail(context: Context) {
+    if (manualRetailId.isBlank()) return
+    performManualRetail(context,manualRetailId,null)
+  }
+  private fun performManualRetail(context: Context,id: String,body: JSONObject?) {
+    if (busy || !connected || token.isBlank()) return
+    manualRetailRunning = true
+    manualRetailMessage = if (body != null) "Searching and checking Amazon. May take several minutes." else "Checking saved response…"
+    busy = true
+    scope.launch {
+      try {
+        network.withLock {
+          val path = if (body == null) "personal/retail/manual?id=$id" else "personal/retail/manual"
+          val response = cloudRequest(path,token,body,if (body == null) 30000 else 420000)
+          manualRetailResult = ManualRetailResult.read(response)
+          manualRetailMessage = ""
+          // Refresh usage/status without replacing the manual response or reissuing a search.
+          try { refreshLocked() } catch (e: CancellationException) { throw e } catch (_: Exception) {}
+        }
+      } catch (e: CancellationException) { throw e }
+      catch (e: Exception) {
+        checkAuthentication(e)
+        manualRetailMessage = "Response unavailable. Use Check last search (free) before starting another. No automatic retry."
+      } finally {
+        manualRetailRunning = false
+        busy = false
+      }
+    }
+  }
+
   var connected by mutableStateOf(false)
     private set
   var busy by mutableStateOf(false)
@@ -6869,6 +7110,7 @@ private object CloudIntelligence {
     loaded = true
     val app = context.applicationContext
     val settings = prefs(app)
+    manualRetailId = settings.getString("manualRetailId","").orEmpty()
     useCandidates = settings.getBoolean("useCandidates", true)
     autoDiscover = settings.getBoolean("autoDiscover", false)
     discoveryStrategy = settings.getString("discoveryStrategy", "auto")?.takeIf { it in cloudDiscoveryLabels } ?: "auto"
@@ -7080,8 +7322,10 @@ private object CloudIntelligence {
           val data = cloudRequest("personal/status", secret)
           check(data.optInt("personalDatabaseVersion") >= 1)
           withContext(Dispatchers.IO) { CloudCredentialStore.write(app, secret) }
-          if (token != secret) ScanRuntime.scannerResults = ScanRuntime.scannerResults.map {
-            it.copy(sellerEligibility = SellerEligibility())
+          if (token != secret) {
+            ScanRuntime.scannerResults = ScanRuntime.scannerResults.map { it.copy(sellerEligibility = SellerEligibility()) }
+            manualRetailId = ""; manualRetailResult = null; manualRetailMessage = ""
+            prefs(app).edit().remove("manualRetailId").apply()
           }
           token = secret
           sellerCheckMessage = ""
@@ -7115,6 +7359,8 @@ private object CloudIntelligence {
           withContext(Dispatchers.IO) { CloudCredentialStore.forget(context.applicationContext) }
           token = ""; connected = false; databaseOnly = false; replenishmentOnly = false; strategyOnly = false; profileDue = emptyMap()
           continuousSnapshot = null
+          manualRetailId = ""; manualRetailResult = null; manualRetailMessage = ""
+          prefs(context).edit().remove("manualRetailId").apply()
           databaseVersion = 0; feedbackRows = emptyMap(); feedbackStatus = ""; learningSummary = ""; outcomeSummary = ""; productCount = null; budgetText = ""
           sellerEligibilityVersion = 0; sellerEligibilityConfigured = false; sellerEligibilitySummary = ""; sellerCheckMessage = ""
           ScanRuntime.scannerResults = ScanRuntime.scannerResults.map { it.copy(sellerEligibility = SellerEligibility()) }
@@ -15726,6 +15972,8 @@ class MainActivity : ComponentActivity() {
                   } else if (searchMessage.isNotBlank()) {
                     Text(searchMessage, style = MaterialTheme.typography.bodySmall)
                   }
+
+                  ManualRetailPanel(scanning)
 
                   CloudIntelligencePanel(scanning, automaticMode && amazonFirst &&
                     selectedCategories.size == productCategories.size)
