@@ -6468,14 +6468,19 @@ private data class CloudRetailLead(
   }
 }
 private data class CloudRetailSnapshot(val enabled: Boolean, val status: String, val used: Int, val limit: Int,
-  val leads: List<CloudRetailLead>) {
+  val leads: List<CloudRetailLead>, val provider: String, val trialUsed: Int?, val trialLimit: Int?,
+  val dailyUsed: Int?, val dailyLimit: Int?, val lastMode: String, val lastSearches: Int, val lastResults: Int) {
   companion object {
     fun read(row: JSONObject?, now: Long): CloudRetailSnapshot? {
       if (row == null || row.optInt("version") < 1) return null
       val leads = row.optJSONArray("leads") ?: JSONArray()
       return CloudRetailSnapshot(row.optBoolean("enabled"),row.optString("last_status","not_started"),
         row.optInt("monthlyUsed"),row.optInt("monthlyLimit"),
-        (0 until minOf(leads.length(),20)).mapNotNull { leads.optJSONObject(it)?.let { lead -> CloudRetailLead.read(lead,now) } })
+        (0 until minOf(leads.length(),20)).mapNotNull { leads.optJSONObject(it)?.let { lead -> CloudRetailLead.read(lead,now) } },
+        row.optString("provider",""),row.optInt("trialUsed",-1).takeIf { it >= 0 },
+        row.optInt("trialLimit",-1).takeIf { it > 0 },row.optInt("dailyUsed",-1).takeIf { it >= 0 },
+        row.optInt("dailyLimit",-1).takeIf { it > 0 },row.optString("last_mode",""),
+        row.optInt("last_searches"),row.optInt("last_results"))
     }
   }
 }
@@ -6566,11 +6571,29 @@ private fun CloudAutomationPanel(snapshot: CloudAutomationSnapshot) {
   Text("Discovery: ${state(snapshot.scoutStatus)} · ${time(snapshot.scoutFinished)}",
     style=MaterialTheme.typography.bodySmall)
   snapshot.retail?.takeIf { it.enabled }?.let { retail ->
+    fun lane(value: String) = when (value) {
+      "amazon_first" -> "Amazon-first"
+      "clearance_first" -> "Retailer-first"
+      "scarcity_first" -> "Scarcity-first"
+      else -> "Pending"
+    }
+    if (retail.provider == "dataforseo") {
+      Text("DataForSEO · ${lane(retail.lastMode)} · ${state(retail.status)}",
+        style=MaterialTheme.typography.titleSmall,color=MaterialTheme.colorScheme.primary)
+      Text("Last run: ${retail.lastSearches} web searches · ${retail.lastResults} priced search hits",
+        style=MaterialTheme.typography.bodySmall)
+      if (retail.trialUsed != null && retail.trialLimit != null) {
+        Text("Trial requests: ${retail.trialUsed}/${retail.trialLimit} total · never auto-resets",
+          style=MaterialTheme.typography.labelSmall,color=Color(0xFFFFC653))
+      }
+      if (retail.dailyUsed != null && retail.dailyLimit != null)
+        Text("Today: ${retail.dailyUsed}/${retail.dailyLimit} searches",style=MaterialTheme.typography.labelSmall)
+    }
     val leads = retail.leads.filter { it.expires > now }
     if (leads.isNotEmpty()) {
       Text("Retailer opportunities to review · ${leads.size}", color=MaterialTheme.colorScheme.primary,
         style=MaterialTheme.typography.titleSmall)
-      Text("Shopping estimates only. Check exact product, sealed packaging, seller, availability, checkout cost and FBA eligibility before purchase.",
+      Text("Search estimates only. Check retailer legitimacy, exact product, sealed packaging, seller, availability, checkout cost and FBA eligibility before purchase.",
         style=MaterialTheme.typography.labelSmall,color=Color(0xFFFFC653))
       for (lead in leads) {
         FinderCard(Modifier.fillMaxWidth()) {
@@ -6589,7 +6612,7 @@ private fun CloudAutomationPanel(snapshot: CloudAutomationSnapshot) {
                 "approval_required" -> "Amazon approval required before purchase/listing"
                 else -> "Amazon selling eligibility unknown"
               },style=MaterialTheme.typography.bodySmall,color=Color(0xFFFFC653))
-            Text("${if (lead.method == "clearance_first") "Clearance discovery" else "Amazon-first retailer search"} · ${time(lead.observed)}",
+            Text("${lane(lead.method)} retailer search · ${time(lead.observed)}",
               style=MaterialTheme.typography.labelSmall)
             Row(horizontalArrangement=Arrangement.spacedBy(4.dp)) {
               ProductLink("Open retailer",lead.url)
@@ -6600,8 +6623,11 @@ private fun CloudAutomationPanel(snapshot: CloudAutomationSnapshot) {
       }
     } else Text("Retailer discovery: ${state(retail.status)} · no current review leads",
       style=MaterialTheme.typography.bodySmall)
-    Text("Retailer searches: ${retail.used}/${retail.limit} this month",style=MaterialTheme.typography.labelSmall)
+    if (retail.provider != "dataforseo")
+      Text("Retailer searches: ${retail.used}/${retail.limit} this month",style=MaterialTheme.typography.labelSmall)
   }
+  if (snapshot.retail?.let { it.provider == "dataforseo" && !it.enabled } == true)
+    Text("DataForSEO credentials configured · cloud retailer discovery disabled",style=MaterialTheme.typography.bodySmall)
   if (snapshot.verificationEnabled) {
     Text("Verification: ${state(snapshot.verificationStatus)} · ${time(snapshot.verificationFinished)}",
       style=MaterialTheme.typography.bodySmall)
