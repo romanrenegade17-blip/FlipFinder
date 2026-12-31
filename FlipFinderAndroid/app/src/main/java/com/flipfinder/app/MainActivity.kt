@@ -6544,7 +6544,9 @@ private fun manualRetailStatus(code: String): String = when (code) {
   "no_buying_room" -> "No room for minimum profit after fees"
   "restricted_product" -> "Restricted to sell"
   "blocked_product" -> "Product blocked in your database"
-  "provider_error" -> "Provider error — no automatic retry"
+  "provider_error" -> "Provider error — no automatic paid retry"
+  "provider_expired" -> "Provider did not finish in time — no paid retry"
+  "waiting_provider" -> "Web search submitted · waiting for results"
   "key_error" -> "Provider credentials rejected"
   "provider_limit" -> "Provider request limit reached"
   else -> code.replace('_',' ').replaceFirstChar { it.uppercaseChar() }
@@ -6755,6 +6757,8 @@ private fun CloudAutomationPanel(snapshot: CloudAutomationSnapshot) {
     "not_started" -> "Pending first run"
     "no_due_targets" -> "No due targets"
     "no_due_leads" -> "No due leads"
+    "waiting_provider" -> "Web search submitted · awaiting results"
+    "provider_expired" -> "Provider did not finish"
     "no_product_price" -> "No usable priced product"
     "running" -> "Running"
     else -> s.replace('_',' ').replaceFirstChar { it.uppercaseChar() }
@@ -6876,7 +6880,9 @@ private object CloudIntelligence {
     response.optString("status") in listOf("queued","running")
   private fun retailerStage(response: JSONObject): String = if(!retailerPending(response)) manualRetailStatus(response.optString("status")) else when(response.optString("stage")){
     "screening" -> "Checking Amazon catalog, live prices and fees"
-    "provider" -> "Waiting for DataForSEO"
+    "provider" -> "Submitting retailer search"
+    "waiting_provider" -> "Web search submitted · waiting for results"
+    "collecting" -> "Retrieving search results (free)"
     "comparison" -> "Checking retail matches and profit"
     else -> manualRetailStatus(response.optString("status"))
   }
@@ -7002,19 +7008,23 @@ private object CloudIntelligence {
     autoRetailAmazonPaid=response.optInt("amazonSearches")
     autoRetailClearancePaid=response.optInt("clearanceSearches")
     autoRetailHits=response.optInt("pricedHits").coerceAtLeast(0)
-    autoRetailFamilies=response.optInt("completed").coerceIn(0,40)
+    autoRetailFamilies=response.optInt("families",response.optInt("completed")).coerceIn(0,40)
     autoRetailFamilyLimit=response.optInt("familyLimit").coerceIn(0,40)
     autoRetailSearchLimit=response.optInt("searchLimit").coerceIn(0,16)
     val rows=response.optJSONArray("leads") ?: JSONArray()
     val now=System.currentTimeMillis()
     addAutoRetailLeads((0 until minOf(rows.length(),60)).mapNotNull { rows.optJSONObject(it)?.let { row -> CloudRetailLead.read(row,now) } })
     if(response.optBoolean("stopRequested") && retailerPending(response))autoRetailStop=true
+    val pendingSearches=response.optInt("pendingSearches").coerceIn(0,16)
     val label=when {
-      response.optBoolean("stopRequested") && retailerPending(response) -> "Stopping after current search"
+      response.optBoolean("stopRequested") && retailerPending(response) -> "Stopping · finishing submitted searches"
+      status=="queued" && stage=="waiting_provider" && pendingSearches>0 -> "$pendingSearches ${if(pendingSearches==1) "web search" else "web searches"} processing · continuing automatically"
+      status=="running" && stage=="collecting" -> "Retrieving web results (free)"
       status=="queued" && autoRetailFamilies==0 && stage=="queued" -> "Cloud scan accepted · waiting for scheduler"
       status=="queued" -> "Continuing automatically in the cloud"
       status=="running" && stage=="screening" -> "Checking Amazon products"
-      status=="running" && stage=="provider" -> "Searching retailers"
+      status=="running" && stage=="provider" -> "Submitting retailer search"
+      status=="running" && stage=="waiting_provider" -> "Web search submitted"
       status=="running" && stage=="comparison" -> "Checking matches and profit"
       status=="running" -> "Preparing next product family"
       status=="complete" -> "Scan finished · ${autoRetailLeads.size} review comparisons"
@@ -16367,12 +16377,12 @@ class MainActivity : ComponentActivity() {
                     Row(verticalAlignment=Alignment.CenterVertically) {
                       Text(retailMessage.ifBlank { if(cloud.retailStatusUnresolved) "Check saved request before starting another." else "Saved retailer search available" },style=MaterialTheme.typography.bodySmall,
                         color=MaterialTheme.colorScheme.primary,modifier=Modifier.weight(1f))
-                      HelpTip("Retailer search status","A cloud scan automatically advances across scheduled runs. Product families and checks update as the Worker completes them. Connection errors do not mean zero deals. Check pending search reconnects to the same session without a paid retry. Stop asks the cloud to finish the current search and not start another.")
+                      HelpTip("Retailer search status","A cloud scan screens product families and submits web searches while earlier searches process. Checking status and retrieving submitted search results are free. Connection errors do not mean zero deals. Stop finishes searches already submitted without starting another.")
                     }
                     val paid=if(manualLatest) manualResult?.searches ?: 0 else cloud.autoRetailPaid
                     val hits=if(manualLatest) manualResult?.pricedHits ?: 0 else cloud.autoRetailHits
                     if(cloud.lastRetailMode=="session" && cloud.autoRetailFamilyLimit>0) {
-                      Text("${cloud.autoRetailFamilies}/${cloud.autoRetailFamilyLimit} families · ${cloud.autoRetailChecked} product checks",
+                      Text("${cloud.autoRetailFamilies}/${cloud.autoRetailFamilyLimit} families started · ${cloud.autoRetailChecked} product checks",
                         style=MaterialTheme.typography.labelSmall)
                       Text("$paid/${cloud.autoRetailSearchLimit} web searches · $hits priced hits",style=MaterialTheme.typography.labelSmall)
                     }else if(!cloud.retailStatusUnresolved || paid>0 || hits>0) Text("$paid web searches · $hits priced hits",style=MaterialTheme.typography.labelSmall)
