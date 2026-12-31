@@ -6865,6 +6865,35 @@ private fun CloudAutomationPanel(snapshot: CloudAutomationSnapshot) {
   }
 }
 
+// Snapshot of the fixed, trial-credit-limited broad retail experiment.
+// No provider request is submitted by checking this status.
+private data class MerchantTrialSnapshot(
+  val status:String, val observedAt:Long, val offers:Int, val discountedRows:Int,
+  val webSearches:Int,val webSearchLimit:Int,val families:Int,val familiesChecked:Int,val catalogErrors:Int,
+  val catalogItems:Int,val comparisons:Int,val asins:Int,val livePrices:Int,val feeEstimates:Int,
+  val belowProfit:Int,val restricted:Int,val review:Int,val identityReview:Int,val sellerQuotes:Int,
+  val sellerChecks:Int,val shippingQuotes:Int,val pagesChecked:Int,val pagesParsed:Int,val pagePotential:Int
+) {
+  val finished:Boolean get()=status=="complete"
+  val label:String get()=when(status){
+    "complete"->"Product comparison complete"
+    "running"->"Comparing products with Amazon"
+    "awaiting_match"->"Retailer offers collected"
+    "awaiting_data","pending","posting","queued"->"Collecting retailer offers"
+    else->"Retailer trial: "+status.replace('_',' ')
+  }
+  companion object {
+    fun read(j:JSONObject?):MerchantTrialSnapshot? {
+      if(j==null || j.optInt("version")<1 || !j.optBoolean("active"))return null
+      fun n(k:String)=j.optInt(k).coerceAtLeast(0)
+      return MerchantTrialSnapshot(j.optString("status"),j.optLong("observedAt"),n("offers"),n("discountedRows"),
+        n("webSearches"),n("webSearchLimit"),n("families"),n("familiesChecked"),n("catalogErrors"),n("catalogItems"),
+        n("comparisons"),n("asins"),n("livePrices"),n("feeEstimates"),n("belowProfit"),n("restricted"),n("review"),
+        n("identityReview"),n("sellerQuotes"),n("sellerChecks"),n("shippingQuotes"),n("pagesChecked"),n("pagesParsed"),n("pagePotential"))
+    }
+  }
+}
+
 private object CloudIntelligence {
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
   private val network = Mutex()
@@ -6874,6 +6903,25 @@ private object CloudIntelligence {
   private val retentionMs = 6L * 24 * 60 * 60 * 1000
   var continuousSnapshot by mutableStateOf<CloudAutomationSnapshot?>(null)
     private set
+  var merchantTrial by mutableStateOf<MerchantTrialSnapshot?>(null)
+    private set
+  var merchantTrialChecking by mutableStateOf(false)
+    private set
+  var merchantTrialMessage by mutableStateOf("")
+    private set
+  fun refreshMerchantTrial() {
+    if(token.isBlank() || merchantTrialChecking || busy)return
+    merchantTrialChecking=true
+    scope.launch {
+      try {
+        val data=network.withLock { cloudRequest("personal/retail/trial-status",token) }
+        merchantTrial=MerchantTrialSnapshot.read(data.optJSONObject("merchantTrial"))
+        merchantTrialMessage=""
+      } catch(e:CancellationException){throw e}
+      catch(e:Exception){checkAuthentication(e);merchantTrialMessage="Status unavailable · last counts retained"}
+      finally {merchantTrialChecking=false}
+    }
+  }
   // Short enqueue and GET calls only. The D1 job is executed by the cloud
   // scheduler, not by a long-lived phone HTTP request. Never retry POST.
   private fun retailerPending(response: JSONObject) =
@@ -7389,7 +7437,7 @@ private object CloudIntelligence {
       } catch (e: CancellationException) { throw e }
       catch (e: Exception) { checkAuthentication(e); status = errorMessage(e) }
       finally { busy = false }
-      if(connected&&lastRetailMode=="session"&&autoRetailSessionId.isNotBlank()&&retailStatusUnresolved)checkRetailSession(app)
+      if(connected&&merchantTrial==null&&lastRetailMode=="session"&&autoRetailSessionId.isNotBlank()&&retailStatusUnresolved)checkRetailSession(app)
     }
   }
 
@@ -7397,6 +7445,7 @@ private object CloudIntelligence {
     check(data.optInt("personalDatabaseVersion") >= 1)
     databaseVersion = data.optInt("personalDatabaseVersion")
     continuousSnapshot = CloudAutomationSnapshot.read(data)
+    merchantTrial = MerchantTrialSnapshot.read(data.optJSONObject("merchantTrial"))
     sellerEligibilityVersion = data.optInt("sellerEligibilityVersion", 0)
     sellerEligibilityConfigured = sellerEligibilityVersion >= 1 && data.optBoolean("sellerEligibilityConfigured", false)
     val eligibilityCounts = data.optJSONObject("sellerEligibilityCounts")
@@ -7622,7 +7671,7 @@ private object CloudIntelligence {
         network.withLock {
           withContext(Dispatchers.IO) { CloudCredentialStore.forget(context.applicationContext) }
           token = ""; connected = false; databaseOnly = false; replenishmentOnly = false; strategyOnly = false; profileDue = emptyMap()
-          continuousSnapshot = null
+          continuousSnapshot = null; merchantTrial=null; merchantTrialMessage=""
           manualRetailId = ""; manualRetailResult = null; manualRetailMessage = ""
           autoRetailLastId = ""; autoRetailSessionId=""; autoRetailLeads = emptyList(); autoRetailMessage = ""; lastRetailMode = ""; retailStatusUnresolved=false; autoRetailFamilies=0; autoRetailFamilyLimit=0; autoRetailSearchLimit=0
           prefs(context).edit().remove("manualRetailId").remove("autoRetailLastId").remove("autoRetailSessionId").remove("lastRetailMode").remove("retailStatusUnresolved").apply()
@@ -15314,6 +15363,8 @@ class MainActivity : ComponentActivity() {
         var manualRetailMode by remember { mutableStateOf(setting("manualRetailMode","keyword").takeIf { it in listOf("keyword","amazon_first","retailer_first") } ?: "keyword") }
         val retailOnly = sourcingEngine == "DataForSEO"
         val targetedRetail = retailOnly && !automaticMode
+        val merchantTrial = CloudIntelligence.merchantTrial
+        val merchantTrialActive = merchantTrial != null
         val ebayScanning = ScanRuntime.scanning
         val scanning = ebayScanning || CloudIntelligence.autoRetailRunning || CloudIntelligence.manualRetailRunning
         LaunchedEffect(Unit) { CloudIntelligence.restore(context) }
@@ -15910,6 +15961,11 @@ class MainActivity : ComponentActivity() {
                   ) {
                     when (activePage) {
                       FlipFinderPage.SCANNER -> {
+                  LaunchedEffect(merchantTrialActive,sourcingEngine) {
+                    if(merchantTrialActive && sourcingEngine!="eBay") {
+                      while(true) { delay(30000L); CloudIntelligence.refreshMerchantTrial() }
+                    }
+                  }
 
                   // -----------------------------------------------------
                   // DEAL SCANNER
@@ -15964,7 +16020,7 @@ class MainActivity : ComponentActivity() {
                     Text("Product search")
                   }
                   val direction = if (amazonFirst && valueFirst) "Value-First" else if (amazonFirst && hybridDiscovery && marketSweep) "Market Sweep" else if (amazonFirst && hybridDiscovery) "Hybrid" else if (amazonFirst) "Amazon-first" else "eBay-first"
-                  if (!automaticMode) {
+                  if (!automaticMode && !(retailOnly && merchantTrialActive)) {
                     if (retailOnly) {
                       CompactDropdown(manualRetailMode,listOf("keyword","amazon_first","retailer_first"),{
                         manualRetailMode=it; prefs.edit().putString("manualRetailMode",it).apply()
@@ -15985,11 +16041,12 @@ class MainActivity : ComponentActivity() {
                         }
                       })
                   }
-                  if (!targetedRetail) {
+                  if(retailOnly && merchantTrialActive) Text("Broad cloud trial · fixed sample. Product searches and scan settings will return in a later beta.",style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
+                  if (!targetedRetail && !(retailOnly && merchantTrialActive)) {
                     CompactHeader("Scan options",scanOptionsExpanded,{scanOptionsExpanded=!scanOptionsExpanded},
                       if(automaticMode) "${selectedCategories.size} categories" else "")
                   }
-                  if(!targetedRetail && scanOptionsExpanded) {
+                  if(!targetedRetail && scanOptionsExpanded && !(retailOnly && merchantTrialActive)) {
                   if(automaticMode) {
                     FinderCard(Modifier.fillMaxWidth()) {
                       Column(Modifier.padding(horizontal = 10.dp, vertical = 3.dp), verticalArrangement = Arrangement.spacedBy(0.dp)) {
@@ -16226,7 +16283,11 @@ class MainActivity : ComponentActivity() {
                       if (scanning) {
                         if(CloudIntelligence.autoRetailRunning)CloudIntelligence.requestAutoRetailStop(context)
                         if(ScanRuntime.scanning)ScanRuntime.requestStop()
-                      } else if(sourcingEngine!="eBay" && CloudIntelligence.retailStatusUnresolved && CloudIntelligence.hasRetailRequest) {
+                      } else if(retailOnly && merchantTrialActive) {
+                        CloudIntelligence.refreshMerchantTrial()
+                        ScanRuntime.searchMessage=""
+                        resultSource="Retailers";resultsExpanded=true
+                      } else if(sourcingEngine!="eBay" && !merchantTrialActive && CloudIntelligence.retailStatusUnresolved && CloudIntelligence.hasRetailRequest) {
                         CloudIntelligence.checkLatestRetail(context)
                       } else {
                         // Capture the selected settings so changes cannot affect a running scan.
@@ -16262,9 +16323,9 @@ class MainActivity : ComponentActivity() {
                               CloudIntelligence.startManualRetail(context,manualRetailMode,raw.take(180))
                             }
                           }
-                        }else if(sourcingEngine!="eBay" && (!CloudIntelligence.connected || (CloudIntelligence.continuousSnapshot?.retail?.automaticSearchVersion ?: 0)<4)){
+                        }else if(sourcingEngine!="eBay" && !merchantTrialActive && (!CloudIntelligence.connected || (CloudIntelligence.continuousSnapshot?.retail?.automaticSearchVersion ?: 0)<4)){
                           ScanRuntime.searchMessage="Deploy the cloud-session Worker and sync the connected database."
-                        }else if(sourcingEngine!="eBay" && (!mode || cloudOnly || retailPlan==null)){
+                        }else if(sourcingEngine!="eBay" && !merchantTrialActive && (!mode || cloudOnly || retailPlan==null)){
                           ScanRuntime.searchMessage="Open Scan options: select categories, enable Currently profitable, and check profit/cost settings."
                         }else if(sourcingEngine=="DataForSEO" && retailPlan!=null){
                           resultSource="All";resultsExpanded=true
@@ -16307,7 +16368,7 @@ class MainActivity : ComponentActivity() {
                               !cloudOnly && !marketSweep && !valueFirst && CloudIntelligence.connected && CloudIntelligence.useCandidates && CloudIntelligence.autoDiscover &&
                                 mode && amazonFirst && selectedCategories.size == productCategories.size, cloudOnly,
                               cloudOnly && CloudIntelligence.replenishmentOnly, cloudProfile, !cloudOnly && marketSweep, !cloudOnly && valueFirst))) {
-                            if(sourcingEngine=="Both" && retailPlan!=null)CloudIntelligence.startAutoRetail(context,retailPlan,afterEbay=true)
+                            if(sourcingEngine=="Both" && retailPlan!=null && !merchantTrialActive)CloudIntelligence.startAutoRetail(context,retailPlan,afterEbay=true)
                             if (Build.VERSION.SDK_INT >= 33 &&
                               context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED &&
                               !prefs.getBoolean("notificationPermissionAsked", false)) {
@@ -16326,7 +16387,8 @@ class MainActivity : ComponentActivity() {
                       stopRequested -> "Stopping..."
                       CloudIntelligence.manualRetailRunning -> "Waiting for search…"
                       scanning -> "Stop Scanning"
-                      sourcingEngine!="eBay" && CloudIntelligence.retailStatusUnresolved && CloudIntelligence.hasRetailRequest -> "Check pending search (free)"
+                      retailOnly && merchantTrialActive -> if(CloudIntelligence.merchantTrialChecking) "Checking progress…" else "Refresh retailer scan"
+                      sourcingEngine!="eBay" && !merchantTrialActive && CloudIntelligence.retailStatusUnresolved && CloudIntelligence.hasRetailRequest -> "Check pending search (free)"
                       !automaticMode -> "Search"
                       CloudIntelligence.databaseOnly && CloudIntelligence.strategyOnly -> "Scan ${cloudDiscoveryLabels[CloudIntelligence.discoveryStrategy]}"
                       CloudIntelligence.databaseOnly && CloudIntelligence.replenishmentOnly -> "Scan Replenishment"
@@ -16373,7 +16435,18 @@ class MainActivity : ComponentActivity() {
                   val research=manualResult?.hits.orEmpty().filter { it.reason!="review_lead" }
                   val manualLatest=cloud.lastRetailMode=="manual"
                   val retailMessage=if(manualLatest) cloud.manualRetailMessage else cloud.autoRetailMessage
-                  if((sourcingEngine!="eBay" && (cloud.hasRetailRequest || retailMessage.isNotBlank())) || cloud.retailStatusUnresolved || cloud.autoRetailRunning || cloud.manualRetailRunning) {
+                  if(merchantTrial!=null && sourcingEngine!="eBay") {
+                    Row(verticalAlignment=Alignment.CenterVertically) {
+                      Text(merchantTrial.label, color=MaterialTheme.colorScheme.primary,style=MaterialTheme.typography.bodyMedium,modifier=Modifier.weight(1f),fontWeight=FontWeight.Bold)
+                      HelpTip("Broad retailer trial","This beta reads the fixed cloud trial; it does not start another paid search. Catalog families: ${merchantTrial.familiesChecked}/${merchantTrial.families}; catalog errors: ${merchantTrial.catalogErrors}. ${merchantTrial.webSearches}/${merchantTrial.webSearchLimit} bulk web searches, ${merchantTrial.offers} distinct priced offers, ${merchantTrial.discountedRows} discounted rows. ${merchantTrial.asins} distinct ASINs, ${merchantTrial.livePrices} live selling prices, ${merchantTrial.feeEstimates} FBA estimates. ${merchantTrial.belowProfit} comparisons below profit floor, ${merchantTrial.review} require research, ${merchantTrial.identityReview} need identity review and ${merchantTrial.restricted} restricted. Seller quotes: ${merchantTrial.sellerQuotes}; priced shipping: ${merchantTrial.shippingQuotes}. Direct retailer pages checked: ${merchantTrial.pagesChecked}; parsed: ${merchantTrial.pagesParsed}. No trial comparison is purchase-ready. Existing eBay scans continue separately. Current screen filters do not rerun or change the fixed trial.")
+                    }
+                    Text("${merchantTrial.offers} retailer offers · ${merchantTrial.familiesChecked}/${merchantTrial.families} product families",style=MaterialTheme.typography.labelSmall)
+                    Text("${merchantTrial.catalogItems} Amazon catalog entries · ${merchantTrial.comparisons} comparisons",style=MaterialTheme.typography.labelSmall)
+                    Text("${merchantTrial.feeEstimates} fee estimates · ${merchantTrial.review} to review · 0 purchase-ready",style=MaterialTheme.typography.labelSmall)
+                    if(cloud.merchantTrialMessage.isNotBlank())Text(cloud.merchantTrialMessage,style=MaterialTheme.typography.labelSmall,color=MaterialTheme.colorScheme.error)
+                    Text("Trial · refresh uses no paid web searches",style=MaterialTheme.typography.labelSmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
+                  }
+                  if((!merchantTrialActive && ((sourcingEngine!="eBay" && (cloud.hasRetailRequest || retailMessage.isNotBlank())) || cloud.retailStatusUnresolved)) || cloud.autoRetailRunning || cloud.manualRetailRunning) {
                     Row(verticalAlignment=Alignment.CenterVertically) {
                       Text(retailMessage.ifBlank { if(cloud.retailStatusUnresolved) "Check saved request before starting another." else "Saved retailer search available" },style=MaterialTheme.typography.bodySmall,
                         color=MaterialTheme.colorScheme.primary,modifier=Modifier.weight(1f))
@@ -16391,7 +16464,7 @@ class MainActivity : ComponentActivity() {
                   Row(verticalAlignment=Alignment.CenterVertically) {
                     Text(if(cloud.connected) "Cloud · ${cloud.productCount ?: 0} products" else "Cloud not connected",
                       style=MaterialTheme.typography.labelSmall,modifier=Modifier.weight(1f))
-                    if(sourcingEngine!="eBay") {
+                    if(sourcingEngine!="eBay" && !merchantTrialActive) {
                       val usage=cloudRetail?.trialUsed
                       val cap=cloudRetail?.trialLimit
                       if(usage!=null && cap!=null) HelpTip("Retailer search allowance","Trial: $usage/$cap requests. Today: ${cloudRetail?.dailyUsed ?: 0}/${cloudRetail?.dailyLimit ?: 16}. Shared by manual, automatic and background retailer searches. Check status is free.")
@@ -16585,7 +16658,7 @@ class MainActivity : ComponentActivity() {
                     }
                   }
                   if (resultsExpanded && shownAsins.isEmpty() && (resultSource=="eBay" || research.isEmpty())) {
-                    Text(if (scanning || cloud.retailStatusUnresolved && resultSource!="eBay") "Waiting for matches…" else "No qualifying comparisons to display.", style = MaterialTheme.typography.bodySmall)
+                    Text(if (scanning || !merchantTrialActive && cloud.retailStatusUnresolved && resultSource!="eBay") "Waiting for matches…" else if(merchantTrialActive && resultSource!="eBay") "No purchase-ready retailer trial comparisons." else "No qualifying comparisons to display.", style = MaterialTheme.typography.bodySmall)
                   }
                   HorizontalDivider()
                   Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
