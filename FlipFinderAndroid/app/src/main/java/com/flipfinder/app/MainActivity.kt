@@ -6658,6 +6658,75 @@ private fun nextAutoRetailQuery(context: Context,plan: AutoRetailPlan,retailerFi
   return DiscoveryQuery(term,category,seed.categoryId)
 }
 
+private data class CloudHistoryWatch(
+  val asin: String, val listingId: String, val checkedAt: Long, val current: Long,
+  val target: Long, val packs: Int, val landed: Long, val fees: Long,
+  val prep: Long, val buffer: Long, val upside: Long, val coverage: Int,
+  val drops30: Int?, val monthly: Int?, val eligibility: String
+) {
+  companion object {
+    fun read(row: JSONObject, now: Long): CloudHistoryWatch? {
+      val asin=row.optString("asin")
+      val listing=row.optString("listing_id")
+      val checked=row.optLong("checked_ms",-1)
+      val packs=row.optInt("packs",0)
+      val eligibility=row.optString("eligibility")
+      if(row.optString("status")!="watch_only" || !cloudValidAsin(asin) ||
+        !cloudFeedbackIdPattern.matches(listing) || !listing.endsWith("|0") ||
+        checked !in (now-7L*24*60*60*1000)..(now+60000L) || packs !in 1..24 ||
+        eligibility !in listOf("clear","approval_required"))return null
+      fun cents(k:String): Long?=row.optLong(k,-1).takeIf { it in 0L..1_000_000_000L }
+      val current=cents("current_cents")?:return null
+      val target=cents("target_cents")?:return null
+      val landed=cents("landed_cents")?:return null
+      val fees=cents("historical_fee_cents")?:return null
+      val prep=cents("prep_cents")?:return null
+      val buffer=cents("buffer_cents")?:return null
+      val upside=cents("hypothetical_profit_cents")?:return null
+      val coverage=row.optInt("coverage_days",0)
+      if(current<=0 || target<=current || current*100>target*80 || landed<=0 ||
+        fees<=0 || fees%packs!=0L || coverage !in 60..90 || upside<=0 ||
+        target*packs-landed-fees-prep-buffer!=upside)return null
+      val drops=row.optInt("drops30",-1).takeIf { it>=0 }
+      val monthly=row.optInt("monthly_sold",-1).takeIf { it>=0 }
+      if((drops?:0)<8 && (monthly?:0)<10)return null
+      return CloudHistoryWatch(asin,listing,checked,current,target,packs,landed,fees,prep,buffer,upside,coverage,drops,monthly,eligibility)
+    }
+  }
+}
+
+@Composable
+private fun HistoricalWatchCard(watch: CloudHistoryWatch) {
+  val yellow=Color(0xFFFFC653)
+  val time=DateTimeFormatter.ofPattern("MMM d · h:mm a",Locale.US).withZone(ZoneId.systemDefault()).format(Instant.ofEpochMilli(watch.checkedAt))
+  FinderCard(Modifier.fillMaxWidth()) {
+    Column(Modifier.padding(8.dp),verticalArrangement=Arrangement.spacedBy(3.dp)) {
+      Text("Historical watch · ${watch.asin}",fontWeight=FontWeight.Bold)
+      Text("Hypothetical net ${money(watch.upside/100.0)} · not current profit",color=yellow)
+      Text("Amazon at check ${money(watch.current/100.0)} → historical target ${money(watch.target/100.0)} per pack")
+      Text("eBay delivered ${money(watch.landed/100.0)} · ${watch.packs} pack(s) · scenario fees ${money(watch.fees/100.0)}",
+        style=MaterialTheme.typography.labelSmall)
+      Text("${watch.coverage} days of pricing coverage · ${watch.monthly?.let { "~$it monthly sold estimate" } ?: "${watch.drops30} rank drops / 30 days"}",
+        style=MaterialTheme.typography.labelSmall)
+      Text("Checked $time · ${if(watch.eligibility=="approval_required") "Amazon approval required" else "recheck seller eligibility"}",
+        style=MaterialTheme.typography.labelSmall)
+      Text("Price recovery is uncertain. Do not buy based on this scenario alone.",color=yellow,style=MaterialTheme.typography.labelSmall)
+      Row(horizontalArrangement=Arrangement.spacedBy(4.dp)) {
+        ProductLink("Open eBay",canonicalEbayUrl(watch.listingId))
+        ProductLink("Open Amazon","https://www.amazon.com/dp/${watch.asin}")
+      }
+    }
+  }
+}
+
+@Composable
+private fun HistoricalWatchSection(rows: List<CloudHistoryWatch>) {
+  if(rows.isEmpty())return
+  var opened by remember { mutableStateOf(false) }
+  CompactHeader("Historical watches",opened,{opened=!opened},"${rows.size} review only")
+  if(opened)for(row in rows)key("historical-watch:${row.asin}:${row.listingId}") { HistoricalWatchCard(row) }
+}
+
 private data class CloudAutomationSnapshot(
   val enabled: Boolean, val observedAt: Long, val scoutStatus: String,
   val scoutFinished: Long, val recentNew: Int, val recentSearch: Int, val recentLeads: Int,
@@ -6668,7 +6737,8 @@ private data class CloudAutomationSnapshot(
   val outcomes: List<Pair<String, Int>>, val deals: List<CloudVerifiedRetailQuote>,
   val recoveryEnabled: Boolean, val recoveryLookups: Int, val recovered: Int, val modelHints: Int, val sealedLots: Int,
   val packMinimum: Long?, val history: List<CloudVerifiedRetailQuote>, val retail: CloudRetailSnapshot?,
-  val packagingReviews: List<CloudVerifiedRetailQuote> = emptyList()
+  val packagingReviews: List<CloudVerifiedRetailQuote> = emptyList(),
+  val historicalWatches: List<CloudHistoryWatch> = emptyList()
 ) {
   companion object {
     fun read(data: JSONObject): CloudAutomationSnapshot? {
@@ -6680,6 +6750,7 @@ private data class CloudAutomationSnapshot(
       val rows = verify?.optJSONArray("allDeals") ?: verify?.optJSONArray("deals") ?: JSONArray()
       val historyRows = verify?.optJSONArray("history") ?: JSONArray()
       val packagingRows = verify?.optJSONArray("packagingReviews") ?: JSONArray()
+      val historicalRows = verify?.optJSONObject("historicalWatch")?.takeIf { it.optBoolean("watchOnly") }?.optJSONArray("rows") ?: JSONArray()
       val recovery = verify?.optJSONObject("recovery")
       val counts = verify?.optJSONArray("outcomes") ?: JSONArray()
       return CloudAutomationSnapshot(scout.optBoolean("enabled"),now,scout.optString("last_status","not_started"),
@@ -6709,6 +6780,9 @@ private data class CloudAutomationSnapshot(
         CloudRetailSnapshot.read(scout.optJSONObject("retail"),now),
         (0 until minOf(packagingRows.length(),20)).mapNotNull { n ->
           packagingRows.optJSONObject(n)?.let { CloudVerifiedRetailQuote.read(it,now,packagingReview=true) }
+        }.distinctBy { it.asin to it.listingId },
+        (0 until minOf(historicalRows.length(),20)).mapNotNull { n ->
+          historicalRows.optJSONObject(n)?.let { CloudHistoryWatch.read(it,now) }
         }.distinctBy { it.asin to it.listingId })
     }
   }
@@ -16871,6 +16945,7 @@ class MainActivity : ComponentActivity() {
                     for(quote in freshQuotes) key("cloud:${quote.asin}:${quote.listingId}") { FreshCloudQuoteCard(quote) }
                     if(packagingReviews.isNotEmpty()) Text("Packaging confirmation needed · review only",style=MaterialTheme.typography.labelMedium,color=Color(0xFFFFC653))
                     for(quote in packagingReviews) key("cloud-review:${quote.asin}:${quote.listingId}") { FreshCloudQuoteCard(quote) }
+                    HistoricalWatchSection(cloud.continuousSnapshot?.historicalWatches.orEmpty())
                   }
                   if(resultsExpanded && resultSource!="eBay") {
                     if(merchantReviews.isNotEmpty() && (merchantTrial?.review?:0)>merchantReviews.size) Text("Top ${merchantReviews.size} review comparisons",style=MaterialTheme.typography.labelSmall)
