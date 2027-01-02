@@ -7046,6 +7046,44 @@ private fun MerchantReviewCard(r:MerchantReview,previous:Boolean=false,recoveryH
   }
 }
 
+private data class MerchantScarcity(
+  val asin:String,val title:String,val amazonTitle:String,val seller:String,val price:Long,val pack:Int,
+  val rank:Int,val observedAt:Long,val url:String,val linkKind:String
+) {
+  companion object {
+    fun read(j:JSONObject):MerchantScarcity? {
+      val asin=j.optString("asin");val url=j.optString("url")
+      val uri=runCatching{java.net.URI(url)}.getOrNull()
+      if(!cloudValidAsin(asin)||uri==null||uri.scheme!="https"||uri.host.isNullOrBlank()||uri.userInfo!=null||uri.port!=-1||
+        url.length>1800||j.optString("eligibility")=="restricted"||j.optString("status")!="no_new_offer_watch")return null
+      val title=j.optString("title").take(260);val amazon=j.optString("amazonTitle").take(260);val seller=j.optString("seller").take(100)
+      val price=j.optLong("price",-1L);val pack=j.optInt("pack")
+      if(title.isBlank()||amazon.isBlank()||seller.isBlank()||price<=0||pack !in 1..120)return null
+      return MerchantScarcity(asin,title,amazon,seller,price,pack,j.optInt("rank"),j.optLong("observedAt"),url,j.optString("linkKind"))
+    }
+  }
+}
+
+@Composable
+private fun MerchantScarcityCard(r:MerchantScarcity,now:Long) {
+  FinderCard(Modifier.fillMaxWidth()) {
+    Column(Modifier.padding(8.dp),verticalArrangement=Arrangement.spacedBy(3.dp)) {
+      Text("Scarcity watch · no new-offer price returned",style=MaterialTheme.typography.labelMedium,color=Color(0xFFFFC653))
+      Text(r.amazonTitle,style=MaterialTheme.typography.titleSmall)
+      Text("${r.seller} · ${money(r.price/100.0)} retail · ${r.pack}-unit pack",style=MaterialTheme.typography.bodySmall)
+      if(r.amazonTitle!=r.title)Text(r.title,style=MaterialTheme.typography.bodySmall)
+      Text(if(r.rank>0)"Amazon rank: ${r.rank}" else "Rank unavailable",style=MaterialTheme.typography.labelSmall)
+      if(r.observedAt<=0L||now-r.observedAt>86400000L)Text("Price check is old or undated",style=MaterialTheme.typography.labelSmall,color=Color(0xFFFFC653))
+      CopyIdentifierLine("ASIN",r.asin)
+      Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+        ProductLink(when(r.linkKind){"direct"->"Open retailer";"shopping"->"Shopping result";else->"Find retailer"},r.url)
+        ProductLink("Open Amazon","https://www.amazon.com/dp/${r.asin}")
+      }
+      Text("No live resale price, fees or profit confirmed. Verify variant, availability, checkout, demand and selling eligibility before buying.",style=MaterialTheme.typography.labelSmall,color=Color(0xFFFFC653))
+    }
+  }
+}
+
 private data class MerchantTrialSnapshot(
   val status:String, val observedAt:Long, val offers:Int, val discountedRows:Int,
   val webSearches:Int,val webSearchLimit:Int,val families:Int,val familiesChecked:Int,val catalogErrors:Int,
@@ -7054,7 +7092,7 @@ private data class MerchantTrialSnapshot(
   val sellerChecks:Int,val shippingQuotes:Int,val pagesChecked:Int,val pagesParsed:Int,val pagePotential:Int,
   val version:Int,val batch:Int,val batchesLeft:Int,val inProgress:Boolean,val note:String,val runId:String,
   val reviews:List<MerchantReview>,val rejections:String,val providerRestricted:Boolean=false,val diagnostics:String="",
-  val mode:String="discount",val previousReviews:List<MerchantReview> = emptyList(),val previousAt:Long=0L,val recoveryRows:List<MerchantReview> = emptyList(),val replayAvailable:Boolean=false,val sourceObservedAt:Long=0L
+  val mode:String="discount",val previousReviews:List<MerchantReview> = emptyList(),val previousAt:Long=0L,val recoveryRows:List<MerchantReview> = emptyList(),val replayAvailable:Boolean=false,val sourceObservedAt:Long=0L,val scarcityRows:List<MerchantScarcity> = emptyList()
 ) {
   val finished:Boolean get()=status=="complete"
   val label:String get()=if(providerRestricted && mode!="recheck") "DataForSEO paused · account restricted (40201)" else when(status){
@@ -7075,6 +7113,8 @@ private data class MerchantTrialSnapshot(
       val rejects=j.optJSONArray("rejections")?:JSONArray()
       val recoveryRows=j.optJSONArray("recoveryRows")?:JSONArray()
       val recovery=(0 until minOf(recoveryRows.length(),40)).mapNotNull{recoveryRows.optJSONObject(it)?.let { row -> MerchantReview.read(row) }}.filter{it.recoveryTarget>0}
+      val scarcity=j.optJSONArray("scarcityRows")?:JSONArray()
+      val scarcityRows=(0 until minOf(scarcity.length(),20)).mapNotNull{scarcity.optJSONObject(it)?.let{row->MerchantScarcity.read(row)}}
       val previous=j.optJSONArray("previousReviewRows")?:JSONArray()
       val previousReviews=(0 until minOf(previous.length(),12)).mapNotNull{previous.optJSONObject(it)?.let { row -> MerchantReview.read(row) }}
       val diagnostic=j.optJSONObject("diagnostics")
@@ -7098,7 +7138,7 @@ private data class MerchantTrialSnapshot(
         n("comparisons"),n("asins"),n("livePrices"),n("feeEstimates"),n("belowProfit"),n("restricted"),n("review"),
         n("identityReview"),n("sellerQuotes"),n("sellerChecks"),n("shippingQuotes"),n("pagesChecked"),n("pagesParsed"),n("pagePotential"),
         j.optInt("version"),n("batch"),n("batchesLeft"),j.optBoolean("inProgress"),j.optString("note","").takeIf{it!="null"}.orEmpty(),j.optString("runId"),
-        reviews,reasons.joinToString(" · "),j.optBoolean("providerRestricted"),diag,j.optString("mode","discount"),previousReviews,j.optLong("previousAt"),recovery,j.optBoolean("replayAvailable"),j.optLong("sourceObservedAt"))
+        reviews,reasons.joinToString(" · "),j.optBoolean("providerRestricted"),diag,j.optString("mode","discount"),previousReviews,j.optLong("previousAt"),recovery,j.optBoolean("replayAvailable"),j.optLong("sourceObservedAt"),scarcityRows)
     }
   }
 }
@@ -15625,6 +15665,7 @@ class MainActivity : ComponentActivity() {
         val recoveryCandidates=merchantTrial?.recoveryRows.orEmpty()
         var recoveryHistory by remember { mutableStateOf<Map<String,PriceHistoryStats>>(emptyMap()) }
         var recoveryExpanded by rememberSaveable { mutableStateOf(false) }
+        var scarcityExpanded by rememberSaveable { mutableStateOf(false) }
         LaunchedEffect(recoveryCandidates,MarketUi.revision) {
           recoveryHistory=withContext(Dispatchers.IO) {
             runCatching {
@@ -16965,6 +17006,14 @@ class MainActivity : ComponentActivity() {
                     if(merchantPrevious.isNotEmpty()) {
                       Text("Previous scan · prices may have changed",style=MaterialTheme.typography.labelMedium,color=Color(0xFFFFC653))
                       for(review in merchantPrevious) key("merchant-previous:${review.asin}:${review.url}:${review.sourcePrice}") { MerchantReviewCard(review,previous=true) }
+                    }
+                    val scarcity=merchantTrial?.scarcityRows.orEmpty()
+                    if(scarcity.isNotEmpty()) {
+                      CompactHeader("Scarcity watch · research only",scarcityExpanded,{scarcityExpanded=!scarcityExpanded},"${scarcity.size}")
+                      if(scarcityExpanded) {
+                        Text("Amazon did not return a new-offer price for these matched families. Not a stock guarantee or profitable deal.",style=MaterialTheme.typography.labelSmall,color=Color(0xFFFFC653))
+                        for(r in scarcity)key("scarcity:${r.asin}"){ MerchantScarcityCard(r,resultNow) }
+                      }
                     }
                     val watch=recoveryCandidates.filter{it.asin in recoveryHistory}.take(12)
                     if(watch.isNotEmpty()) {
