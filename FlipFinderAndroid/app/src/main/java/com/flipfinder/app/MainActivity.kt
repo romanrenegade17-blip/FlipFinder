@@ -1183,7 +1183,9 @@ data class EbayListing(
   val reportedPackHints: List<Int> = emptyList(),
   val capturedComponentAbsence: Set<String> = emptySet(),
   val sellerDetail: ListingDetailEvidence = ListingDetailEvidence(),
-  val capturedRetailDisqualification: String? = null
+  val capturedRetailDisqualification: String? = null,
+  // Scheduling only: never use original price in the profit calculator.
+  val markdownPercent: Int = 0
 ) {
   internal val identityFacts by lazy { IdentityFacts(title, brand, model, models, identifiers, size) }
   internal val titleCounts by lazy { explicitCounts(title) }
@@ -2181,7 +2183,14 @@ private suspend fun searchEbayPage(query: DiscoveryQuery, limit: Int, offset: In
         material = firstAspect(item, "Material"),
         reportedPackHints = ebayReportedPackCounts(item).filter { it in 2..999 }.distinct(),
         capturedComponentAbsence = componentAbsenceEvidence(title, item.optString("shortDescription", "")),
-        capturedRetailDisqualification = retailSupplyDisqualification(title, item.optString("shortDescription", ""))
+        capturedRetailDisqualification = retailSupplyDisqualification(title, item.optString("shortDescription", "")),
+        markdownPercent = item.optJSONObject("marketingPrice")?.let { mark ->
+          val original = mark.optJSONObject("originalPrice")
+          val old = original?.optString("value")?.toDoubleOrNull()
+          if (mark.optString("priceTreatment") == "MARKDOWN" && currency == "USD" &&
+              original?.optString("currency") == "USD" && old != null && old.isFinite() &&
+              price > 0.0 && old > price) ((old - price) / old * 100.0).toInt().coerceIn(0,99) else 0
+        } ?: 0
       )
     )
   }
@@ -6393,10 +6402,10 @@ private data class CloudVerifiedRetailQuote(
   val expiresAt: Long, val landed: Long, val sale: Long, val fees: Long,
   val prep: Long, val buffer: Long, val profit: Long, val minimum: Long,
   val eligibility: String, val packs: Int, val sourceAsin: String, val historical: Boolean,
-  val lastAttemptOutcome: String
+  val lastAttemptOutcome: String, val packagingReview: Boolean = false
 ) {
   companion object {
-    fun read(row: JSONObject, now: Long, historical: Boolean = false): CloudVerifiedRetailQuote? {
+    fun read(row: JSONObject, now: Long, historical: Boolean = false, packagingReview: Boolean = false): CloudVerifiedRetailQuote? {
       val asin = row.optString("asin")
       val id = row.optString("listing_id")
       val zip = row.optString("zip")
@@ -6406,13 +6415,13 @@ private data class CloudVerifiedRetailQuote(
       val outcome = row.optString("outcome")
       val packs = row.optInt("pack_count", 1)
       val sourceAsin = row.optString("source_asin", asin)
-      if (packs !in 1..24 || !cloudValidAsin(sourceAsin) ||
+      if ((packagingReview && (historical || packs != 1 || sourceAsin != asin)) || packs !in 1..24 || !cloudValidAsin(sourceAsin) ||
           (historical && (checkedAt < now - 30L * 24 * 60 * 60 * 1000L || row.optInt("historical_only") != 1))) return null
       if (!cloudValidAsin(asin) || !cloudFeedbackIdPattern.matches(id) || !id.endsWith("|0") ||
           !zip.matches(Regex("[0-9]{5}")) || checkedAt <= 0 || checkedAt > now + 60000L ||
           (!historical && expires <= now) || expires <= checkedAt || expires > checkedAt + 2L * 60 * 60 * 1000L ||
           (eligibility != "clear" && eligibility != "approval_required") ||
-          outcome != "qualified_$eligibility") return null
+          outcome != (if(packagingReview) "packaging_review" else "qualified_$eligibility")) return null
       fun cents(key: String): Long? = row.optLong(key, -1L).takeIf { it in 0L..1_000_000_000L }
       val landed = cents("landed_cents") ?: return null
       val sale = cents("sell_cents") ?: return null
@@ -6425,7 +6434,7 @@ private data class CloudVerifiedRetailQuote(
       if (profit < packs * packMinimum || sale % packs != 0L || fees % packs != 0L || prep % packs != 0L) return null
       if (landed <= 0 || sale <= 0 || fees <= 0 || minimum <= 0 || profit < minimum ||
           sale - landed - fees - prep - buffer != profit) return null
-      return CloudVerifiedRetailQuote(asin,id,zip,checkedAt,expires,landed,sale,fees,prep,buffer,profit,minimum,eligibility,packs,sourceAsin,historical,row.optString("last_attempt_outcome",outcome))
+      return CloudVerifiedRetailQuote(asin,id,zip,checkedAt,expires,landed,sale,fees,prep,buffer,profit,minimum,eligibility,packs,sourceAsin,historical,row.optString("last_attempt_outcome",outcome),packagingReview)
     }
   }
 }
@@ -6649,6 +6658,75 @@ private fun nextAutoRetailQuery(context: Context,plan: AutoRetailPlan,retailerFi
   return DiscoveryQuery(term,category,seed.categoryId)
 }
 
+private data class CloudHistoryWatch(
+  val asin: String, val listingId: String, val checkedAt: Long, val current: Long,
+  val target: Long, val packs: Int, val landed: Long, val fees: Long,
+  val prep: Long, val buffer: Long, val upside: Long, val coverage: Int,
+  val drops30: Int?, val monthly: Int?, val eligibility: String
+) {
+  companion object {
+    fun read(row: JSONObject, now: Long): CloudHistoryWatch? {
+      val asin=row.optString("asin")
+      val listing=row.optString("listing_id")
+      val checked=row.optLong("checked_ms",-1)
+      val packs=row.optInt("packs",0)
+      val eligibility=row.optString("eligibility")
+      if(row.optString("status")!="watch_only" || !cloudValidAsin(asin) ||
+        !cloudFeedbackIdPattern.matches(listing) || !listing.endsWith("|0") ||
+        checked !in (now-7L*24*60*60*1000)..(now+60000L) || packs !in 1..24 ||
+        eligibility !in listOf("clear","approval_required"))return null
+      fun cents(k:String): Long?=row.optLong(k,-1).takeIf { it in 0L..1_000_000_000L }
+      val current=cents("current_cents")?:return null
+      val target=cents("target_cents")?:return null
+      val landed=cents("landed_cents")?:return null
+      val fees=cents("historical_fee_cents")?:return null
+      val prep=cents("prep_cents")?:return null
+      val buffer=cents("buffer_cents")?:return null
+      val upside=cents("hypothetical_profit_cents")?:return null
+      val coverage=row.optInt("coverage_days",0)
+      if(current<=0 || target<=current || current*100>target*80 || landed<=0 ||
+        fees<=0 || fees%packs!=0L || coverage !in 60..90 || upside<=0 ||
+        target*packs-landed-fees-prep-buffer!=upside)return null
+      val drops=row.optInt("drops30",-1).takeIf { it>=0 }
+      val monthly=row.optInt("monthly_sold",-1).takeIf { it>=0 }
+      if((drops?:0)<8 && (monthly?:0)<10)return null
+      return CloudHistoryWatch(asin,listing,checked,current,target,packs,landed,fees,prep,buffer,upside,coverage,drops,monthly,eligibility)
+    }
+  }
+}
+
+@Composable
+private fun HistoricalWatchCard(watch: CloudHistoryWatch) {
+  val yellow=Color(0xFFFFC653)
+  val time=DateTimeFormatter.ofPattern("MMM d · h:mm a",Locale.US).withZone(ZoneId.systemDefault()).format(Instant.ofEpochMilli(watch.checkedAt))
+  FinderCard(Modifier.fillMaxWidth()) {
+    Column(Modifier.padding(8.dp),verticalArrangement=Arrangement.spacedBy(3.dp)) {
+      Text("Historical watch · ${watch.asin}",fontWeight=FontWeight.Bold)
+      Text("Hypothetical net ${money(watch.upside/100.0)} · not current profit",color=yellow)
+      Text("Amazon at check ${money(watch.current/100.0)} → historical target ${money(watch.target/100.0)} per pack")
+      Text("eBay delivered ${money(watch.landed/100.0)} · ${watch.packs} pack(s) · scenario fees ${money(watch.fees/100.0)}",
+        style=MaterialTheme.typography.labelSmall)
+      Text("${watch.coverage} days of pricing coverage · ${watch.monthly?.let { "~$it monthly sold estimate" } ?: "${watch.drops30} rank drops / 30 days"}",
+        style=MaterialTheme.typography.labelSmall)
+      Text("Checked $time · ${if(watch.eligibility=="approval_required") "Amazon approval required" else "recheck seller eligibility"}",
+        style=MaterialTheme.typography.labelSmall)
+      Text("Price recovery is uncertain. Do not buy based on this scenario alone.",color=yellow,style=MaterialTheme.typography.labelSmall)
+      Row(horizontalArrangement=Arrangement.spacedBy(4.dp)) {
+        ProductLink("Open eBay",canonicalEbayUrl(watch.listingId))
+        ProductLink("Open Amazon","https://www.amazon.com/dp/${watch.asin}")
+      }
+    }
+  }
+}
+
+@Composable
+private fun HistoricalWatchSection(rows: List<CloudHistoryWatch>) {
+  if(rows.isEmpty())return
+  var opened by remember { mutableStateOf(false) }
+  CompactHeader("Historical watches",opened,{opened=!opened},"${rows.size} review only")
+  if(opened)for(row in rows)key("historical-watch:${row.asin}:${row.listingId}") { HistoricalWatchCard(row) }
+}
+
 private data class CloudAutomationSnapshot(
   val enabled: Boolean, val observedAt: Long, val scoutStatus: String,
   val scoutFinished: Long, val recentNew: Int, val recentSearch: Int, val recentLeads: Int,
@@ -6658,7 +6736,9 @@ private data class CloudAutomationSnapshot(
   val minProfit: Long?, val prep: Long?, val bufferBps: Int?,
   val outcomes: List<Pair<String, Int>>, val deals: List<CloudVerifiedRetailQuote>,
   val recoveryEnabled: Boolean, val recoveryLookups: Int, val recovered: Int, val modelHints: Int, val sealedLots: Int,
-  val packMinimum: Long?, val history: List<CloudVerifiedRetailQuote>, val retail: CloudRetailSnapshot?
+  val packMinimum: Long?, val history: List<CloudVerifiedRetailQuote>, val retail: CloudRetailSnapshot?,
+  val packagingReviews: List<CloudVerifiedRetailQuote> = emptyList(),
+  val historicalWatches: List<CloudHistoryWatch> = emptyList()
 ) {
   companion object {
     fun read(data: JSONObject): CloudAutomationSnapshot? {
@@ -6669,6 +6749,8 @@ private data class CloudAutomationSnapshot(
       val config = verify?.optJSONObject("config")
       val rows = verify?.optJSONArray("allDeals") ?: verify?.optJSONArray("deals") ?: JSONArray()
       val historyRows = verify?.optJSONArray("history") ?: JSONArray()
+      val packagingRows = verify?.optJSONArray("packagingReviews") ?: JSONArray()
+      val historicalRows = verify?.optJSONObject("historicalWatch")?.takeIf { it.optBoolean("watchOnly") }?.optJSONArray("rows") ?: JSONArray()
       val recovery = verify?.optJSONObject("recovery")
       val counts = verify?.optJSONArray("outcomes") ?: JSONArray()
       return CloudAutomationSnapshot(scout.optBoolean("enabled"),now,scout.optString("last_status","not_started"),
@@ -6695,7 +6777,13 @@ private data class CloudAutomationSnapshot(
         (0 until minOf(historyRows.length(), 20)).mapNotNull { n ->
           historyRows.optJSONObject(n)?.let { CloudVerifiedRetailQuote.read(it, now, true) }
         }.distinctBy { it.asin to it.listingId },
-        CloudRetailSnapshot.read(scout.optJSONObject("retail"),now))
+        CloudRetailSnapshot.read(scout.optJSONObject("retail"),now),
+        (0 until minOf(packagingRows.length(),20)).mapNotNull { n ->
+          packagingRows.optJSONObject(n)?.let { CloudVerifiedRetailQuote.read(it,now,packagingReview=true) }
+        }.distinctBy { it.asin to it.listingId },
+        (0 until minOf(historicalRows.length(),20)).mapNotNull { n ->
+          historicalRows.optJSONObject(n)?.let { CloudHistoryWatch.read(it,now) }
+        }.distinctBy { it.asin to it.listingId })
     }
   }
 }
@@ -6706,16 +6794,19 @@ private fun FreshCloudQuoteCard(quote: CloudVerifiedRetailQuote) {
   fun time(ms: Long) = DateTimeFormatter.ofPattern("MMM d · h:mm a",Locale.US).withZone(ZoneId.systemDefault()).format(Instant.ofEpochMilli(ms))
       FinderCard(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(8.dp),verticalArrangement=Arrangement.spacedBy(3.dp)) {
-          Text("eBay · Background quote · ${quote.asin}",style=MaterialTheme.typography.titleSmall,fontWeight=FontWeight.Bold)
+          Text(if(quote.packagingReview) "eBay · Packaging review · ${quote.asin}" else "eBay · Background quote · ${quote.asin}",
+            style=MaterialTheme.typography.titleSmall,fontWeight=FontWeight.Bold)
           if (quote.sourceAsin != quote.asin)
             Text("Recovered from ASIN ${quote.sourceAsin}",style=MaterialTheme.typography.labelSmall)
-          Text("Estimated ${if (quote.packs > 1) "lot" else "net"} profit ${amount(quote.profit)}",
-            color=if (quote.eligibility=="clear") Color(0xFF4BD184) else Color(0xFFFFC653),
-            style=MaterialTheme.typography.titleMedium)
+          val quoteColor=if (!quote.packagingReview && quote.eligibility=="clear") Color(0xFF4BD184) else Color(0xFFFFC653)
+          Text(if(quote.packagingReview) "Potential profit ${amount(quote.profit)}" else
+            "Estimated ${if (quote.packs > 1) "lot" else "net"} profit ${amount(quote.profit)}",
+            color=quoteColor,style=MaterialTheme.typography.titleMedium)
+          if(quote.packagingReview) Text("Exact barcode, brand and pack checked. Original factory seal not confirmed. Do not buy until confirmed.",
+            color=quoteColor,style=MaterialTheme.typography.bodySmall)
           Text(if (quote.eligibility=="clear") "New-condition listing restriction check: clear"
             else "Amazon approval required before buying/listing",
-            color=if (quote.eligibility=="clear") Color(0xFF4BD184) else Color(0xFFFFC653),
-            style=MaterialTheme.typography.bodySmall)
+            color=quoteColor,style=MaterialTheme.typography.bodySmall)
           if (quote.packs > 1)
             Text("${quote.packs} original retail packs · ${money(quote.profit / 100.0 / quote.packs)} profit per pack · ${money(quote.sale / 100.0 / quote.packs)} Amazon price per pack",
               style=MaterialTheme.typography.labelSmall)
@@ -12597,7 +12688,9 @@ private object ScanRuntime {
       // Start with diverse families and rotate intent instead of buying the
       // same "lot" page repeatedly. Clearance/closeout can surface singles;
       // wholesale/bulk/lot can surface true multi-unit sourcing opportunities.
-      val terms = listOf("lot", "wholesale", "clearance", "bulk", "closeout")
+      // Rotate genuinely different discount and inventory-clearance intents.
+      val terms = listOf("clearance", "lot", "closeout", "wholesale", "liquidation",
+        "bulk", "overstock", "surplus", "buyout", "clearance sale")
       fun intent(index: Int): String = terms[(cursor + index) % terms.size]
       val directBudget = if (wide != null && criteria?.quantityOnly != true) minOf(4, budget / 5) else 0
       val normal = rotating.mapIndexed { i, source -> source to intent(i) }
@@ -12825,6 +12918,7 @@ private object ScanRuntime {
         group.sortedWith(compareBy<SupplyCandidate> { freshDiscovery && ScanRuntime.previouslySeen(listingKey(it.listing)) }
           .thenByDescending { it.evidenceScore }
           .thenBy { discoveryUnitCost(it.listing, true) ?: Double.MAX_VALUE }
+          .thenByDescending { it.listing.markdownPercent }
           .thenByDescending { it.listing.quantityEvidence.count ?: 0 })
       }
       val selected = linkedMapOf<String, SupplyCandidate>()
@@ -12843,6 +12937,11 @@ private object ScanRuntime {
       if (config.scarcityDiscovery) addDiverse(ranked.map { group ->
         group.filter { it.relatedAsins.isNotEmpty() && scarcitySupplyCandidate(it.listing) }
       }, minOf(hybridDetailCap - independentReserve, maxOf(1, hybridDetailCap / 5)))
+      val markdownRoom = minOf(hybridDetailCap - independentReserve,
+        selected.size + maxOf(1, hybridDetailCap / 8))
+      addDiverse(ranked.map { group -> group.filter { it.relatedAsins.isNotEmpty() &&
+        it.listing.markdownPercent >= 20 }
+        .sortedByDescending { it.listing.markdownPercent } }, markdownRoom)
       addDiverse(ranked.map { group -> group.filter { it.relatedAsins.isNotEmpty() } }, hybridDetailCap - independentReserve)
       // Independent candidates may need their own targeted catalog query.
       // Do not select more independent detail checks than the lookup allowance.
@@ -16225,7 +16324,8 @@ class MainActivity : ComponentActivity() {
                       }
                       HelpTip("Retail discovery","Deals & clearance prioritizes sales, clearance, closeouts, liquidation, retired/discontinued products and bulk offers. General products searches without promotion terms. Each batch still checks exact products, pack quantities and Amazon fees.")
                     }
-                    Text(if(merchantTrial.providerRestricted)"Account restricted · waiting for provider restoration. No trial requests will be sent."
+                    Text(if(merchantTrial.inProgress && merchantTrial.mode=="recheck")"Rechecking saved offers with current Amazon data · no new DataForSEO charge."
+                      else if(merchantTrial.providerRestricted)"Account restricted · waiting for provider restoration. No trial requests will be sent."
                       else if(merchantTrial.version<2)"Deploy the updated Worker and sync to start a scan."
                       else if(merchantTrial.inProgress)"Cloud scan running · results update automatically."
                       else if(merchantTrial.batchesLeft>0)"Up to 800 offers · 10 broad searches · up to $0.04 trial credit"
@@ -16638,6 +16738,9 @@ class MainActivity : ComponentActivity() {
                   val ebayKeys=visibleScannerResults.map { it.amazon.asin to listingKey(it.ebay) }.toSet()
                   val freshQuotes=cloud.continuousSnapshot?.deals.orEmpty()
                     .filter { it.expiresAt>resultNow && (it.asin to it.listingId) !in ebayKeys }.sortedByDescending { it.profit }
+                  val packagingReviews=cloud.continuousSnapshot?.packagingReviews.orEmpty()
+                    .filter { it.expiresAt>resultNow && (it.asin to it.listingId) !in ebayKeys &&
+                      freshQuotes.none { q -> q.listingId==it.listingId } }.sortedByDescending { it.profit }
                   val research=manualResult?.hits.orEmpty().filter { it.reason!="review_lead" }
                   val manualLatest=cloud.lastRetailMode=="manual"
                   val retailMessage=if(manualLatest) cloud.manualRetailMessage else cloud.autoRetailMessage
@@ -16688,9 +16791,9 @@ class MainActivity : ComponentActivity() {
                   val merchantReviews=merchantTrial?.reviews.orEmpty()
                   val merchantPrevious=merchantTrial?.previousReviews.orEmpty()
                   val merchantResultAsins=(merchantReviews+merchantPrevious).map{it.asin}
-                  val allAsins=(visibleScannerGroups.map { it.first().amazon.asin }+allRetailLeads.map { it.asin }+freshQuotes.map { it.asin }+merchantResultAsins).distinct()
+                  val allAsins=(visibleScannerGroups.map { it.first().amazon.asin }+allRetailLeads.map { it.asin }+freshQuotes.map { it.asin }+packagingReviews.map { it.asin }+merchantResultAsins).distinct()
                   val shownAsins=when(resultSource) {
-                    "eBay"->(visibleScannerGroups.map { it.first().amazon.asin }+freshQuotes.map { it.asin }).distinct()
+                    "eBay"->(visibleScannerGroups.map { it.first().amazon.asin }+freshQuotes.map { it.asin }+packagingReviews.map { it.asin }).distinct()
                     "Retailers"->(allRetailLeads.map { it.asin }+merchantResultAsins).distinct()
                     else->allAsins
                   }
@@ -16852,6 +16955,9 @@ class MainActivity : ComponentActivity() {
 
                   if(resultsExpanded && resultSource!="Retailers") {
                     for(quote in freshQuotes) key("cloud:${quote.asin}:${quote.listingId}") { FreshCloudQuoteCard(quote) }
+                    if(packagingReviews.isNotEmpty()) Text("Packaging confirmation needed · review only",style=MaterialTheme.typography.labelMedium,color=Color(0xFFFFC653))
+                    for(quote in packagingReviews) key("cloud-review:${quote.asin}:${quote.listingId}") { FreshCloudQuoteCard(quote) }
+                    HistoricalWatchSection(cloud.continuousSnapshot?.historicalWatches.orEmpty())
                   }
                   if(resultsExpanded && resultSource!="eBay") {
                     if(merchantReviews.isNotEmpty() && (merchantTrial?.review?:0)>merchantReviews.size) Text("Top ${merchantReviews.size} review comparisons",style=MaterialTheme.typography.labelSmall)
