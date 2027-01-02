@@ -6871,7 +6871,7 @@ private data class MerchantReview(
   val url:String,val linkKind:String,val eligibility:String,val rank:Int,val sourcePrice:Long,val amazonPrice:Long,
   val buyPacks:Int,val sellPacks:Int,val sourcePack:Int,val amazonPack:Int,val leftover:Int,
   val buy:Long,val shipping:Long?,val fees:Long,val prep:Long,val buffer:Long,val revenue:Long,val profit:Long,
-  val required:Long,val maxShipping:Long,val quantityReview:Boolean,val identityReview:Boolean
+  val required:Long,val maxShipping:Long,val quantityReview:Boolean,val identityReview:Boolean,val markdownPct:Int=0,val recoveryTarget:Long=0L
 ) {
   companion object {
     fun read(j:JSONObject):MerchantReview? {
@@ -6879,32 +6879,40 @@ private data class MerchantReview(
       val uri=runCatching { java.net.URI(url) }.getOrNull()
       if(!cloudValidAsin(asin)||uri==null||uri.scheme!="https"||uri.host.isNullOrBlank()||uri.userInfo!=null||uri.port!=-1||url.length>1800||j.optString("eligibility")=="restricted")return null
       val title=j.optString("title").take(260);val amazonTitle=j.optString("amazonTitle").take(260); val seller=j.optString("seller").take(100)
-      if(title.isBlank()||amazonTitle.isBlank()||seller.isBlank()||!j.optString("status").startsWith("review_"))return null
+      if(title.isBlank()||amazonTitle.isBlank()||seller.isBlank()||!(j.optString("status").startsWith("review_")||j.optString("status")=="recovery_watch"))return null
       fun n(k:String)=j.optLong(k,-1L)
       val cost=n("buy");val revenue=n("revenue");val fees=n("fees");val prep=n("prep");val buffer=n("buffer");val profit=n("profit")
+      val recovery=j.optString("status")=="recovery_watch"
+      val target=if(recovery)n("recoveryTarget") else 0L
+      if(recovery&&(target<=n("amazonPrice")||target>n("amazonPrice")*1.75||j.optBoolean("identityReview")))return null
       val ship=if(j.isNull("shipping"))null else (n("shipping").takeIf{it>=0}?:return null)
       val buyPacks=j.optInt("buyPacks");val sellPacks=j.optInt("sellPacks")
       val sourcePack=j.optInt("sourcePack");val amazonPack=j.optInt("amazonPack");val left=j.optInt("leftover",-1)
-      if(listOf(cost,revenue,fees,prep,buffer,profit,n("sourcePrice"),n("amazonPrice"),n("required")).any{it<0}||
+      if(listOf(cost,revenue,fees,prep,buffer,n("sourcePrice"),n("amazonPrice"),n("required")).any{it<0}||
         cost<=0||revenue<=0||fees<=0||buyPacks !in 1..24||sellPacks !in 1..24||sourcePack !in 1..120||amazonPack !in 1..120||left !in 0..119||
         buyPacks*sourcePack!=sellPacks*amazonPack+left||n("sourcePrice")*buyPacks!=cost||n("amazonPrice")*sellPacks!=revenue||
-        revenue-cost-(ship?:0L)-fees-prep-buffer!=profit||profit<n("required"))return null
+        revenue-cost-(ship?:0L)-fees-prep-buffer!=profit||(!recovery&&profit<n("required"))||(recovery&&profit>=n("required")))return null
       return MerchantReview(asin,title,amazonTitle,seller,j.optString("status"),url,j.optString("linkKind"),j.optString("eligibility"),j.optInt("rank"),n("sourcePrice"),n("amazonPrice"),
-        buyPacks,sellPacks,sourcePack,amazonPack,left,cost,ship,fees,prep,buffer,revenue,profit,n("required"),n("maxShipping"),j.optBoolean("quantityReview"),j.optBoolean("identityReview"))
+        buyPacks,sellPacks,sourcePack,amazonPack,left,cost,ship,fees,prep,buffer,revenue,profit,n("required"),n("maxShipping"),j.optBoolean("quantityReview"),j.optBoolean("identityReview"),j.optInt("markdownPct").coerceIn(0,99),target)
     }
   }
 }
 @Composable
-private fun MerchantReviewCard(r:MerchantReview) {
+private fun MerchantReviewCard(r:MerchantReview,previous:Boolean=false,recoveryHistory:PriceHistoryStats?=null) {
   val warning=Color(0xFFFFC653)
   fun amount(cents:Long)=money(cents/100.0)
   val acquisition=r.buy+(r.shipping?:0L)+r.prep+r.buffer
   var details by remember(r.asin,r.url,r.buyPacks){mutableStateOf(false)}
   FinderCard(Modifier.fillMaxWidth()) {
     Column(Modifier.padding(10.dp),verticalArrangement=Arrangement.spacedBy(5.dp)) {
-      Text("REVIEW ONLY",color=warning,style=MaterialTheme.typography.labelMedium,fontWeight=FontWeight.Bold)
-      Text(if(r.shipping==null) "Potential profit up to "+amount(r.profit) else "Estimated lot profit "+amount(r.profit),color=warning,style=MaterialTheme.typography.titleLarge)
+      Text(if(recoveryHistory!=null)"PRICE RECOVERY WATCH · RESEARCH ONLY" else if(previous)"PREVIOUS QUOTE · RECHECK PRICE" else "REVIEW ONLY",color=warning,style=MaterialTheme.typography.labelMedium,fontWeight=FontWeight.Bold)
+      Text(if(recoveryHistory!=null) "Current lot profit ${if(r.shipping==null) "at most " else ""}${amount(r.profit)}" else if(r.shipping==null) "Potential profit up to "+amount(r.profit) else "Estimated lot profit "+amount(r.profit),color=warning,style=MaterialTheme.typography.titleLarge)
       Text(String.format(Locale.US,"Margin %.1f%% · ROI %.1f%%",100.0*r.profit/r.revenue,100.0*r.profit/acquisition),style=MaterialTheme.typography.bodySmall)
+      if(recoveryHistory!=null) {
+        MetricLine("180-day observed median",money(recoveryHistory.median))
+        MetricLine("Illustrative target sale price",amount(r.recoveryTarget))
+        Text("${recoveryHistory.points.size} prior daily observations. Target reserves 25% of extra revenue for fees. Recheck actual fees, checkout costs and live prices; recovery is not guaranteed.",style=MaterialTheme.typography.labelSmall,color=warning)
+      }
       Text("Buy ${r.buyPacks} × ${r.sourcePack}-unit retail pack · Sell ${r.sellPacks} × ${r.amazonPack}-unit Amazon pack",style=MaterialTheme.typography.bodySmall)
       if(r.leftover>0)Text("${r.leftover} leftover units · full purchase cost deducted",style=MaterialTheme.typography.labelSmall)
       HorizontalDivider()
@@ -6912,6 +6920,7 @@ private fun MerchantReviewCard(r:MerchantReview) {
         Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(3.dp)) {
           Text("BUY · ${r.seller}",style=MaterialTheme.typography.labelMedium,color=MaterialTheme.colorScheme.primary)
           Text(amount(r.sourcePrice),style=MaterialTheme.typography.titleLarge,fontWeight=FontWeight.Bold)
+          if(r.markdownPct>0)Text("${r.markdownPct}% advertised discount · unverified",style=MaterialTheme.typography.labelSmall,color=warning)
           Text(r.title,style=MaterialTheme.typography.bodySmall)
           ProductLink(when(r.linkKind){"direct"->"Open retailer";"shopping"->"Open shopping result";else->"Find retailer listing"},r.url)
         }
@@ -6953,10 +6962,11 @@ private data class MerchantTrialSnapshot(
   val belowProfit:Int,val restricted:Int,val review:Int,val identityReview:Int,val sellerQuotes:Int,
   val sellerChecks:Int,val shippingQuotes:Int,val pagesChecked:Int,val pagesParsed:Int,val pagePotential:Int,
   val version:Int,val batch:Int,val batchesLeft:Int,val inProgress:Boolean,val note:String,val runId:String,
-  val reviews:List<MerchantReview>,val rejections:String
+  val reviews:List<MerchantReview>,val rejections:String,val providerRestricted:Boolean=false,val diagnostics:String="",
+  val mode:String="discount",val previousReviews:List<MerchantReview> = emptyList(),val previousAt:Long=0L,val recoveryRows:List<MerchantReview> = emptyList(),val replayAvailable:Boolean=false,val sourceObservedAt:Long=0L
 ) {
   val finished:Boolean get()=status=="complete"
-  val label:String get()=when(status){
+  val label:String get()=if(providerRestricted && mode!="recheck") "DataForSEO paused · account restricted (40201)" else when(status){
     "complete"->"Product comparison complete"
     "running","matching"->"Comparing products with Amazon"
     "awaiting_match"->"Retailer offers collected"
@@ -6972,6 +6982,24 @@ private data class MerchantTrialSnapshot(
       fun n(k:String)=j.optInt(k).coerceAtLeast(0)
       val rows=j.optJSONArray("reviewRows")?:JSONArray()
       val rejects=j.optJSONArray("rejections")?:JSONArray()
+      val recoveryRows=j.optJSONArray("recoveryRows")?:JSONArray()
+      val recovery=(0 until minOf(recoveryRows.length(),40)).mapNotNull{recoveryRows.optJSONObject(it)?.let { row -> MerchantReview.read(row) }}.filter{it.recoveryTarget>0}
+      val previous=j.optJSONArray("previousReviewRows")?:JSONArray()
+      val previousReviews=(0 until minOf(previous.length(),12)).mapNotNull{previous.optJSONObject(it)?.let { row -> MerchantReview.read(row) }}
+      val diagnostic=j.optJSONObject("diagnostics")
+      val diag=diagnostic?.let { d ->
+        val codes=d.optJSONArray("tasks")?:JSONArray()
+        val taskCodes=(0 until minOf(codes.length(),10)).mapNotNull{i->codes.optJSONObject(i)?.let{ c->
+          "${if(c.isNull("code")) "unknown" else c.optInt("code").toString()}: ${c.optInt("count")}"
+        }}.joinToString(", ")
+        listOfNotNull(
+          if(d.isNull("http"))null else "HTTP ${d.optInt("http")}",
+          if(d.isNull("envelope"))null else "Envelope ${d.optInt("envelope")}",
+          "Accepted ${d.optInt("accepted")}",
+          if(d.isNull("cost")) "Charge unknown" else String.format(Locale.US,"Charge $%.4f",d.optDouble("cost")),
+          if(taskCodes.isBlank())null else "Task codes $taskCodes"
+        ).joinToString(" · ")
+      }.orEmpty()
       val reviews=(0 until minOf(rows.length(),12)).mapNotNull{rows.optJSONObject(it)?.let { row -> MerchantReview.read(row) }}
       val reasons=(0 until minOf(rejects.length(),6)).mapNotNull{i->rejects.optJSONObject(i)?.let{row->"${row.optString("reason").replace('_',' ').replace('|', '/').take(100)}: ${row.optInt("count")}"}}
       return MerchantTrialSnapshot(j.optString("status"),j.optLong("observedAt"),n("offers"),n("discountedRows"),
@@ -6979,7 +7007,7 @@ private data class MerchantTrialSnapshot(
         n("comparisons"),n("asins"),n("livePrices"),n("feeEstimates"),n("belowProfit"),n("restricted"),n("review"),
         n("identityReview"),n("sellerQuotes"),n("sellerChecks"),n("shippingQuotes"),n("pagesChecked"),n("pagesParsed"),n("pagePotential"),
         j.optInt("version"),n("batch"),n("batchesLeft"),j.optBoolean("inProgress"),j.optString("note","").takeIf{it!="null"}.orEmpty(),j.optString("runId"),
-        reviews,reasons.joinToString(" · "))
+        reviews,reasons.joinToString(" · "),j.optBoolean("providerRestricted"),diag,j.optString("mode","discount"),previousReviews,j.optLong("previousAt"),recovery,j.optBoolean("replayAvailable"),j.optLong("sourceObservedAt"))
     }
   }
 }
@@ -7001,27 +7029,30 @@ private object CloudIntelligence {
     private set
   var merchantStartPending by mutableStateOf(false)
     private set
-  fun startMerchantTrial(context:Context) {
+  fun startMerchantTrial(context:Context,mode:String="discount") {
     if(token.isBlank()||merchantTrialChecking||busy)return
     val snapshot=merchantTrial
     if(snapshot==null||snapshot.version<2){merchantTrialMessage="Deploy the updated Worker and sync.";return}
-    if(snapshot.inProgress){refreshMerchantTrial();return}
-    if(snapshot.batchesLeft<=0){merchantTrialMessage="Free-trial batch allowance exhausted.";return}
+    if(snapshot.inProgress){refreshMerchantTrial(context);return}
     // Same ID if a previous POST response was lost. Never automatically
     // retry a paid submission, and survive process death / reinstall update.
     val store=prefs(context)
     val saved=store.getString("merchantPendingStart","").orEmpty()
     val id=saved.takeIf{it.matches(Regex("[0-9a-fA-F-]{36}"))}?:java.util.UUID.randomUUID().toString()
-    if(!store.edit().putString("merchantPendingStart",id).commit()) {merchantTrialMessage="Could not save the request ID.";return}
+    val actualMode=if(saved==id)store.getString("merchantPendingMode","discount")?:"discount" else mode
+    if(actualMode!="recheck" && snapshot.providerRestricted){refreshMerchantTrial(context);return}
+    if(actualMode!="recheck" && snapshot.batchesLeft<=0 && saved!=id){merchantTrialMessage="Free-trial batch allowance exhausted.";return}
+    if(actualMode=="recheck" && !snapshot.replayAvailable && saved!=id){merchantTrialMessage="No recent saved offers are available to recheck.";return}
+    if(!store.edit().putString("merchantPendingStart",id).putString("merchantPendingMode",actualMode).commit()) {merchantTrialMessage="Could not save the request ID.";return}
     merchantStartPending=true
     merchantTrialChecking=true
     scope.launch {
       try {
-        val data=network.withLock{cloudRequest("personal/retail/start",token,JSONObject().put("requestId",id))}
+        val data=network.withLock{cloudRequest("personal/retail/start",token,JSONObject().put("requestId",id).put("mode",actualMode))}
         merchantTrial=MerchantTrialSnapshot.read(data.optJSONObject("merchantTrial"))?:merchantTrial
         merchantTrialMessage=data.optString("error","").takeIf{it!="null"}.orEmpty()
         if(merchantTrialMessage.isBlank())merchantTrialMessage="Search request saved · cloud scan will continue"
-        store.edit().remove("merchantPendingStart").apply();merchantStartPending=false
+        store.edit().remove("merchantPendingStart").remove("merchantPendingMode").apply();merchantStartPending=false
       } catch(e:CancellationException){throw e}
       catch(e:Exception){checkAuthentication(e);merchantTrialMessage="Start response unavailable. Check progress; no paid retry. The same request ID is saved."}
       finally {merchantTrialChecking=false}
@@ -7037,7 +7068,7 @@ private object CloudIntelligence {
         if(context!=null) {
           val saved=prefs(context).getString("merchantPendingStart","").orEmpty()
           if(saved.isNotBlank()&&merchantTrial?.runId=="retail-"+saved.lowercase(Locale.US)) {
-            prefs(context).edit().remove("merchantPendingStart").apply();merchantStartPending=false
+            prefs(context).edit().remove("merchantPendingStart").remove("merchantPendingMode").apply();merchantStartPending=false
           }
         }
         if(!merchantStartPending)merchantTrialMessage=""
@@ -7797,7 +7828,7 @@ private object CloudIntelligence {
           withContext(Dispatchers.IO) { CloudCredentialStore.forget(context.applicationContext) }
           token = ""; connected = false; databaseOnly = false; replenishmentOnly = false; strategyOnly = false; profileDue = emptyMap()
           continuousSnapshot = null; merchantTrial=null; merchantTrialMessage="";merchantStartPending=false
-          prefs(context).edit().remove("merchantPendingStart").apply()
+          prefs(context).edit().remove("merchantPendingStart").remove("merchantPendingMode").apply()
           manualRetailId = ""; manualRetailResult = null; manualRetailMessage = ""
           autoRetailLastId = ""; autoRetailSessionId=""; autoRetailLeads = emptyList(); autoRetailMessage = ""; lastRetailMode = ""; retailStatusUnresolved=false; autoRetailFamilies=0; autoRetailFamilyLimit=0; autoRetailSearchLimit=0
           prefs(context).edit().remove("manualRetailId").remove("autoRetailLastId").remove("autoRetailSessionId").remove("lastRetailMode").remove("retailStatusUnresolved").apply()
@@ -15489,8 +15520,25 @@ class MainActivity : ComponentActivity() {
         var manualRetailMode by remember { mutableStateOf(setting("manualRetailMode","keyword").takeIf { it in listOf("keyword","amazon_first","retailer_first") } ?: "keyword") }
         val retailOnly = sourcingEngine == "DataForSEO"
         val targetedRetail = retailOnly && !automaticMode
+        var merchantScanMode by remember { mutableStateOf(prefs.getString("merchantScanMode","discount")?.takeIf{it in listOf("discount","general")} ?: "discount") }
         val merchantTrial = CloudIntelligence.merchantTrial
         val merchantTrialActive = merchantTrial != null
+        val recoveryCandidates=merchantTrial?.recoveryRows.orEmpty()
+        var recoveryHistory by remember { mutableStateOf<Map<String,PriceHistoryStats>>(emptyMap()) }
+        var recoveryExpanded by rememberSaveable { mutableStateOf(false) }
+        LaunchedEffect(recoveryCandidates,MarketUi.revision) {
+          recoveryHistory=withContext(Dispatchers.IO) {
+            runCatching {
+              PriceObservationStore(context).use { db ->
+                recoveryCandidates.mapNotNull { r ->
+                  val h=historyStats(db.prior(r.asin,180),HistoryPeriod.D180)
+                  if(h!=null&&h.points.size>=7&&h.points.last().timestamp-h.points.first().timestamp>=30L*DAY_MS&&
+                    h.median>=r.recoveryTarget/100.0&&r.amazonPrice/100.0<=h.median*.85) r.asin to h else null
+                }.toMap()
+              }
+            }.getOrDefault(emptyMap<String,PriceHistoryStats>())
+          }
+        }
         val ebayScanning = ScanRuntime.scanning
         val scanning = ebayScanning || CloudIntelligence.autoRetailRunning || CloudIntelligence.manualRetailRunning
         LaunchedEffect(Unit) { CloudIntelligence.restore(context) }
@@ -16169,11 +16217,25 @@ class MainActivity : ComponentActivity() {
                       })
                   }
                   if(retailOnly && merchantTrial!=null) {
-                    Text(if(merchantTrial.version<2)"Deploy the updated Worker and sync to start a scan."
+                    if(merchantTrial.version>=3) Row(verticalAlignment=Alignment.CenterVertically) {
+                      Box(Modifier.weight(1f)) {
+                        CompactDropdown(if(merchantTrial.inProgress && merchantTrial.mode!="recheck")merchantTrial.mode else merchantScanMode,listOf("discount","general"),{
+                          merchantScanMode=it;prefs.edit().putString("merchantScanMode",it).apply()
+                        },label={if(it=="general")"General products" else "Deals & clearance"},enabled=!merchantTrial.inProgress&&!CloudIntelligence.merchantStartPending&&!CloudIntelligence.merchantTrialChecking&&!merchantTrial.providerRestricted)
+                      }
+                      HelpTip("Retail discovery","Deals & clearance prioritizes sales, clearance, closeouts, liquidation, retired/discontinued products and bulk offers. General products searches without promotion terms. Each batch still checks exact products, pack quantities and Amazon fees.")
+                    }
+                    Text(if(merchantTrial.providerRestricted)"Account restricted · waiting for provider restoration. No trial requests will be sent."
+                      else if(merchantTrial.version<2)"Deploy the updated Worker and sync to start a scan."
                       else if(merchantTrial.inProgress)"Cloud scan running · results update automatically."
                       else if(merchantTrial.batchesLeft>0)"Up to 800 offers · 10 broad searches · up to $0.04 trial credit"
                       else "Free-trial batch limit reached.",style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
                     if(merchantTrial.version>=2 && !merchantTrial.inProgress)Text("${merchantTrial.batchesLeft} new trial batches left · no automatic paid retries",style=MaterialTheme.typography.labelSmall)
+                    if(merchantTrial.version>=4 && merchantTrial.replayAvailable && !merchantTrial.inProgress) {
+                      OutlinedButton(onClick={CloudIntelligence.startMerchantTrial(context,"recheck")},
+                        enabled=!CloudIntelligence.merchantTrialChecking&&!CloudIntelligence.merchantStartPending&&!CloudIntelligence.busy,
+                        modifier=Modifier.fillMaxWidth()) { Text("Recheck saved offers · no DataForSEO charge") }
+                    }
                   }
                   if (!targetedRetail && !(retailOnly && merchantTrialActive)) {
                     CompactHeader("Scan options",scanOptionsExpanded,{scanOptionsExpanded=!scanOptionsExpanded},
@@ -16417,9 +16479,10 @@ class MainActivity : ComponentActivity() {
                         if(CloudIntelligence.autoRetailRunning)CloudIntelligence.requestAutoRetailStop(context)
                         if(ScanRuntime.scanning)ScanRuntime.requestStop()
                       } else if(retailOnly && merchantTrialActive) {
-                        if(merchantTrial?.inProgress==true || (merchantTrial?.version?:0)<2 || merchantTrial?.batchesLeft==0)
+                        if(CloudIntelligence.merchantStartPending)CloudIntelligence.startMerchantTrial(context,merchantScanMode)
+                        else if(merchantTrial?.inProgress==true || merchantTrial?.providerRestricted==true || (merchantTrial?.version?:0)<2 || merchantTrial?.batchesLeft==0)
                           CloudIntelligence.refreshMerchantTrial(context)
-                        else CloudIntelligence.startMerchantTrial(context)
+                        else CloudIntelligence.startMerchantTrial(context,merchantScanMode)
                         ScanRuntime.searchMessage=""
                         resultSource="Retailers";resultsExpanded=true
                       } else if(sourcingEngine!="eBay" && !merchantTrialActive && CloudIntelligence.retailStatusUnresolved && CloudIntelligence.hasRetailRequest) {
@@ -16524,10 +16587,11 @@ class MainActivity : ComponentActivity() {
                       scanning -> "Stop Scanning"
                       retailOnly && merchantTrialActive -> when {
                         CloudIntelligence.merchantTrialChecking -> "Checking progress…"
+                        merchantTrial?.providerRestricted==true -> "Check status (free)"
                         merchantTrial?.inProgress==true -> "Scanning · Check progress"
                         (merchantTrial?.version?:0)<2 -> "Refresh retailer scan"
-                        merchantTrial?.batchesLeft==0 -> "Refresh results (free)"
                         CloudIntelligence.merchantStartPending -> "Check saved start / retry same ID"
+                        merchantTrial?.batchesLeft==0 -> "Refresh results (free)"
                         else -> "Start Scanning"
                       }
                       sourcingEngine!="eBay" && !merchantTrialActive && CloudIntelligence.retailStatusUnresolved && CloudIntelligence.hasRetailRequest -> "Check pending search (free)"
@@ -16582,7 +16646,11 @@ class MainActivity : ComponentActivity() {
                       Text(merchantTrial.label, color=MaterialTheme.colorScheme.primary,style=MaterialTheme.typography.bodyMedium,modifier=Modifier.weight(1f),fontWeight=FontWeight.Bold)
                       HelpTip("Retail scan details","10 broad provider searches use up to $0.04 of existing free-trial credit per user-started batch. No new paid searches on refresh or deployment. Amazon catalog and pricing requests are paced separately. Catalog errors: ${merchantTrial.catalogErrors}. ${merchantTrial.webSearches}/${merchantTrial.webSearchLimit} searches, ${merchantTrial.discountedRows} discounted rows, ${merchantTrial.asins} distinct ASINs, ${merchantTrial.livePrices} live prices. ${merchantTrial.belowProfit} below profit floor, ${merchantTrial.review} to review, ${merchantTrial.identityReview} need identity verification, ${merchantTrial.restricted} restricted. Catalog rejection reasons: ${merchantTrial.rejections.ifBlank{"Unavailable"}}. Retail batches use cloud profit and cost defaults; product filters will return after this test. No review is purchase-ready.")
                     }
-                    if(merchantTrial.inProgress) Text("${merchantTrial.webSearches}/${if(merchantTrial.webSearchLimit>0)merchantTrial.webSearchLimit else 10} retailer searches completed",style=MaterialTheme.typography.labelSmall)
+                    if(merchantTrial.diagnostics.isNotBlank() && merchantTrial.mode!="recheck")Text(merchantTrial.diagnostics,style=MaterialTheme.typography.labelSmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
+                    if(merchantTrial.mode=="recheck") {
+                      Text("Rechecking saved retailer prices · no new DataForSEO charge. Confirm current store price and availability.",style=MaterialTheme.typography.labelSmall)
+                      if(merchantTrial.sourceObservedAt>0L)Text("Retail data age: ${((System.currentTimeMillis()-merchantTrial.sourceObservedAt).coerceAtLeast(0L)/3600000L)}h",style=MaterialTheme.typography.labelSmall)
+                    } else if(merchantTrial.inProgress) Text("${merchantTrial.webSearches}/${if(merchantTrial.webSearchLimit>0)merchantTrial.webSearchLimit else 10} retailer searches completed",style=MaterialTheme.typography.labelSmall)
                     Text("${merchantTrial.offers} retailer offers · ${merchantTrial.familiesChecked}/${merchantTrial.families} product families",style=MaterialTheme.typography.labelSmall)
                     Text("${merchantTrial.catalogItems} Amazon catalog entries · ${merchantTrial.comparisons} comparisons",style=MaterialTheme.typography.labelSmall)
                     Text("${merchantTrial.feeEstimates} fee estimates · ${merchantTrial.review} to review · 0 purchase-ready",style=MaterialTheme.typography.labelSmall)
@@ -16618,10 +16686,12 @@ class MainActivity : ComponentActivity() {
                   }
                   HorizontalDivider()
                   val merchantReviews=merchantTrial?.reviews.orEmpty()
-                  val allAsins=(visibleScannerGroups.map { it.first().amazon.asin }+allRetailLeads.map { it.asin }+freshQuotes.map { it.asin }+merchantReviews.map { it.asin }).distinct()
+                  val merchantPrevious=merchantTrial?.previousReviews.orEmpty()
+                  val merchantResultAsins=(merchantReviews+merchantPrevious).map{it.asin}
+                  val allAsins=(visibleScannerGroups.map { it.first().amazon.asin }+allRetailLeads.map { it.asin }+freshQuotes.map { it.asin }+merchantResultAsins).distinct()
                   val shownAsins=when(resultSource) {
                     "eBay"->(visibleScannerGroups.map { it.first().amazon.asin }+freshQuotes.map { it.asin }).distinct()
-                    "Retailers"->(allRetailLeads.map { it.asin }+merchantReviews.map {it.asin}).distinct()
+                    "Retailers"->(allRetailLeads.map { it.asin }+merchantResultAsins).distinct()
                     else->allAsins
                   }
                   Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
@@ -16786,6 +16856,17 @@ class MainActivity : ComponentActivity() {
                   if(resultsExpanded && resultSource!="eBay") {
                     if(merchantReviews.isNotEmpty() && (merchantTrial?.review?:0)>merchantReviews.size) Text("Top ${merchantReviews.size} review comparisons",style=MaterialTheme.typography.labelSmall)
                     for(review in merchantReviews) key("merchant:${review.asin}:${review.url}:${review.sourcePrice}") { MerchantReviewCard(review) }
+                    if(merchantPrevious.isNotEmpty()) {
+                      Text("Previous scan · prices may have changed",style=MaterialTheme.typography.labelMedium,color=Color(0xFFFFC653))
+                      for(review in merchantPrevious) key("merchant-previous:${review.asin}:${review.url}:${review.sourcePrice}") { MerchantReviewCard(review,previous=true) }
+                    }
+                    val watch=recoveryCandidates.filter{it.asin in recoveryHistory}.take(12)
+                    if(watch.isNotEmpty()) {
+                      CompactHeader("Price recovery watch",recoveryExpanded,{recoveryExpanded=!recoveryExpanded},"${watch.size}")
+                      if(recoveryExpanded)for(r in watch) key("recovery:${r.asin}") {
+                        MerchantReviewCard(r,recoveryHistory=recoveryHistory[r.asin])
+                      }
+                    }
                     for(lead in allRetailLeads.take(retailDisplayLimit)) key("retail:${lead.asin}:${lead.url}") { ManualRetailComparisonCard(lead) }
                     if(allRetailLeads.size>retailDisplayLimit) OutlinedButton(onClick={retailDisplayLimit+=RESULT_DISPLAY_STEP},modifier=Modifier.fillMaxWidth()) {
                       Text("Show more (+${minOf(RESULT_DISPLAY_STEP,allRetailLeads.size-retailDisplayLimit)} retailer comparisons)")
